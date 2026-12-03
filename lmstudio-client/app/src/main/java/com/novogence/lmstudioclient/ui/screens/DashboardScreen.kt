@@ -620,7 +620,7 @@ private fun ModelControlCard(
                         modifier = Modifier.size(18.dp)
                     )
                     Spacer(modifier = Modifier.width(6.dp))
-                    Text(if (isSelectedDefault) "Default" else "Set Default")
+                    Text(if (isSelectedDefault) "Default Model" else "Set Default")
                 }
             }
 
