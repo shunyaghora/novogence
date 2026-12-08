@@ -53,6 +53,7 @@ struct ChatHeaderView: View {
 
             // Temporary Mode Pill + Save Chat CTA  OR  Saved Chat Title
             if appState.currentConversation.isTemporary {
+                let canSave = !appState.currentConversation.messages.isEmpty
                 HStack(spacing: 8) {
                     HStack(spacing: 5) {
                         Image(systemName: "eye.slash")
@@ -61,20 +62,33 @@ struct ChatHeaderView: View {
                             .font(.caption.weight(.medium))
                     }
                     .foregroundStyle(.orange)
-                    .padding(.horizontal, 9)
+                    .padding(.horizontal, 10)
                     .padding(.vertical, 4)
+                    .frame(minWidth: 126, minHeight: 24)
                     .background(Color.orange.opacity(0.12), in: Capsule())
                     .help("This conversation lives only in memory and will not be saved unless you click Save Chat.")
 
                     Button {
                         appState.showingSaveChatSheet = true
                     } label: {
-                        Label("Save Chat", systemImage: "bookmark.fill")
-                            .font(.caption.weight(.semibold))
+                        HStack(spacing: 5) {
+                            Image(systemName: "bookmark.fill")
+                                .font(.caption)
+                            Text("Save Chat")
+                                .font(.caption.weight(.semibold))
+                        }
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4)
+                        .frame(minWidth: 126, minHeight: 24)
+                        .background(
+                            canSave ? Color.accentColor : Color.accentColor.opacity(0.35),
+                            in: Capsule()
+                        )
+                        .contentShape(Capsule())
                     }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
-                    .disabled(appState.currentConversation.messages.isEmpty)
+                    .buttonStyle(.plain)
+                    .disabled(!canSave)
                     .help("Save this temporary conversation with a title (⌘S)")
                 }
             } else {
