@@ -419,15 +419,19 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         val firstUser = state.currentConversation.messages.firstOrNull { it.role == MessageRole.user }
             ?: return state.currentConversation.suggestedTitle
         if (model.isBlank()) return state.currentConversation.suggestedTitle
-        val firstAssistant = state.currentConversation.messages.firstOrNull { it.role == MessageRole.assistant }?.content.orEmpty()
+        val firstAssistant = state.currentConversation.messages
+            .firstOrNull { it.role == MessageRole.assistant && it.content.isNotBlank() }
+            ?.content
+            .orEmpty()
         return try {
-            openAIClient.generateTitle(
+            val generated = openAIClient.generateTitle(
                 provider = provider,
                 apiKey = state.apiKeys[provider.id],
                 modelID = model,
                 userPrompt = firstUser.content,
                 assistantReply = firstAssistant
             )
+            generated ?: state.currentConversation.suggestedTitle
         } catch (_: Exception) {
             state.currentConversation.suggestedTitle
         }

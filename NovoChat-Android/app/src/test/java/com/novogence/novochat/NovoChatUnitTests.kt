@@ -217,4 +217,18 @@ class NovoChatUnitTests {
         assertTrue(blocks[2] is MarkdownBlock.Code)
         assertTrue(blocks[3] is MarkdownBlock.Table)
     }
+
+    @Test
+    fun cleanGeneratedTitleHandlesReasoningModelsAndFormatting() {
+        assertEquals(
+            "Tracy California Weather Forecast",
+            OpenAIClient.cleanGeneratedTitle("<think>Let me summarize the weather query.</think>\n\"Tracy California Weather Forecast.\"")
+        )
+        assertEquals(
+            "Kotlin Coroutines Guide",
+            OpenAIClient.cleanGeneratedTitle("Title: **Kotlin Coroutines Guide**")
+        )
+        assertEquals(null, OpenAIClient.cleanGeneratedTitle("<think>truncated reasoning without closing tag"))
+        assertEquals(null, OpenAIClient.cleanGeneratedTitle("   "))
+    }
 }

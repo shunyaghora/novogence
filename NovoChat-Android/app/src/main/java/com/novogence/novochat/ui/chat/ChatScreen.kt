@@ -64,6 +64,9 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
 import com.novogence.novochat.data.models.ChatAttachment
@@ -361,67 +364,80 @@ private fun WelcomeView(
             }
         }
 
-        // 6 Feature Cards in 3x2 responsive grid (matching macOS NovoChat's 6 welcome cards!)
-        Column(
-            modifier = Modifier.fillMaxWidth(),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
+        // 6 Feature Cards in an equal-height 2-column grid (matching macOS NovoChat's 6 welcome cards!)
+        EqualHeightTwoColumnGrid(
+            horizontalSpacing = 10.dp,
+            verticalSpacing = 10.dp,
+            modifier = Modifier.fillMaxWidth()
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                FeatureCard(
-                    icon = Icons.Default.Description,
-                    color = Color(0xFF2563EB),
-                    title = "Local Docs & Vision",
-                    subtitle = "Attach PDFs, DOCX, XLSX, CSV, code, or photos",
-                    modifier = Modifier.weight(1f)
-                )
-                FeatureCard(
-                    icon = Icons.Default.Public,
-                    color = Color(0xFF0D9488),
-                    title = "DuckDuckGo Search",
-                    subtitle = "Built-in local web search with zero API keys",
-                    modifier = Modifier.weight(1f)
-                )
-            }
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                FeatureCard(
-                    icon = Icons.Default.Extension,
-                    color = Color(0xFF7C3AED),
-                    title = "MCP Servers",
-                    subtitle = "Connect remote HTTP/SSE or local MCP tools",
-                    modifier = Modifier.weight(1f)
-                )
-                FeatureCard(
-                    icon = Icons.Default.AutoAwesome,
-                    color = Color(0xFF4F46E5),
-                    title = "Markdown Skills",
-                    subtitle = "Load .md skill files or invoke inline with /skill",
-                    modifier = Modifier.weight(1f)
-                )
-            }
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                FeatureCard(
-                    icon = Icons.Default.VisibilityOff,
-                    color = Color(0xFFD97706),
-                    title = "Private Chats",
-                    subtitle = "Temporary by default; save locally only when you choose",
-                    modifier = Modifier.weight(1f)
-                )
-                FeatureCard(
-                    icon = Icons.Default.Dns,
-                    color = Color(0xFF16A34A),
-                    title = "Connect to Local LLM",
-                    subtitle = "Chat with LM Studio or any OpenAI-compatible API",
-                    modifier = Modifier.weight(1f)
-                )
+            FeatureCard(
+                icon = Icons.Default.Description,
+                color = Color(0xFF2563EB),
+                title = "Local Docs & Vision",
+                subtitle = "Attach PDFs, DOCX, XLSX, CSV, code, or photos"
+            )
+            FeatureCard(
+                icon = Icons.Default.Public,
+                color = Color(0xFF0D9488),
+                title = "DuckDuckGo Search",
+                subtitle = "Built-in local web search with zero API keys"
+            )
+            FeatureCard(
+                icon = Icons.Default.Extension,
+                color = Color(0xFF7C3AED),
+                title = "MCP Servers",
+                subtitle = "Connect remote HTTP/SSE or local MCP tools"
+            )
+            FeatureCard(
+                icon = Icons.Default.AutoAwesome,
+                color = Color(0xFF4F46E5),
+                title = "Markdown Skills",
+                subtitle = "Load .md skill files or invoke inline with /skill"
+            )
+            FeatureCard(
+                icon = Icons.Default.VisibilityOff,
+                color = Color(0xFFD97706),
+                title = "Private Chats",
+                subtitle = "Temporary by default; save locally only when you choose"
+            )
+            FeatureCard(
+                icon = Icons.Default.Dns,
+                color = Color(0xFF16A34A),
+                title = "Connect to Local LLM",
+                subtitle = "Chat with LM Studio or any OpenAI-compatible API"
+            )
+        }
+    }
+}
+
+@Composable
+private fun EqualHeightTwoColumnGrid(
+    horizontalSpacing: Dp,
+    verticalSpacing: Dp,
+    modifier: Modifier = Modifier,
+    content: @Composable () -> Unit
+) {
+    Layout(
+        content = content,
+        modifier = modifier
+    ) { measurables, constraints ->
+        val hSpacePx = horizontalSpacing.roundToPx()
+        val vSpacePx = verticalSpacing.roundToPx()
+        val colWidth = ((constraints.maxWidth - hSpacePx) / 2).coerceAtLeast(0)
+        val uniformHeight = measurables.maxOfOrNull { it.maxIntrinsicHeight(colWidth) } ?: 0
+        val childConstraints = Constraints.fixed(width = colWidth, height = uniformHeight)
+        val placeables = measurables.map { it.measure(childConstraints) }
+
+        val rowCount = (placeables.size + 1) / 2
+        val totalHeight = if (rowCount == 0) 0 else rowCount * uniformHeight + (rowCount - 1) * vSpacePx
+
+        layout(constraints.maxWidth, totalHeight) {
+            placeables.forEachIndexed { index, placeable ->
+                val row = index / 2
+                val col = index % 2
+                val x = col * (colWidth + hSpacePx)
+                val y = row * (uniformHeight + vSpacePx)
+                placeable.placeRelative(x, y)
             }
         }
     }

@@ -347,28 +347,34 @@ class OpenAIClient {
         modelID: String,
         userPrompt: String,
         assistantReply: String,
-        timeoutSeconds: Double = 30.0
-    ): String = withContext(Dispatchers.IO) {
+        timeoutSeconds: Double = 60.0
+    ): String? = withContext(Dispatchers.IO) {
         val url = provider.endpointURL("/chat/completions")
             ?: throw OpenAIClientException.InvalidURL(provider.baseURL)
 
-        val snippet = "User: ${userPrompt.take(400)}\nAssistant: ${assistantReply.take(400)}"
+        val snippet = buildString {
+            append("User: ").append(userPrompt.take(500))
+            if (assistantReply.isNotBlank()) {
+                append("\nAssistant: ").append(assistantReply.take(500))
+            }
+        }
         val bodyObj = buildJsonObject {
             put("model", JsonPrimitive(modelID))
             put("stream", JsonPrimitive(false))
             put("temperature", JsonPrimitive(0.3))
-            put("max_tokens", JsonPrimitive(24))
+            // Allow enough tokens for reasoning/thinking models to finish thinking and output the title.
+            put("max_tokens", JsonPrimitive(1024))
             put("messages", buildJsonArray {
                 add(buildJsonObject {
                     put("role", JsonPrimitive("system"))
                     put(
                         "content",
-                        JsonPrimitive("Generate a short 3 to 6 word title for this conversation. Output ONLY the plain title with no quotes, punctuation, or thinking tags.")
+                        JsonPrimitive("You generate concise conversation titles. Reply with ONLY a plain 3 to 6 word title for the conversation. No quotes, no markdown, no prefixes, and no trailing punctuation.")
                     )
                 })
                 add(buildJsonObject {
                     put("role", JsonPrimitive("user"))
-                    put("content", JsonPrimitive(snippet))
+                    put("content", JsonPrimitive("Create a short 3 to 6 word title for this conversation:\n\n$snippet"))
                 })
             })
         }
@@ -389,18 +395,46 @@ class OpenAIClient {
                 throw OpenAIClientException.HttpError(response.code, raw.ifBlank { "HTTP ${response.code}" })
             }
             val root = json.parseToJsonElement(raw).jsonObject
-            var rawTitle = ((root["choices"] as? JsonArray)?.firstOrNull() as? JsonObject)
-                ?.get("message")?.jsonObject?.get("content")?.jsonPrimitive?.contentOrNull.orEmpty()
-            val endThink = rawTitle.indexOf("</think>")
-            if (endThink >= 0) {
-                rawTitle = rawTitle.substring(endThink + "</think>".length)
-            }
-            val cleaned = rawTitle.trim().trim('"', '\'').replace("\n", " ").trim()
-            cleaned.ifEmpty { "Saved Chat" }.take(80)
+            val msgObj = ((root["choices"] as? JsonArray)?.firstOrNull() as? JsonObject)
+                ?.get("message") as? JsonObject
+            val rawContent = msgObj?.get("content")
+                ?.let { if (it is JsonNull) null else it.jsonPrimitive.contentOrNull }
+                .orEmpty()
+            cleanGeneratedTitle(rawContent)
         }
     }
 
     companion object {
+        private val completedThinkRegex = Regex(
+            """<think>.*?</think>""",
+            setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)
+        )
+        private val unclosedThinkRegex = Regex(
+            """<think>.*$""",
+            setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)
+        )
+        private val leadingPrefixRegex = Regex("""^(?:title\s*:\s*|#+\s*|[-*•]\s*)""", RegexOption.IGNORE_CASE)
+
+        fun cleanGeneratedTitle(raw: String): String? {
+            var text = completedThinkRegex.replace(raw, "")
+            val endThinkIdx = text.lastIndexOf("</think>", ignoreCase = true)
+            if (endThinkIdx >= 0) {
+                text = text.substring(endThinkIdx + "</think>".length)
+            }
+            text = unclosedThinkRegex.replace(text, "")
+
+            val firstLine = text.lines()
+                .map { it.trim() }
+                .firstOrNull { it.isNotEmpty() }
+                ?: return null
+
+            var cleaned = leadingPrefixRegex.replace(firstLine, "").trim()
+            // Strip surrounding markdown bold/quotes/backticks
+            cleaned = cleaned.trim('"', '\'', '`', '*', '_', ' ')
+            cleaned = cleaned.trimEnd('.', ':', '!', ';')
+            cleaned = cleaned.trim('"', '\'', '`', '*', '_', ' ')
+            return cleaned.takeIf { it.isNotEmpty() }?.take(80)
+        }
         fun buildAPIMessages(
             messages: List<ChatMessage>,
             systemPrompt: String,
