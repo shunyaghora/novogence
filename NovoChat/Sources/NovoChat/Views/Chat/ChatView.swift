@@ -144,25 +144,47 @@ struct ChatView: View {
                     .background(Color.orange.opacity(0.1), in: RoundedRectangle(cornerRadius: 10))
                 }
 
-                HStack(spacing: 12) {
-                    featureCard(
-                        icon: "doc.viewfinder",
-                        color: .blue,
-                        title: "Local Docs & Vision",
-                        subtitle: "Drop PDFs, DOCX, XLSX, CSV, code, or images"
-                    )
-                    featureCard(
-                        icon: "globe",
-                        color: .teal,
-                        title: "DuckDuckGo Search",
-                        subtitle: "Built-in local web search with zero API keys"
-                    )
-                    featureCard(
-                        icon: "puzzlepiece.extension",
-                        color: .purple,
-                        title: "MCP Servers",
-                        subtitle: "Connect local stdio or remote HTTP MCP tools"
-                    )
+                Grid(horizontalSpacing: 12, verticalSpacing: 12) {
+                    GridRow {
+                        featureCard(
+                            icon: "doc.viewfinder",
+                            color: .blue,
+                            title: "Local Docs & Vision",
+                            subtitle: "Drop PDFs, DOCX, XLSX, CSV, code, or images"
+                        )
+                        featureCard(
+                            icon: "globe",
+                            color: .teal,
+                            title: "DuckDuckGo Search",
+                            subtitle: "Built-in local web search with zero API keys"
+                        )
+                        featureCard(
+                            icon: "puzzlepiece.extension",
+                            color: .purple,
+                            title: "MCP Servers",
+                            subtitle: "Connect local stdio or remote HTTP MCP tools"
+                        )
+                    }
+                    GridRow {
+                        featureCard(
+                            icon: "doc.text.magnifyingglass",
+                            color: .indigo,
+                            title: "Markdown Skills",
+                            subtitle: "Load .md skill files or invoke inline with /skill"
+                        )
+                        featureCard(
+                            icon: "eye.slash",
+                            color: .orange,
+                            title: "Private Chats",
+                            subtitle: "Temporary by default; save locally only when you choose"
+                        )
+                        featureCard(
+                            icon: "server.rack",
+                            color: .green,
+                            title: "Connect to Local LLM",
+                            subtitle: "Chat with LM Studio or any OpenAI-compatible API"
+                        )
+                    }
                 }
                 .frame(maxWidth: 680)
             }
@@ -186,7 +208,7 @@ struct ChatView: View {
                 .fixedSize(horizontal: false, vertical: true)
         }
         .padding(12)
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 12, style: .continuous)
