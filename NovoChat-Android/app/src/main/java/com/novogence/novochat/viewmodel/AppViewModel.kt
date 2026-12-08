@@ -1,0 +1,913 @@
+package com.novogence.novochat.viewmodel
+
+import android.app.Application
+import android.content.Intent
+import android.net.Uri
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.novogence.novochat.data.models.APIProviderConfig
+import com.novogence.novochat.data.models.AppConfig
+import com.novogence.novochat.data.models.ChatAttachment
+import com.novogence.novochat.data.models.ChatMessage
+import com.novogence.novochat.data.models.Conversation
+import com.novogence.novochat.data.models.ConversationSummary
+import com.novogence.novochat.data.models.MCPServerConfig
+import com.novogence.novochat.data.models.MCPServerSnapshot
+import com.novogence.novochat.data.models.MessageRole
+import com.novogence.novochat.data.models.ModelInfo
+import com.novogence.novochat.data.models.SkillDefinition
+import com.novogence.novochat.data.storage.ConfigStore
+import com.novogence.novochat.data.storage.DatabaseManager
+import com.novogence.novochat.data.storage.SecretStore
+import com.novogence.novochat.services.ChatOrchestrator
+import com.novogence.novochat.services.ChatRunConfiguration
+import com.novogence.novochat.services.DuckDuckGoSearchService
+import com.novogence.novochat.services.ModelFetchResult
+import com.novogence.novochat.services.OpenAIClient
+import com.novogence.novochat.services.OrchestratorEvent
+import com.novogence.novochat.services.SkillManager
+import com.novogence.novochat.services.ToolApprovalRequest
+import com.novogence.novochat.services.mcp.MCPManager
+import com.novogence.novochat.services.parsers.AttachmentProcessingOptions
+import com.novogence.novochat.services.parsers.AttachmentProcessor
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+enum class SettingsTab(val label: String) {
+    CONNECTIONS("Connections"),
+    SKILLS("Skills"),
+    MCP("MCP"),
+    TOOLS("Tools & Parsing")
+}
+
+data class PendingApprovalPrompt(
+    val request: ToolApprovalRequest,
+    val deferred: CompletableDeferred<Boolean>
+)
+
+data class AppUiState(
+    val config: AppConfig = AppConfig().normalized(),
+    val apiKeys: Map<String, String> = emptyMap(),
+    val selectedProviderID: String? = null,
+    val selectedModelID: String = "",
+    val modelsByProvider: Map<String, List<ModelInfo>> = emptyMap(),
+    val isFetchingModels: Boolean = false,
+    val lastModelFetchError: String? = null,
+    val currentConversation: Conversation = Conversation(title = "Temporary Chat", isTemporary = true),
+    val savedConversations: List<ConversationSummary> = emptyList(),
+    val sidebarSearchQuery: String = "",
+    val composerText: String = "",
+    val pendingAttachments: List<ChatAttachment> = emptyList(),
+    val isProcessingAttachment: Boolean = false,
+    val webSearchEnabled: Boolean = false,
+    val activeMCPServerIDs: Set<String> = emptySet(),
+    val mcpSnapshots: Map<String, MCPServerSnapshot> = emptyMap(),
+    val availableSkills: List<SkillDefinition> = emptyList(),
+    val activeSkillIDs: Set<String> = emptySet(),
+    val isGenerating: Boolean = false,
+    val pendingApproval: PendingApprovalPrompt? = null,
+    val showingSettings: Boolean = false,
+    val settingsSelectedTab: SettingsTab = SettingsTab.CONNECTIONS,
+    val errorBanner: String? = null,
+    val statusToast: String? = null
+) {
+    val activeProvider: APIProviderConfig?
+        get() = selectedProviderID?.let { id -> config.providers.firstOrNull { it.id == id } }
+            ?: config.providers.firstOrNull()
+
+    val availableModelsForActiveProvider: List<ModelInfo>
+        get() {
+            val provider = activeProvider ?: return emptyList()
+            val fetched = modelsByProvider[provider.id].orEmpty()
+            val combined = fetched.toMutableList()
+            for (manual in provider.manualModelIDs) {
+                if (manual.isNotBlank() && combined.none { it.id == manual }) {
+                    combined.add(ModelInfo(id = manual, ownedBy = "manual"))
+                }
+            }
+            return combined
+        }
+
+    val activeMCPToolCount: Int
+        get() {
+            var count = 0
+            for (server in config.mcpServers) {
+                if (server.enabled && server.id in activeMCPServerIDs) {
+                    val snap = mcpSnapshots[server.id] ?: continue
+                    count += snap.tools.count { it.name !in server.disabledTools }
+                }
+            }
+            return count
+        }
+
+    val activeSkills: List<SkillDefinition>
+        get() = availableSkills.filter { it.id in activeSkillIDs }
+}
+
+class AppViewModel(application: Application) : AndroidViewModel(application) {
+    private val appContext = application.applicationContext
+    private val configStore = ConfigStore(appContext)
+    private val secretStore = SecretStore(appContext)
+    private val openAIClient = OpenAIClient()
+    private val searchService = DuckDuckGoSearchService()
+    val mcpManager = MCPManager()
+    private val database = DatabaseManager(appContext)
+    private val orchestrator = ChatOrchestrator(openAIClient, searchService, mcpManager)
+
+    private val _uiState = MutableStateFlow(AppUiState())
+    val uiState: StateFlow<AppUiState> = _uiState.asStateFlow()
+
+    private var generationJob: Job? = null
+    private var toastJob: Job? = null
+
+    init {
+        viewModelScope.launch {
+            bootstrap()
+        }
+    }
+
+    private suspend fun bootstrap() {
+        val loaded = configStore.load()
+        secretStore.setUseKeystore(loaded.useKeystoreForSecrets)
+
+        val keys = mutableMapOf<String, String>()
+        for (provider in loaded.providers) {
+            secretStore.loadAPIKey(provider.id)?.let { keys[provider.id] = it }
+        }
+
+        val defaultProviderID = loaded.defaultProviderID ?: loaded.providers.firstOrNull()?.id
+        val defaultModelID = loaded.defaultModelID.orEmpty()
+        val enabledMCP = loaded.mcpServers.filter { it.enabled }.map { it.id }.toSet()
+
+        _uiState.update {
+            it.copy(
+                config = loaded,
+                apiKeys = keys,
+                selectedProviderID = defaultProviderID,
+                selectedModelID = defaultModelID,
+                webSearchEnabled = loaded.webSearchEnabledByDefault,
+                activeMCPServerIDs = enabledMCP
+            )
+        }
+
+        reloadSkills()
+        startNewTemporaryChat()
+        reloadSidebar()
+
+        uiState.value.activeProvider?.let { provider ->
+            launchRefreshModels(provider, silent = true)
+        }
+
+        if (loaded.mcpServers.isNotEmpty()) {
+            viewModelScope.launch { syncMCPServers() }
+        }
+    }
+
+    override fun onCleared() {
+        super.onCleared()
+        generationJob?.cancel()
+        kotlinx.coroutines.runBlocking {
+            runCatching { mcpManager.disconnectAll() }
+        }
+    }
+
+    // MARK: - Config & Secrets
+
+    fun updateConfig(transform: (AppConfig) -> AppConfig) {
+        val updated = transform(_uiState.value.config).normalized()
+        _uiState.update { it.copy(config = updated) }
+        viewModelScope.launch {
+            try {
+                secretStore.setUseKeystore(updated.useKeystoreForSecrets)
+                configStore.save(updated)
+            } catch (e: Exception) {
+                setError("Failed to save settings: ${e.localizedMessage ?: e.message}")
+            }
+        }
+    }
+
+    fun updateAPIKey(providerID: String, key: String) {
+        _uiState.update { it.copy(apiKeys = it.apiKeys + (providerID to key)) }
+        viewModelScope.launch {
+            try {
+                secretStore.saveAPIKey(key, providerID)
+            } catch (e: Exception) {
+                setError("Failed to save API key: ${e.localizedMessage ?: e.message}")
+            }
+        }
+    }
+
+    fun openSettings(tab: SettingsTab = SettingsTab.CONNECTIONS) {
+        _uiState.update { it.copy(showingSettings = true, settingsSelectedTab = tab) }
+    }
+
+    fun closeSettings() {
+        _uiState.update { it.copy(showingSettings = false) }
+    }
+
+    fun selectSettingsTab(tab: SettingsTab) {
+        _uiState.update { it.copy(settingsSelectedTab = tab) }
+    }
+
+    fun dismissError() {
+        _uiState.update { it.copy(errorBanner = null) }
+    }
+
+    private fun setError(msg: String) {
+        _uiState.update { it.copy(errorBanner = msg) }
+    }
+
+    fun showToast(message: String) {
+        toastJob?.cancel()
+        _uiState.update { it.copy(statusToast = message) }
+        toastJob = viewModelScope.launch {
+            delay(2500)
+            _uiState.update { if (it.statusToast == message) it.copy(statusToast = null) else it }
+        }
+    }
+
+    // MARK: - Providers & Models
+
+    fun selectProvider(providerID: String) {
+        _uiState.update { it.copy(selectedProviderID = providerID) }
+        val provider = _uiState.value.config.providers.firstOrNull { it.id == providerID } ?: return
+        launchRefreshModels(provider, silent = true)
+    }
+
+    fun selectModel(providerID: String, modelID: String) {
+        _uiState.update { state ->
+            state.copy(
+                selectedProviderID = providerID,
+                selectedModelID = modelID,
+                currentConversation = state.currentConversation.copy(
+                    providerID = providerID,
+                    modelID = modelID
+                )
+            )
+        }
+    }
+
+    fun setDefaultModel(providerID: String, modelID: String) {
+        updateConfig { it.copy(defaultProviderID = providerID, defaultModelID = modelID) }
+        selectModel(providerID, modelID)
+        showToast("Default model set to $modelID")
+    }
+
+    fun launchRefreshModels(provider: APIProviderConfig, silent: Boolean = false) {
+        viewModelScope.launch {
+            refreshModels(provider, silent)
+        }
+    }
+
+    suspend fun refreshModels(provider: APIProviderConfig, silent: Boolean = false) {
+        _uiState.update { it.copy(isFetchingModels = true, lastModelFetchError = null) }
+        val key = _uiState.value.apiKeys[provider.id]
+        try {
+            val result = openAIClient.fetchModels(provider, key)
+            _uiState.update { state ->
+                val newMap = state.modelsByProvider + (provider.id to result.models)
+                var selModel = state.selectedModelID
+                var conv = state.currentConversation
+                if (state.selectedProviderID == provider.id && selModel.isEmpty() && result.models.isNotEmpty()) {
+                    selModel = result.models.first().id
+                    conv = conv.copy(modelID = selModel)
+                }
+                state.copy(
+                    modelsByProvider = newMap,
+                    selectedModelID = selModel,
+                    currentConversation = conv,
+                    isFetchingModels = false,
+                    lastModelFetchError = null
+                )
+            }
+            if (!silent) {
+                val n = result.models.size
+                showToast("Loaded $n model${if (n == 1) "" else "s"} (${result.latencyMs} ms)")
+            }
+        } catch (e: Exception) {
+            val errMsg = e.localizedMessage ?: e.message ?: "Connection failed"
+            _uiState.update { it.copy(isFetchingModels = false, lastModelFetchError = errMsg) }
+            if (!silent) {
+                setError("Could not load models from ${provider.name}: $errMsg")
+            }
+        }
+    }
+
+    suspend fun testConnection(provider: APIProviderConfig): Result<ModelFetchResult> {
+        val key = _uiState.value.apiKeys[provider.id]
+        return try {
+            val res = openAIClient.fetchModels(provider, key)
+            _uiState.update { state ->
+                val newMap = state.modelsByProvider + (provider.id to res.models)
+                var selModel = state.selectedModelID
+                if (state.selectedProviderID == provider.id && selModel.isEmpty() && res.models.isNotEmpty()) {
+                    selModel = res.models.first().id
+                }
+                state.copy(modelsByProvider = newMap, selectedModelID = selModel)
+            }
+            Result.success(res)
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    // MARK: - Conversations (Temporary by default, Explicit Save)
+
+    fun startNewTemporaryChat() {
+        stopGeneration()
+        val state = _uiState.value
+        val defaultProvider = state.config.defaultProviderID ?: state.config.providers.firstOrNull()?.id
+        val providerModels = defaultProvider?.let { pid ->
+            val fetched = state.modelsByProvider[pid].orEmpty()
+            val manual = state.config.providers.firstOrNull { it.id == pid }?.manualModelIDs.orEmpty()
+            fetched.map { it.id } + manual
+        }.orEmpty()
+        val defaultModel = state.config.defaultModelID?.takeIf { it.isNotBlank() }
+            ?: providerModels.firstOrNull().orEmpty()
+        val validSkillIDs = state.availableSkills.map { it.id }.toSet()
+
+        _uiState.update {
+            it.copy(
+                selectedProviderID = defaultProvider,
+                selectedModelID = defaultModel,
+                currentConversation = Conversation(
+                    title = "Temporary Chat",
+                    isTemporary = true,
+                    isPinned = false,
+                    providerID = defaultProvider,
+                    modelID = defaultModel.ifBlank { null },
+                    messages = emptyList()
+                ),
+                pendingAttachments = emptyList(),
+                composerText = "",
+                errorBanner = null,
+                activeSkillIDs = it.config.defaultEnabledSkillIDs.intersect(validSkillIDs)
+            )
+        }
+    }
+
+    fun updateSidebarSearch(query: String) {
+        _uiState.update { it.copy(sidebarSearchQuery = query) }
+        viewModelScope.launch { reloadSidebar() }
+    }
+
+    suspend fun reloadSidebar() {
+        try {
+            val list = database.listConversationSummaries(_uiState.value.sidebarSearchQuery)
+            _uiState.update { it.copy(savedConversations = list) }
+        } catch (e: Exception) {
+            setError("Failed to load saved chats: ${e.localizedMessage ?: e.message}")
+        }
+    }
+
+    fun selectSavedConversation(id: String) {
+        stopGeneration()
+        viewModelScope.launch {
+            try {
+                val loaded = database.loadConversation(id) ?: return@launch
+                _uiState.update { state ->
+                    val newPid = loaded.providerID?.takeIf { pid ->
+                        state.config.providers.any { it.id == pid }
+                    } ?: state.selectedProviderID
+                    val newMid = loaded.modelID?.takeIf { it.isNotBlank() } ?: state.selectedModelID
+                    state.copy(
+                        currentConversation = loaded,
+                        selectedProviderID = newPid,
+                        selectedModelID = newMid,
+                        pendingAttachments = emptyList(),
+                        errorBanner = null
+                    )
+                }
+            } catch (e: Exception) {
+                setError("Failed to open chat: ${e.localizedMessage ?: e.message}")
+            }
+        }
+    }
+
+    fun saveCurrentConversation(title: String) {
+        val cleaned = title.trim()
+        if (cleaned.isEmpty()) return
+        viewModelScope.launch {
+            val state = _uiState.value
+            val updated = state.currentConversation.copy(
+                title = cleaned,
+                isTemporary = false,
+                providerID = state.selectedProviderID,
+                modelID = state.selectedModelID.ifBlank { state.currentConversation.modelID },
+                updatedAtEpochMs = System.currentTimeMillis()
+            )
+            _uiState.update { it.copy(currentConversation = updated) }
+            persistCurrentIfSaved()
+            reloadSidebar()
+            showToast("Saved chat \"$cleaned\"")
+        }
+    }
+
+    suspend fun generateAITitleForCurrentChat(): String {
+        val state = _uiState.value
+        val provider = state.activeProvider ?: return state.currentConversation.suggestedTitle
+        val model = state.selectedModelID
+        val firstUser = state.currentConversation.messages.firstOrNull { it.role == MessageRole.user }
+            ?: return state.currentConversation.suggestedTitle
+        if (model.isBlank()) return state.currentConversation.suggestedTitle
+        val firstAssistant = state.currentConversation.messages.firstOrNull { it.role == MessageRole.assistant }?.content.orEmpty()
+        return try {
+            openAIClient.generateTitle(
+                provider = provider,
+                apiKey = state.apiKeys[provider.id],
+                modelID = model,
+                userPrompt = firstUser.content,
+                assistantReply = firstAssistant
+            )
+        } catch (_: Exception) {
+            state.currentConversation.suggestedTitle
+        }
+    }
+
+    fun renameConversation(id: String, newTitle: String) {
+        val trimmed = newTitle.trim()
+        if (trimmed.isEmpty()) return
+        viewModelScope.launch {
+            try {
+                database.renameConversation(id, trimmed)
+                _uiState.update { state ->
+                    if (state.currentConversation.id == id) {
+                        state.copy(currentConversation = state.currentConversation.copy(title = trimmed))
+                    } else state
+                }
+                reloadSidebar()
+            } catch (e: Exception) {
+                setError("Rename failed: ${e.localizedMessage ?: e.message}")
+            }
+        }
+    }
+
+    fun togglePinConversation(id: String, currentPinned: Boolean) {
+        viewModelScope.launch {
+            try {
+                database.setPinned(id, !currentPinned)
+                _uiState.update { state ->
+                    if (state.currentConversation.id == id) {
+                        state.copy(currentConversation = state.currentConversation.copy(isPinned = !currentPinned))
+                    } else state
+                }
+                reloadSidebar()
+            } catch (e: Exception) {
+                setError("Pin toggle failed: ${e.localizedMessage ?: e.message}")
+            }
+        }
+    }
+
+    fun deleteConversation(id: String) {
+        viewModelScope.launch {
+            try {
+                database.deleteConversation(id)
+                if (_uiState.value.currentConversation.id == id) {
+                    startNewTemporaryChat()
+                }
+                reloadSidebar()
+            } catch (e: Exception) {
+                setError("Delete failed: ${e.localizedMessage ?: e.message}")
+            }
+        }
+    }
+
+    fun buildExportContent(asJSON: Boolean): Pair<String, String> {
+        val conv = _uiState.value.currentConversation
+        val safeName = conv.title.replace("/", "-").replace(":", "-").ifBlank { "NovoChat" }
+        return if (asJSON) {
+            "$safeName.json" to DatabaseManager.exportJSON(conv)
+        } else {
+            "$safeName.md" to DatabaseManager.exportMarkdown(conv)
+        }
+    }
+
+    private suspend fun persistCurrentIfSaved() {
+        val conv = _uiState.value.currentConversation
+        if (conv.isTemporary) return
+        try {
+            database.saveConversation(conv)
+        } catch (e: Exception) {
+            setError("Failed to auto-save chat: ${e.localizedMessage ?: e.message}")
+        }
+    }
+
+    // MARK: - Composer & Attachments
+
+    fun updateComposerText(text: String) {
+        _uiState.update { it.copy(composerText = text) }
+    }
+
+    fun toggleWebSearch() {
+        _uiState.update { it.copy(webSearchEnabled = !it.webSearchEnabled) }
+    }
+
+    fun setWebSearchEnabled(enabled: Boolean) {
+        _uiState.update { it.copy(webSearchEnabled = enabled) }
+    }
+
+    fun attachUris(uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        val gen = _uiState.value.config.generation
+        val options = AttachmentProcessingOptions(
+            maxDocumentCharacters = gen.maxDocumentCharacters,
+            enableImageOCR = gen.enableImageOCR,
+            enableScannedPDFOCR = gen.enableScannedPDFOCR
+        )
+        _uiState.update { it.copy(isProcessingAttachment = true) }
+        viewModelScope.launch {
+            val added = mutableListOf<ChatAttachment>()
+            val errors = mutableListOf<String>()
+            for (uri in uris) {
+                try {
+                    val att = AttachmentProcessor.processUri(appContext, uri, options)
+                    added.add(att)
+                } catch (e: Exception) {
+                    errors.add(e.localizedMessage ?: e.message ?: "Failed to parse attachment")
+                }
+            }
+            _uiState.update { state ->
+                state.copy(
+                    pendingAttachments = state.pendingAttachments + added,
+                    isProcessingAttachment = false,
+                    errorBanner = if (errors.isNotEmpty()) errors.joinToString("\n") else state.errorBanner
+                )
+            }
+        }
+    }
+
+    fun removePendingAttachment(id: String) {
+        _uiState.update { state ->
+            state.copy(pendingAttachments = state.pendingAttachments.filterNot { it.id == id })
+        }
+    }
+
+    // MARK: - Sending & Tool Orchestration
+
+    fun sendMessage() {
+        val state = _uiState.value
+        val text = state.composerText.trim()
+        if (text.isEmpty() && state.pendingAttachments.isEmpty()) return
+        if (state.isGenerating) return
+
+        val provider = state.activeProvider
+        if (provider == null) {
+            setError("Please add an API provider in Settings.")
+            openSettings(SettingsTab.CONNECTIONS)
+            return
+        }
+        val model = state.selectedModelID.trim()
+        if (model.isEmpty()) {
+            setError("Please select a model (or configure your LM Studio server in Settings).")
+            return
+        }
+
+        // Detect optional `/skill-slug` prefix invocation
+        var finalText = text
+        var turnExtraSkill: SkillDefinition? = null
+        val slashMatch = SkillManager.extractSlashInvokedSkill(text, state.availableSkills)
+        if (slashMatch != null) {
+            turnExtraSkill = slashMatch.first
+            _uiState.update { it.copy(activeSkillIDs = it.activeSkillIDs + slashMatch.first.id) }
+            if (slashMatch.second.isNotEmpty()) {
+                finalText = slashMatch.second
+            }
+        }
+
+        val userMessage = ChatMessage(
+            role = MessageRole.user,
+            content = finalText,
+            attachments = state.pendingAttachments
+        )
+
+        _uiState.update {
+            it.copy(
+                composerText = "",
+                pendingAttachments = emptyList(),
+                errorBanner = null,
+                currentConversation = it.currentConversation.copy(
+                    messages = it.currentConversation.messages + userMessage,
+                    providerID = provider.id,
+                    modelID = model,
+                    updatedAtEpochMs = System.currentTimeMillis()
+                )
+            )
+        }
+
+        startAssistantGeneration(provider, model, turnExtraSkill)
+    }
+
+    fun regenerateLastResponse() {
+        val state = _uiState.value
+        if (state.isGenerating) return
+        val provider = state.activeProvider ?: return
+        val model = state.selectedModelID
+        if (model.isBlank()) return
+
+        var msgs = state.currentConversation.messages
+        if (msgs.lastOrNull()?.role == MessageRole.assistant) {
+            msgs = msgs.dropLast(1)
+        }
+        if (msgs.none { it.role == MessageRole.user }) return
+
+        _uiState.update {
+            it.copy(
+                currentConversation = it.currentConversation.copy(messages = msgs)
+            )
+        }
+        startAssistantGeneration(provider, model)
+    }
+
+    fun stopGeneration() {
+        _uiState.value.pendingApproval?.deferred?.complete(false)
+        generationJob?.cancel()
+        generationJob = null
+        _uiState.update { state ->
+            val msgs = state.currentConversation.messages.map {
+                if (it.isStreaming) it.copy(isStreaming = false) else it
+            }
+            state.copy(
+                isGenerating = false,
+                pendingApproval = null,
+                currentConversation = state.currentConversation.copy(messages = msgs)
+            )
+        }
+    }
+
+    fun resolveToolApproval(approved: Boolean) {
+        val pending = _uiState.value.pendingApproval ?: return
+        _uiState.update { it.copy(pendingApproval = null) }
+        pending.deferred.complete(approved)
+    }
+
+    private fun startAssistantGeneration(
+        provider: APIProviderConfig,
+        modelID: String,
+        extraSkill: SkillDefinition? = null
+    ) {
+        val state = _uiState.value
+        val history = state.currentConversation.messages
+        val skillsForTurn = state.activeSkills.toMutableList()
+        if (extraSkill != null && skillsForTurn.none { it.id == extraSkill.id }) {
+            skillsForTurn.add(extraSkill)
+        }
+
+        val runConfig = ChatRunConfiguration(
+            provider = provider,
+            apiKey = state.apiKeys[provider.id],
+            modelID = modelID,
+            generation = state.config.generation,
+            webSearchEnabled = state.webSearchEnabled,
+            mcpServerConfigs = state.config.mcpServers,
+            activeMCPServerIDs = state.activeMCPServerIDs,
+            activeSkills = skillsForTurn
+        )
+
+        _uiState.update { it.copy(isGenerating = true) }
+
+        generationJob = viewModelScope.launch {
+            persistCurrentIfSaved()
+            var assistantMessageID: String? = null
+
+            try {
+                orchestrator.runAssistantTurn(
+                    history = history,
+                    config = runConfig,
+                    onEvent = { event ->
+                        val updated = when (event) {
+                            is OrchestratorEvent.UpdateAssistantMessage -> event.message
+                            is OrchestratorEvent.FinishedAssistantMessage -> event.message
+                        }
+                        _uiState.update { cur ->
+                            val existingId = assistantMessageID
+                            val newMsgs = if (existingId != null && cur.currentConversation.messages.any { it.id == existingId }) {
+                                cur.currentConversation.messages.map { if (it.id == existingId) updated else it }
+                            } else {
+                                assistantMessageID = updated.id
+                                cur.currentConversation.messages + updated
+                            }
+                            cur.copy(
+                                currentConversation = cur.currentConversation.copy(
+                                    messages = newMsgs,
+                                    updatedAtEpochMs = System.currentTimeMillis()
+                                )
+                            )
+                        }
+                    },
+                    onRequestApproval = { request ->
+                        val deferred = CompletableDeferred<Boolean>()
+                        _uiState.update {
+                            it.copy(pendingApproval = PendingApprovalPrompt(request, deferred))
+                        }
+                        deferred.await()
+                    }
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                val errText = e.localizedMessage ?: e.message ?: "Request failed"
+                _uiState.update { cur ->
+                    val id = assistantMessageID
+                    val newMsgs = if (id != null) {
+                        cur.currentConversation.messages.map { msg ->
+                            if (msg.id == id) {
+                                msg.copy(
+                                    isStreaming = false,
+                                    content = msg.content.ifEmpty { "_Error: ${errText}_" }
+                                )
+                            } else msg
+                        }
+                    } else cur.currentConversation.messages
+                    cur.copy(
+                        errorBanner = errText,
+                        currentConversation = cur.currentConversation.copy(messages = newMsgs)
+                    )
+                }
+            } finally {
+                _uiState.update { it.copy(isGenerating = false, pendingApproval = null) }
+                generationJob = null
+                persistCurrentIfSaved()
+                if (!_uiState.value.currentConversation.isTemporary) {
+                    reloadSidebar()
+                }
+            }
+        }
+    }
+
+    // MARK: - MCP Management
+
+    suspend fun syncMCPServers() {
+        val servers = _uiState.value.config.mcpServers
+        val snapshots = mcpManager.syncServers(servers)
+        val enabledIDs = servers.filter { it.enabled }.map { it.id }.toSet()
+        _uiState.update { state ->
+            val kept = state.activeMCPServerIDs.intersect(enabledIDs)
+            state.copy(
+                mcpSnapshots = snapshots,
+                activeMCPServerIDs = kept + enabledIDs
+            )
+        }
+    }
+
+    fun launchSyncMCPServers() {
+        viewModelScope.launch { syncMCPServers() }
+    }
+
+    fun reconnectMCPServer(server: MCPServerConfig) {
+        viewModelScope.launch {
+            val snap = mcpManager.connectServer(server)
+            _uiState.update { state ->
+                state.copy(
+                    mcpSnapshots = state.mcpSnapshots + (server.id to snap),
+                    activeMCPServerIDs = if (server.enabled) state.activeMCPServerIDs + server.id else state.activeMCPServerIDs
+                )
+            }
+        }
+    }
+
+    fun removeMCPServer(id: String) {
+        updateConfig { cfg -> cfg.copy(mcpServers = cfg.mcpServers.filterNot { it.id == id }) }
+        _uiState.update { state ->
+            state.copy(
+                activeMCPServerIDs = state.activeMCPServerIDs - id,
+                mcpSnapshots = state.mcpSnapshots - id
+            )
+        }
+        viewModelScope.launch { mcpManager.disconnectServer(id) }
+    }
+
+    fun toggleMCPServerForChat(serverID: String, enabled: Boolean) {
+        _uiState.update { state ->
+            val next = if (enabled) state.activeMCPServerIDs + serverID else state.activeMCPServerIDs - serverID
+            state.copy(activeMCPServerIDs = next)
+        }
+    }
+
+    // MARK: - Skills (.md) Management
+
+    fun reloadSkills() {
+        val treeUris = _uiState.value.config.additionalSkillTreeUris
+        viewModelScope.launch {
+            val loaded = withContext(Dispatchers.IO) {
+                SkillManager.loadSkills(appContext, treeUris)
+            }
+            val validIDs = loaded.map { it.id }.toSet()
+            _uiState.update { state ->
+                var active = state.activeSkillIDs.intersect(validIDs)
+                if (state.currentConversation.messages.isEmpty()) {
+                    active = active + state.config.defaultEnabledSkillIDs.intersect(validIDs)
+                }
+                state.copy(availableSkills = loaded, activeSkillIDs = active)
+            }
+        }
+    }
+
+    fun toggleSkillForCurrentChat(id: String) {
+        _uiState.update { state ->
+            val next = if (id in state.activeSkillIDs) state.activeSkillIDs - id else state.activeSkillIDs + id
+            state.copy(activeSkillIDs = next)
+        }
+    }
+
+    fun activateSkillForCurrentChat(skill: SkillDefinition) {
+        _uiState.update { state ->
+            state.copy(
+                activeSkillIDs = state.activeSkillIDs + skill.id,
+                composerText = ""
+            )
+        }
+        showToast("Activated skill: ${skill.name}")
+    }
+
+    fun toggleDefaultSkill(id: String) {
+        val isCurrentlyDefault = id in _uiState.value.config.defaultEnabledSkillIDs
+        updateConfig { cfg ->
+            val next = if (isCurrentlyDefault) cfg.defaultEnabledSkillIDs - id else cfg.defaultEnabledSkillIDs + id
+            cfg.copy(defaultEnabledSkillIDs = next)
+        }
+        if (!isCurrentlyDefault) {
+            _uiState.update { it.copy(activeSkillIDs = it.activeSkillIDs + id) }
+        }
+    }
+
+    fun importSkillUris(uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        viewModelScope.launch {
+            try {
+                val imported = withContext(Dispatchers.IO) {
+                    SkillManager.importSkillUris(appContext, uris)
+                }
+                reloadSkills()
+                if (imported.isNotEmpty()) {
+                    showToast("Imported ${imported.size} skill${if (imported.size == 1) "" else "s"}")
+                }
+            } catch (e: Exception) {
+                setError("Skill import failed: ${e.localizedMessage ?: e.message}")
+            }
+        }
+    }
+
+    fun saveManagedSkill(
+        existingFilePath: String? = null,
+        name: String,
+        description: String,
+        instructions: String,
+        onSaved: (SkillDefinition) -> Unit = {}
+    ) {
+        viewModelScope.launch {
+            try {
+                val saved = withContext(Dispatchers.IO) {
+                    SkillManager.saveManagedSkill(appContext, existingFilePath, name, description, instructions)
+                }
+                reloadSkills()
+                showToast("Saved skill \"${saved.name}\"")
+                onSaved(saved)
+            } catch (e: Exception) {
+                setError("Failed to save skill: ${e.localizedMessage ?: e.message}")
+            }
+        }
+    }
+
+    fun deleteSkill(skill: SkillDefinition) {
+        viewModelScope.launch {
+            try {
+                withContext(Dispatchers.IO) {
+                    SkillManager.deleteManagedSkill(skill)
+                }
+                _uiState.update { it.copy(activeSkillIDs = it.activeSkillIDs - skill.id) }
+                updateConfig { it.copy(defaultEnabledSkillIDs = it.defaultEnabledSkillIDs - skill.id) }
+                reloadSkills()
+                showToast("Deleted skill \"${skill.name}\"")
+            } catch (e: Exception) {
+                setError(e.localizedMessage ?: e.message ?: "Delete failed")
+            }
+        }
+    }
+
+    fun addSkillTreeUri(uri: Uri) {
+        runCatching {
+            appContext.contentResolver.takePersistableUriPermission(
+                uri,
+                Intent.FLAG_GRANT_READ_URI_PERMISSION
+            )
+        }
+        val uriStr = uri.toString()
+        if (uriStr in _uiState.value.config.additionalSkillTreeUris) return
+        updateConfig { it.copy(additionalSkillTreeUris = it.additionalSkillTreeUris + uriStr) }
+        reloadSkills()
+    }
+
+    fun removeSkillTreeUri(uriStr: String) {
+        updateConfig { it.copy(additionalSkillTreeUris = it.additionalSkillTreeUris - uriStr) }
+        reloadSkills()
+    }
+}

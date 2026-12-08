@@ -1,0 +1,536 @@
+package com.novogence.novochat.services
+
+import com.novogence.novochat.data.models.APIProviderConfig
+import com.novogence.novochat.data.models.AttachmentKind
+import com.novogence.novochat.data.models.ChatMessage
+import com.novogence.novochat.data.models.GenerationSettings
+import com.novogence.novochat.data.models.MessageRole
+import com.novogence.novochat.data.models.ModelInfo
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+
+sealed class OpenAIClientException(message: String) : Exception(message) {
+    class InvalidURL(url: String) : OpenAIClientException("Invalid API URL: $url")
+    class HttpError(val statusCode: Int, val bodyMessage: String) :
+        OpenAIClientException("API error (HTTP $statusCode): $bodyMessage") {
+        val looksLikeUnsupportedToolsError: Boolean
+            get() {
+                if (statusCode !in 400..422) return false
+                val lower = bodyMessage.lowercase()
+                return lower.contains("tool") || lower.contains("function")
+            }
+    }
+
+    class EmptyModelSelection :
+        OpenAIClientException("Please select a model before sending a message.")
+}
+
+data class OpenAIToolSchema(
+    val name: String,
+    val description: String,
+    val parameters: JsonElement
+) {
+    fun toJsonElement(): JsonObject = buildJsonObject {
+        put("type", JsonPrimitive("function"))
+        put("function", buildJsonObject {
+            put("name", JsonPrimitive(name))
+            put("description", JsonPrimitive(description))
+            put("parameters", parameters)
+        })
+    }
+}
+
+data class StreamToolCallDelta(
+    val index: Int,
+    val id: String? = null,
+    val name: String? = null,
+    val argumentsChunk: String? = null
+)
+
+data class StreamDelta(
+    val content: String? = null,
+    val reasoning: String? = null,
+    val toolCalls: List<StreamToolCallDelta> = emptyList(),
+    val finishReason: String? = null,
+    val isDone: Boolean = false
+)
+
+object OpenAISSEParser {
+    private val json = Json { ignoreUnknownKeys = true }
+
+    fun parseLine(rawLine: String): StreamDelta? {
+        val line = rawLine.trim()
+        if (!line.startsWith("data:")) return null
+        val payload = line.removePrefix("data:").trim()
+        if (payload.isEmpty()) return null
+        if (payload == "[DONE]") return StreamDelta(isDone = true)
+
+        val root = try {
+            json.parseToJsonElement(payload).jsonObject
+        } catch (_: Exception) {
+            return null
+        }
+
+        val firstChoice = (root["choices"] as? JsonArray)?.firstOrNull() as? JsonObject ?: return null
+        val delta = firstChoice["delta"] as? JsonObject
+        val content = delta?.get("content")?.let { if (it is JsonNull) null else it.jsonPrimitive.contentOrNull }
+        val reasoning = delta?.get("reasoning_content")?.let { if (it is JsonNull) null else it.jsonPrimitive.contentOrNull }
+            ?: delta?.get("reasoning")?.let { if (it is JsonNull) null else it.jsonPrimitive.contentOrNull }
+        val finishReason = firstChoice["finish_reason"]?.let { if (it is JsonNull) null else it.jsonPrimitive.contentOrNull }
+
+        val toolCallDeltas = mutableListOf<StreamToolCallDelta>()
+        val tcArray = delta?.get("tool_calls") as? JsonArray
+        tcArray?.forEachIndexed { fallbackIdx, element ->
+            val item = element as? JsonObject ?: return@forEachIndexed
+            val idx = item["index"]?.jsonPrimitive?.intOrNull ?: fallbackIdx
+            val id = item["id"]?.let { if (it is JsonNull) null else it.jsonPrimitive.contentOrNull }
+            val fn = item["function"] as? JsonObject
+            val name = fn?.get("name")?.let { if (it is JsonNull) null else it.jsonPrimitive.contentOrNull }
+            val args = fn?.get("arguments")?.let { if (it is JsonNull) null else it.jsonPrimitive.contentOrNull }
+            toolCallDeltas.add(StreamToolCallDelta(index = idx, id = id, name = name, argumentsChunk = args))
+        }
+
+        if (content == null && reasoning == null && toolCallDeltas.isEmpty() && finishReason == null) {
+            return null
+        }
+
+        return StreamDelta(
+            content = content,
+            reasoning = reasoning,
+            toolCalls = toolCallDeltas,
+            finishReason = finishReason,
+            isDone = false
+        )
+    }
+}
+
+/**
+ * Splits inline `<think>...</think>` blocks emitted inside `delta.content` by reasoning models.
+ */
+class ThinkTagStreamSplitter {
+    private var insideThink = false
+    private var buffer = ""
+
+    fun append(chunk: String): Pair<String, String> {
+        buffer += chunk
+        val outContent = StringBuilder()
+        val outReasoning = StringBuilder()
+
+        while (buffer.isNotEmpty()) {
+            if (!insideThink) {
+                val idx = buffer.indexOf("<think>")
+                if (idx >= 0) {
+                    outContent.append(buffer.substring(0, idx))
+                    buffer = buffer.substring(idx + "<think>".length)
+                    insideThink = true
+                } else {
+                    val keepTail = longestTagPrefixSuffix(buffer, "<think>")
+                    val splitIdx = buffer.length - keepTail
+                    outContent.append(buffer.substring(0, splitIdx))
+                    buffer = buffer.substring(splitIdx)
+                    break
+                }
+            } else {
+                val idx = buffer.indexOf("</think>")
+                if (idx >= 0) {
+                    outReasoning.append(buffer.substring(0, idx))
+                    buffer = buffer.substring(idx + "</think>".length)
+                    insideThink = false
+                } else {
+                    val keepTail = longestTagPrefixSuffix(buffer, "</think>")
+                    val splitIdx = buffer.length - keepTail
+                    outReasoning.append(buffer.substring(0, splitIdx))
+                    buffer = buffer.substring(splitIdx)
+                    break
+                }
+            }
+        }
+        return outContent.toString() to outReasoning.toString()
+    }
+
+    fun flush(): Pair<String, String> {
+        val rem = buffer
+        buffer = ""
+        return if (insideThink) ("" to rem) else (rem to "")
+    }
+
+    private fun longestTagPrefixSuffix(text: String, tag: String): Int {
+        val maxLen = minOf(text.length, tag.length - 1)
+        if (maxLen <= 0) return 0
+        for (len in maxLen downTo 1) {
+            if (text.endsWith(tag.substring(0, len))) return len
+        }
+        return 0
+    }
+}
+
+data class ModelFetchResult(
+    val models: List<ModelInfo>,
+    val latencyMs: Int
+)
+
+class OpenAIClient {
+    private val json = Json { ignoreUnknownKeys = true }
+    private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
+
+    private fun applyHeaders(
+        builder: Request.Builder,
+        provider: APIProviderConfig,
+        apiKey: String?
+    ) {
+        builder.header("Accept", "application/json")
+        apiKey?.trim()?.takeIf { it.isNotEmpty() }?.let {
+            builder.header("Authorization", "Bearer $it")
+        }
+        for (header in provider.customHeaders) {
+            val k = header.key.trim()
+            if (k.isNotEmpty()) {
+                builder.header(k, header.value)
+            }
+        }
+    }
+
+    suspend fun fetchModels(
+        provider: APIProviderConfig,
+        apiKey: String?,
+        timeoutSeconds: Double = 20.0
+    ): ModelFetchResult = withContext(Dispatchers.IO) {
+        val url = provider.endpointURL("/models")
+            ?: throw OpenAIClientException.InvalidURL(provider.baseURL)
+
+        val reqBuilder = Request.Builder().url(url).get()
+        applyHeaders(reqBuilder, provider, apiKey)
+
+        val client = HttpClientFactory.create(
+            timeoutSeconds = timeoutSeconds,
+            allowSelfSignedTLS = provider.allowSelfSignedTLS
+        )
+
+        val start = System.currentTimeMillis()
+        client.newCall(reqBuilder.build()).execute().use { response ->
+            val latencyMs = (System.currentTimeMillis() - start).toInt().coerceAtLeast(0)
+            val bodyStr = response.body?.string().orEmpty()
+            if (!response.isSuccessful) {
+                throw OpenAIClientException.HttpError(
+                    response.code,
+                    bodyStr.ifBlank { "HTTP ${response.code}" }
+                )
+            }
+
+            val root = json.parseToJsonElement(bodyStr).jsonObject
+            val models = mutableListOf<ModelInfo>()
+            val dataList = root["data"] as? JsonArray
+            val modelsList = root["models"] as? JsonArray
+
+            if (dataList != null) {
+                for (el in dataList) {
+                    val obj = el as? JsonObject ?: continue
+                    val id = obj["id"]?.jsonPrimitive?.contentOrNull ?: continue
+                    val ownedBy = obj["owned_by"]?.let { if (it is JsonNull) null else it.jsonPrimitive.contentOrNull }
+                    models.add(ModelInfo(id = id, ownedBy = ownedBy))
+                }
+            } else if (modelsList != null) {
+                for (el in modelsList) {
+                    val obj = el as? JsonObject ?: continue
+                    val id = obj["id"]?.jsonPrimitive?.contentOrNull
+                        ?: obj["name"]?.jsonPrimitive?.contentOrNull
+                        ?: continue
+                    val ownedBy = obj["owned_by"]?.let { if (it is JsonNull) null else it.jsonPrimitive.contentOrNull }
+                    models.add(ModelInfo(id = id, ownedBy = ownedBy))
+                }
+            }
+
+            for (manual in provider.manualModelIDs) {
+                if (manual.isNotBlank() && models.none { it.id == manual }) {
+                    models.add(ModelInfo(id = manual, ownedBy = "manual"))
+                }
+            }
+
+            ModelFetchResult(models = models, latencyMs = latencyMs)
+        }
+    }
+
+    fun streamChatCompletion(
+        provider: APIProviderConfig,
+        apiKey: String?,
+        modelID: String,
+        apiMessages: List<JsonObject>,
+        tools: List<OpenAIToolSchema>,
+        generation: GenerationSettings
+    ): Flow<StreamDelta> = flow {
+        val cleanModel = modelID.trim()
+        if (cleanModel.isEmpty()) throw OpenAIClientException.EmptyModelSelection()
+        val url = provider.endpointURL("/chat/completions")
+            ?: throw OpenAIClientException.InvalidURL(provider.baseURL)
+
+        val bodyObj = buildJsonObject {
+            put("model", JsonPrimitive(cleanModel))
+            put("messages", JsonArray(apiMessages))
+            put("stream", JsonPrimitive(true))
+            put("temperature", JsonPrimitive(generation.temperature))
+            put("top_p", JsonPrimitive(generation.topP))
+            generation.maxTokens?.takeIf { it > 0 }?.let {
+                put("max_tokens", JsonPrimitive(it))
+            }
+            if (tools.isNotEmpty()) {
+                put("tools", buildJsonArray {
+                    tools.forEach { add(it.toJsonElement()) }
+                })
+                put("tool_choice", JsonPrimitive("auto"))
+            }
+        }
+
+        val reqBuilder = Request.Builder()
+            .url(url)
+            .post(bodyObj.toString().toRequestBody(jsonMediaType))
+        applyHeaders(reqBuilder, provider, apiKey)
+        reqBuilder.header("Accept", "text/event-stream")
+
+        val client = HttpClientFactory.create(
+            timeoutSeconds = generation.timeoutSeconds,
+            allowSelfSignedTLS = provider.allowSelfSignedTLS
+        )
+
+        val call = client.newCall(reqBuilder.build())
+        try {
+            call.execute().use { response ->
+                if (!response.isSuccessful) {
+                    val errBody = response.body?.string()?.take(16_384).orEmpty()
+                    throw OpenAIClientException.HttpError(
+                        response.code,
+                        errBody.ifBlank { "HTTP ${response.code}" }
+                    )
+                }
+
+                val source = response.body?.source() ?: return@use
+                while (!source.exhausted()) {
+                    currentCoroutineContext().ensureActive()
+                    val line = source.readUtf8Line() ?: break
+                    val delta = OpenAISSEParser.parseLine(line)
+                    if (delta != null) {
+                        emit(delta)
+                        if (delta.isDone) break
+                    }
+                }
+            }
+        } finally {
+            if (!call.isCanceled()) {
+                call.cancel()
+            }
+        }
+    }.flowOn(Dispatchers.IO)
+
+    suspend fun generateTitle(
+        provider: APIProviderConfig,
+        apiKey: String?,
+        modelID: String,
+        userPrompt: String,
+        assistantReply: String,
+        timeoutSeconds: Double = 30.0
+    ): String = withContext(Dispatchers.IO) {
+        val url = provider.endpointURL("/chat/completions")
+            ?: throw OpenAIClientException.InvalidURL(provider.baseURL)
+
+        val snippet = "User: ${userPrompt.take(400)}\nAssistant: ${assistantReply.take(400)}"
+        val bodyObj = buildJsonObject {
+            put("model", JsonPrimitive(modelID))
+            put("stream", JsonPrimitive(false))
+            put("temperature", JsonPrimitive(0.3))
+            put("max_tokens", JsonPrimitive(24))
+            put("messages", buildJsonArray {
+                add(buildJsonObject {
+                    put("role", JsonPrimitive("system"))
+                    put(
+                        "content",
+                        JsonPrimitive("Generate a short 3 to 6 word title for this conversation. Output ONLY the plain title with no quotes, punctuation, or thinking tags.")
+                    )
+                })
+                add(buildJsonObject {
+                    put("role", JsonPrimitive("user"))
+                    put("content", JsonPrimitive(snippet))
+                })
+            })
+        }
+
+        val reqBuilder = Request.Builder()
+            .url(url)
+            .post(bodyObj.toString().toRequestBody(jsonMediaType))
+        applyHeaders(reqBuilder, provider, apiKey)
+
+        val client = HttpClientFactory.create(
+            timeoutSeconds = timeoutSeconds,
+            allowSelfSignedTLS = provider.allowSelfSignedTLS
+        )
+
+        client.newCall(reqBuilder.build()).execute().use { response ->
+            val raw = response.body?.string().orEmpty()
+            if (!response.isSuccessful) {
+                throw OpenAIClientException.HttpError(response.code, raw.ifBlank { "HTTP ${response.code}" })
+            }
+            val root = json.parseToJsonElement(raw).jsonObject
+            var rawTitle = ((root["choices"] as? JsonArray)?.firstOrNull() as? JsonObject)
+                ?.get("message")?.jsonObject?.get("content")?.jsonPrimitive?.contentOrNull.orEmpty()
+            val endThink = rawTitle.indexOf("</think>")
+            if (endThink >= 0) {
+                rawTitle = rawTitle.substring(endThink + "</think>".length)
+            }
+            val cleaned = rawTitle.trim().trim('"', '\'').replace("\n", " ").trim()
+            cleaned.ifEmpty { "Saved Chat" }.take(80)
+        }
+    }
+
+    companion object {
+        fun buildAPIMessages(
+            messages: List<ChatMessage>,
+            systemPrompt: String,
+            extraSystemContext: String? = null
+        ): List<JsonObject> {
+            val result = mutableListOf<JsonObject>()
+            var combinedSystem = systemPrompt.trim()
+            extraSystemContext?.trim()?.takeIf { it.isNotEmpty() }?.let { extra ->
+                combinedSystem = if (combinedSystem.isEmpty()) extra else "$combinedSystem\n\n$extra"
+            }
+            if (combinedSystem.isNotEmpty()) {
+                result.add(buildJsonObject {
+                    put("role", JsonPrimitive("system"))
+                    put("content", JsonPrimitive(combinedSystem))
+                })
+            }
+
+            for (msg in messages) {
+                when (msg.role) {
+                    MessageRole.system -> {
+                        result.add(buildJsonObject {
+                            put("role", JsonPrimitive("system"))
+                            put("content", JsonPrimitive(msg.content))
+                        })
+                    }
+
+                    MessageRole.user -> {
+                        val imageAttachments = msg.attachments.filter {
+                            it.kind == AttachmentKind.image && !it.imageBase64.isNullOrEmpty()
+                        }
+                        val docAttachments = msg.attachments.filter { it.kind == AttachmentKind.document }
+                        var composedText = msg.content
+
+                        if (docAttachments.isNotEmpty()) {
+                            val docBlocks = docAttachments.mapNotNull { doc ->
+                                val text = doc.extractedText?.takeIf { it.isNotEmpty() } ?: return@mapNotNull null
+                                val pageMeta = doc.pageCount?.let { " pages=\"$it\"" }.orEmpty()
+                                val truncMeta = if (doc.truncated) " truncated=\"true\"" else ""
+                                "<attached_document name=\"${doc.filename}\"$pageMeta$truncMeta>\n$text\n</attached_document>"
+                            }
+                            if (docBlocks.isNotEmpty()) {
+                                val docsJoined = docBlocks.joinToString("\n\n")
+                                composedText = if (composedText.isEmpty()) docsJoined else "$docsJoined\n\n$composedText"
+                            }
+                        }
+
+                        val imageOCRBlocks = imageAttachments.mapNotNull { img ->
+                            val ocr = img.ocrText?.takeIf { it.isNotEmpty() } ?: return@mapNotNull null
+                            "<image_ocr name=\"${img.filename}\">\n$ocr\n</image_ocr>"
+                        }
+                        if (imageOCRBlocks.isNotEmpty()) {
+                            val ocrJoined = imageOCRBlocks.joinToString("\n\n")
+                            composedText = if (composedText.isEmpty()) ocrJoined else "$ocrJoined\n\n$composedText"
+                        }
+
+                        if (imageAttachments.isEmpty()) {
+                            result.add(buildJsonObject {
+                                put("role", JsonPrimitive("user"))
+                                put("content", JsonPrimitive(composedText))
+                            })
+                        } else {
+                            result.add(buildJsonObject {
+                                put("role", JsonPrimitive("user"))
+                                put("content", buildJsonArray {
+                                    if (composedText.isNotEmpty()) {
+                                        add(buildJsonObject {
+                                            put("type", JsonPrimitive("text"))
+                                            put("text", JsonPrimitive(composedText))
+                                        })
+                                    }
+                                    for (img in imageAttachments) {
+                                        val b64 = img.imageBase64 ?: continue
+                                        val dataURL = "data:${img.mimeType};base64,$b64"
+                                        add(buildJsonObject {
+                                            put("type", JsonPrimitive("image_url"))
+                                            put("image_url", buildJsonObject {
+                                                put("url", JsonPrimitive(dataURL))
+                                            })
+                                        })
+                                    }
+                                })
+                            })
+                        }
+                    }
+
+                    MessageRole.assistant -> {
+                        result.add(buildJsonObject {
+                            put("role", JsonPrimitive("assistant"))
+                            if (msg.content.isNotEmpty() || msg.toolCalls.isEmpty()) {
+                                put("content", JsonPrimitive(msg.content))
+                            } else {
+                                put("content", JsonNull)
+                            }
+                            if (msg.toolCalls.isNotEmpty()) {
+                                put("tool_calls", buildJsonArray {
+                                    for (tc in msg.toolCalls) {
+                                        add(buildJsonObject {
+                                            put("id", JsonPrimitive(tc.id))
+                                            put("type", JsonPrimitive("function"))
+                                            put("function", buildJsonObject {
+                                                put("name", JsonPrimitive(tc.toolName))
+                                                put("arguments", JsonPrimitive(tc.argumentsJSON))
+                                            })
+                                        })
+                                    }
+                                })
+                            }
+                        })
+                        for (tc in msg.toolCalls) {
+                            val out = tc.output ?: continue
+                            result.add(buildJsonObject {
+                                put("role", JsonPrimitive("tool"))
+                                put("tool_call_id", JsonPrimitive(tc.id))
+                                put("name", JsonPrimitive(tc.toolName))
+                                put("content", JsonPrimitive(out))
+                            })
+                        }
+                    }
+
+                    MessageRole.tool -> {
+                        result.add(buildJsonObject {
+                            put("role", JsonPrimitive("tool"))
+                            put("content", JsonPrimitive(msg.content))
+                            msg.toolCallID?.let { put("tool_call_id", JsonPrimitive(it)) }
+                            msg.toolName?.let { put("name", JsonPrimitive(it)) }
+                        })
+                    }
+                }
+            }
+            return result
+        }
+    }
+}
