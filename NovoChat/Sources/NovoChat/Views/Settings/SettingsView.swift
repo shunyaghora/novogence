@@ -11,12 +11,13 @@ struct SettingsView: View {
                     .font(.headline)
                 Spacer()
                 Picker("", selection: $appState.settingsSelectedTab) {
-                    Label("Connections & Models", systemImage: "server.rack").tag(SettingsTab.connections)
+                    Label("Connections", systemImage: "server.rack").tag(SettingsTab.connections)
+                    Label("Skills", systemImage: "doc.text.magnifyingglass").tag(SettingsTab.skills)
                     Label("MCP Servers", systemImage: "puzzlepiece.extension").tag(SettingsTab.mcp)
                     Label("Tools & Parsing", systemImage: "wrench.and.screwdriver").tag(SettingsTab.tools)
                 }
                 .pickerStyle(.segmented)
-                .frame(maxWidth: 460)
+                .frame(maxWidth: 520)
                 Spacer()
                 Button("Done") {
                     appState.saveConfig()
@@ -36,6 +37,8 @@ struct SettingsView: View {
                 switch appState.settingsSelectedTab {
                 case .connections:
                     ProvidersSettingsView(appState: appState)
+                case .skills:
+                    SkillsSettingsView(appState: appState)
                 case .mcp:
                     MCPSettingsView(appState: appState)
                 case .tools:

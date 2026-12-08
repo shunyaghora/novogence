@@ -27,6 +27,7 @@ public struct ChatRunConfiguration: Sendable {
     public var webSearchEnabled: Bool
     public var mcpServerConfigs: [MCPServerConfig]
     public var activeMCPServerIDs: Set<UUID>
+    public var activeSkills: [SkillDefinition]
 
     public init(
         provider: APIProviderConfig,
@@ -35,7 +36,8 @@ public struct ChatRunConfiguration: Sendable {
         generation: GenerationSettings,
         webSearchEnabled: Bool,
         mcpServerConfigs: [MCPServerConfig],
-        activeMCPServerIDs: Set<UUID>
+        activeMCPServerIDs: Set<UUID>,
+        activeSkills: [SkillDefinition] = []
     ) {
         self.provider = provider
         self.apiKey = apiKey
@@ -44,6 +46,7 @@ public struct ChatRunConfiguration: Sendable {
         self.webSearchEnabled = webSearchEnabled
         self.mcpServerConfigs = mcpServerConfigs
         self.activeMCPServerIDs = activeMCPServerIDs
+        self.activeSkills = activeSkills
     }
 }
 
@@ -97,10 +100,12 @@ public final class ChatOrchestrator: Sendable {
             )
         }
 
-        // Build base API messages
+        // Build base API messages (including any active .md skills)
+        let skillsContext = SkillManager.formatSkillsForSystemPrompt(config.activeSkills)
         var apiMessages = OpenAIClient.buildAPIMessages(
             from: history,
-            systemPrompt: config.generation.systemPrompt
+            systemPrompt: config.generation.systemPrompt,
+            extraSystemContext: skillsContext
         )
 
         var useTools = !tools.isEmpty
@@ -183,10 +188,12 @@ public final class ChatOrchestrator: Sendable {
                         record.output = formatted
                         record.status = .completed
                         record.durationMs = Int(Date().timeIntervalSince(start) * 1000)
+                        let webContext = "Use the following up-to-date DuckDuckGo web search results to answer the user's question accurately and cite URLs when helpful:\n\n\(formatted)"
+                        let combinedExtra = [skillsContext, webContext].compactMap { $0 }.joined(separator: "\n\n")
                         apiMessages = OpenAIClient.buildAPIMessages(
                             from: history,
                             systemPrompt: config.generation.systemPrompt,
-                            extraSystemContext: "Use the following up-to-date DuckDuckGo web search results to answer the user's question accurately and cite URLs when helpful:\n\n\(formatted)"
+                            extraSystemContext: combinedExtra
                         )
                     } catch {
                         record.output = "Web search failed: \(error.localizedDescription)"

@@ -58,21 +58,8 @@ struct MessageBubbleView: View {
 
     private var assistantRow: some View {
         HStack(alignment: .top, spacing: 12) {
-            ZStack {
-                Circle()
-                    .fill(
-                        LinearGradient(
-                            colors: [Color.accentColor.opacity(0.85), Color.indigo],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
-                        )
-                    )
-                    .frame(width: 28, height: 28)
-                Image(systemName: "sparkles")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(.white)
-            }
-            .padding(.top, 2)
+            AppBrandIconView(size: 28, cornerRadius: 7)
+                .padding(.top, 2)
 
             VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 6) {

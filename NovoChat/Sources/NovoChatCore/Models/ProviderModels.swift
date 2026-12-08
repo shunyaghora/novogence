@@ -121,6 +121,8 @@ public struct AppConfig: Codable, Sendable, Equatable {
     public var mcpServers: [MCPServerConfig]
     public var webSearchEnabledByDefault: Bool
     public var useKeychainForSecrets: Bool
+    public var additionalSkillDirectories: [String]
+    public var defaultEnabledSkillIDs: Set<String>
 
     public init(
         providers: [APIProviderConfig] = [APIProviderConfig.defaultLMStudio()],
@@ -129,7 +131,9 @@ public struct AppConfig: Codable, Sendable, Equatable {
         generation: GenerationSettings = GenerationSettings(),
         mcpServers: [MCPServerConfig] = [],
         webSearchEnabledByDefault: Bool = false,
-        useKeychainForSecrets: Bool = false
+        useKeychainForSecrets: Bool = false,
+        additionalSkillDirectories: [String] = [],
+        defaultEnabledSkillIDs: Set<String> = []
     ) {
         self.providers = providers
         self.defaultProviderID = defaultProviderID ?? providers.first?.id
@@ -138,5 +142,33 @@ public struct AppConfig: Codable, Sendable, Equatable {
         self.mcpServers = mcpServers
         self.webSearchEnabledByDefault = webSearchEnabledByDefault
         self.useKeychainForSecrets = useKeychainForSecrets
+        self.additionalSkillDirectories = additionalSkillDirectories
+        self.defaultEnabledSkillIDs = defaultEnabledSkillIDs
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case providers
+        case defaultProviderID
+        case defaultModelID
+        case generation
+        case mcpServers
+        case webSearchEnabledByDefault
+        case useKeychainForSecrets
+        case additionalSkillDirectories
+        case defaultEnabledSkillIDs
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let decodedProviders = try c.decodeIfPresent([APIProviderConfig].self, forKey: .providers) ?? [APIProviderConfig.defaultLMStudio()]
+        self.providers = decodedProviders.isEmpty ? [APIProviderConfig.defaultLMStudio()] : decodedProviders
+        self.defaultProviderID = try c.decodeIfPresent(UUID.self, forKey: .defaultProviderID) ?? self.providers.first?.id
+        self.defaultModelID = try c.decodeIfPresent(String.self, forKey: .defaultModelID)
+        self.generation = try c.decodeIfPresent(GenerationSettings.self, forKey: .generation) ?? GenerationSettings()
+        self.mcpServers = try c.decodeIfPresent([MCPServerConfig].self, forKey: .mcpServers) ?? []
+        self.webSearchEnabledByDefault = try c.decodeIfPresent(Bool.self, forKey: .webSearchEnabledByDefault) ?? false
+        self.useKeychainForSecrets = try c.decodeIfPresent(Bool.self, forKey: .useKeychainForSecrets) ?? false
+        self.additionalSkillDirectories = try c.decodeIfPresent([String].self, forKey: .additionalSkillDirectories) ?? []
+        self.defaultEnabledSkillIDs = try c.decodeIfPresent(Set<String>.self, forKey: .defaultEnabledSkillIDs) ?? []
     }
 }

@@ -13,6 +13,7 @@ A fast, zero-dependency, native macOS desktop chat application (inspired by Open
   - **Documents**: Local parsing via Apple `PDFKit` (with on-device `Vision` OCR fallback for scanned PDFs), local `.docx` / `.xlsx` XML parsing, `AppKit` `.doc`/`.rtf`/`.odt`, CSV/TSV Markdown tables, HTML text extraction, Markdown, JSON, and source code.
 - **DuckDuckGo Local Web Search**: Built-in `web_search` and `fetch_webpage` tools running 100% locally with zero API keys, plus automatic pre-fetch fallback for models that do not support native tool calling.
 - **Configurable MCP Servers**: Native Swift JSON-RPC 2.0 client supporting both **Stdio** (local subprocesses like `npx`, `uvx`, `python3`) and **Streamable HTTP / SSE** MCP servers, standard `mcpServers` JSON import/export, per-tool toggles, optional tool execution approval prompts, and stderr log inspection.
+- **Markdown Skills (`.md`)**: Create, edit, import, or scan local folders of `.md` / `SKILL.md` instruction files (with optional YAML frontmatter), toggle skills per chat, set default skills, or invoke any skill inline with `/skill-name`.
 - **Rich Chat UI**: Streaming responses, collapsible `<think>` / `reasoning_content` blocks, collapsible tool-call cards, Markdown tables, and fenced code blocks with one-click Copy.
 
 ## Requirements

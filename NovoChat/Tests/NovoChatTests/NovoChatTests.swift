@@ -337,4 +337,85 @@ struct NovoChatTests {
 
         await manager.disconnectAll()
     }
+
+    // MARK: - Markdown Skills (.md) Support
+
+    @Test("Markdown skills parse YAML frontmatter, plain .md files, SKILL.md subdirectories, and slash invocations")
+    func markdownSkillsParsingDiscoveryAndSlashInvocation() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("novochat-skills-test-\(UUID().uuidString)", isDirectory: true)
+        let managedDir = tempDir.appendingPathComponent("managed", isDirectory: true)
+        let externalDir = tempDir.appendingPathComponent("external", isDirectory: true)
+        let subSkillDir = externalDir.appendingPathComponent("swift-reviewer", isDirectory: true)
+        try FileManager.default.createDirectory(at: managedDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: subSkillDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        // 1. Save a managed skill via SkillManager
+        let saved = try SkillManager.saveManagedSkill(
+            name: "Concise Writer",
+            description: "Writes crisp, bulleted technical summaries.",
+            instructions: "Always respond with short, clear bullet points.",
+            managedDirectory: managedDir
+        )
+        #expect(saved.slug == "concise-writer")
+        #expect(saved.isManaged == true)
+
+        // 2. Write a SKILL.md inside a subdirectory in an external skills folder
+        let externalSkillMD = """
+        ---
+        name: Swift Reviewer
+        description: Audits Swift 6 concurrency and memory safety
+        ---
+        Check for Sendable conformance, retain cycles, and actor isolation issues.
+        """
+        try externalSkillMD.write(
+            to: subSkillDir.appendingPathComponent("SKILL.md"),
+            atomically: true,
+            encoding: .utf8
+        )
+
+        // 3. Write a plain .md skill without frontmatter
+        let plainMD = "# SQL Optimizer\nFocus on index usage and query plans.\nExplain EXPLAIN output."
+        try plainMD.write(
+            to: externalDir.appendingPathComponent("sql-opt.md"),
+            atomically: true,
+            encoding: .utf8
+        )
+
+        let discovered = SkillManager.loadSkills(
+            managedDirectory: managedDir,
+            additionalDirectories: [externalDir.path]
+        )
+        #expect(discovered.count == 3)
+        #expect(discovered.contains(where: { $0.name == "Concise Writer" && $0.isManaged }))
+        #expect(discovered.contains(where: { $0.name == "Swift Reviewer" && !$0.isManaged }))
+        #expect(discovered.contains(where: { $0.name == "SQL Optimizer" && $0.description.contains("index usage") }))
+
+        // 4. Slash-command extraction & system prompt formatting
+        let slash = SkillManager.extractSlashInvokedSkill(
+            from: "/swift-reviewer please inspect this actor",
+            availableSkills: discovered
+        )
+        #expect(slash?.skill.name == "Swift Reviewer")
+        #expect(slash?.remainder == "please inspect this actor")
+
+        let formatted = SkillManager.formatSkillsForSystemPrompt(discovered)
+        #expect(formatted?.contains("<skill name=\"Swift Reviewer\"") == true)
+        #expect(formatted?.contains("Always respond with short, clear bullet points.") == true)
+
+        // 5. Backwards-compatible AppConfig decoding without skill fields
+        let legacyConfigJSON = """
+        {
+          "providers": [{"id": "\(UUID().uuidString)", "name": "LM Studio", "baseURL": "http://127.0.0.1:1234/v1", "customHeaders": [], "allowSelfSignedTLS": false, "manualModelIDs": []}],
+          "generation": {"systemPrompt": "Hi", "temperature": 0.7, "topP": 0.95, "timeoutSeconds": 120, "maxToolIterations": 10, "maxDocumentCharacters": 60000, "enableImageOCR": false, "enableScannedPDFOCR": true, "preFetchWebSearchFallback": true},
+          "mcpServers": [],
+          "webSearchEnabledByDefault": false,
+          "useKeychainForSecrets": false
+        }
+        """
+        let decodedLegacy = try JSONDecoder().decode(AppConfig.self, from: Data(legacyConfigJSON.utf8))
+        #expect(decodedLegacy.additionalSkillDirectories.isEmpty)
+        #expect(decodedLegacy.defaultEnabledSkillIDs.isEmpty)
+    }
 }

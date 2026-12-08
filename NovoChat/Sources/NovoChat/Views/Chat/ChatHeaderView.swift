@@ -112,7 +112,7 @@ struct ChatHeaderView: View {
                 HStack(spacing: 5) {
                     Image(systemName: "wrench.and.screwdriver")
                         .font(.caption)
-                    let activeCount = (appState.webSearchEnabled ? 1 : 0) + appState.activeMCPToolCount
+                    let activeCount = (appState.webSearchEnabled ? 1 : 0) + appState.activeMCPToolCount + appState.activeSkills.count
                     if activeCount > 0 {
                         Text("\(activeCount)")
                             .font(.caption2.weight(.bold))
@@ -303,6 +303,43 @@ struct ChatHeaderView: View {
                 }
             }
             .toggleStyle(.switch)
+
+            Divider()
+
+            HStack {
+                Text("Skills (.md)")
+                    .font(.subheadline.weight(.semibold))
+                Spacer()
+                Button("Manage...") {
+                    showingToolsPopover = false
+                    appState.settingsSelectedTab = .skills
+                    appState.showingSettingsSheet = true
+                }
+                .font(.caption)
+                .buttonStyle(.link)
+            }
+
+            if appState.availableSkills.isEmpty {
+                Text("No .md skills installed yet.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else {
+                ForEach(appState.availableSkills.prefix(6)) { skill in
+                    Toggle(isOn: Binding(
+                        get: { appState.activeSkillIDs.contains(skill.id) },
+                        set: { _ in appState.toggleSkillForCurrentChat(id: skill.id) }
+                    )) {
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(skill.name)
+                                .font(.callout.weight(.medium))
+                            Text("/\(skill.slug)")
+                                .font(.caption2.monospaced())
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .toggleStyle(.switch)
+                }
+            }
 
             Divider()
 

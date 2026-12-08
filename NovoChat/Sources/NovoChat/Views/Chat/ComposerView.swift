@@ -7,9 +7,92 @@ struct ComposerView: View {
     @Bindable var appState: AppState
     @State private var previewAttachment: ChatAttachment?
     @State private var editorHeight: CGFloat = 36
+    @State private var showingSkillsPopover = false
+
+    private var slashMatchingSkills: [SkillDefinition] {
+        let trimmed = appState.composerText.trimmingCharacters(in: .whitespaces)
+        guard trimmed.hasPrefix("/"), !trimmed.contains(" "), !trimmed.contains("\n") else {
+            return []
+        }
+        let query = String(trimmed.dropFirst()).lowercased()
+        if query.isEmpty {
+            return Array(appState.availableSkills.prefix(6))
+        }
+        return appState.availableSkills.filter {
+            $0.slug.lowercased().contains(query) || $0.name.localizedCaseInsensitiveContains(query)
+        }.prefix(6).map { $0 }
+    }
 
     var body: some View {
         VStack(spacing: 8) {
+            // Slash-command `/skill` inline autocomplete strip
+            if !slashMatchingSkills.isEmpty {
+                VStack(alignment: .leading, spacing: 2) {
+                    ForEach(slashMatchingSkills) { skill in
+                        Button {
+                            appState.activeSkillIDs.insert(skill.id)
+                            appState.composerText = ""
+                            appState.showToast("Activated skill: \(skill.name)")
+                        } label: {
+                            HStack(spacing: 8) {
+                                Image(systemName: "doc.text.magnifyingglass")
+                                    .font(.caption)
+                                    .foregroundStyle(.teal)
+                                Text("/\(skill.slug)")
+                                    .font(.callout.monospaced().weight(.semibold))
+                                Text(skill.description.isEmpty ? skill.name : skill.description)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                Spacer()
+                                if appState.activeSkillIDs.contains(skill.id) {
+                                    Text("Active")
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(.green)
+                                }
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(6)
+                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Color.primary.opacity(0.12), lineWidth: 1))
+            }
+
+            // Active Skills chips bar (quick visibility + one-click dismiss)
+            if !appState.activeSkills.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(appState.activeSkills) { skill in
+                            HStack(spacing: 5) {
+                                Image(systemName: "doc.text.magnifyingglass")
+                                    .font(.caption2)
+                                    .foregroundStyle(.teal)
+                                Text(skill.name)
+                                    .font(.caption.weight(.medium))
+                                Button {
+                                    appState.toggleSkillForCurrentChat(id: skill.id)
+                                } label: {
+                                    Image(systemName: "xmark")
+                                        .font(.system(size: 9, weight: .bold))
+                                        .foregroundStyle(.secondary)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(Color.teal.opacity(0.12), in: Capsule())
+                            .overlay(Capsule().strokeBorder(Color.teal.opacity(0.3), lineWidth: 1))
+                        }
+                    }
+                    .padding(.horizontal, 4)
+                }
+            }
+
             // Pending Attachments Strip
             if !appState.pendingAttachments.isEmpty || appState.isProcessingAttachment {
                 ScrollView(.horizontal, showsIndicators: false) {
@@ -132,6 +215,36 @@ struct ComposerView: View {
                     .buttonStyle(.plain)
                     .help("Toggle local DuckDuckGo web search tool (⇧⌘W)")
 
+                    // Skills (.md) Pill + Popover
+                    Button {
+                        showingSkillsPopover.toggle()
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "doc.text.magnifyingglass")
+                            let activeCount = appState.activeSkills.count
+                            Text(activeCount > 0 ? "Skills (\(activeCount))" : "Skills")
+                        }
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(appState.activeSkills.isEmpty ? .secondary : Color.teal)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
+                        .background(
+                            appState.activeSkills.isEmpty ? Color.primary.opacity(0.05) : Color.teal.opacity(0.14),
+                            in: Capsule()
+                        )
+                        .overlay(
+                            Capsule().strokeBorder(
+                                appState.activeSkills.isEmpty ? Color.clear : Color.teal.opacity(0.35),
+                                lineWidth: 1
+                            )
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .help("Toggle Markdown skills (.md) for this chat, or type /skill-name")
+                    .popover(isPresented: $showingSkillsPopover, arrowEdge: .top) {
+                        skillsPopover
+                    }
+
                     // MCP Tools Pill
                     Button {
                         appState.settingsSelectedTab = .mcp
@@ -201,6 +314,71 @@ struct ComposerView: View {
         .sheet(item: $previewAttachment) { att in
             AttachmentPreviewSheet(attachment: att)
         }
+    }
+
+    private var skillsPopover: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("Markdown Skills (.md)")
+                    .font(.headline)
+                Spacer()
+                Button("Manage...") {
+                    showingSkillsPopover = false
+                    appState.settingsSelectedTab = .skills
+                    appState.showingSettingsSheet = true
+                }
+                .font(.caption)
+                .buttonStyle(.link)
+            }
+
+            if appState.availableSkills.isEmpty {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("No .md skills found yet.")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                    Button("Add or Import Skills...") {
+                        showingSkillsPopover = false
+                        appState.settingsSelectedTab = .skills
+                        appState.showingSettingsSheet = true
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                }
+                .padding(.vertical, 6)
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(appState.availableSkills) { skill in
+                            let isOn = appState.activeSkillIDs.contains(skill.id)
+                            Toggle(isOn: Binding(
+                                get: { isOn },
+                                set: { _ in appState.toggleSkillForCurrentChat(id: skill.id) }
+                            )) {
+                                VStack(alignment: .leading, spacing: 1) {
+                                    HStack(spacing: 4) {
+                                        Text(skill.name)
+                                            .font(.callout.weight(.medium))
+                                        Text("/\(skill.slug)")
+                                            .font(.caption2.monospaced())
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    if !skill.description.isEmpty {
+                                        Text(skill.description)
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(2)
+                                    }
+                                }
+                            }
+                            .toggleStyle(.switch)
+                        }
+                    }
+                }
+                .frame(maxHeight: 260)
+            }
+        }
+        .padding(14)
+        .frame(width: 310)
     }
 
     private func openFilePicker() {

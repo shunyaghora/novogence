@@ -43,10 +43,12 @@ final class AppState {
     var pendingAttachments: [ChatAttachment] = []
     var isProcessingAttachment = false
 
-    // Tools & MCP
+    // Tools, Skills & MCP
     var webSearchEnabled: Bool = false
     var activeMCPServerIDs: Set<UUID> = []
     var mcpSnapshots: [UUID: MCPServerSnapshot] = [:]
+    var availableSkills: [SkillDefinition] = []
+    var activeSkillIDs: Set<String> = []
 
     // Generation state
     var isGenerating = false
@@ -103,6 +105,10 @@ final class AppState {
         return count
     }
 
+    var activeSkills: [SkillDefinition] {
+        availableSkills.filter { activeSkillIDs.contains($0.id) }
+    }
+
     // MARK: - Bootstrap
 
     func bootstrap() async {
@@ -124,6 +130,9 @@ final class AppState {
         self.selectedModelID = loaded.defaultModelID ?? ""
         self.webSearchEnabled = loaded.webSearchEnabledByDefault
         self.activeMCPServerIDs = Set(loaded.mcpServers.filter(\.enabled).map(\.id))
+
+        // Load local .md skills
+        reloadSkills()
 
         // Always start in Temporary Mode by default
         startNewTemporaryChat()
@@ -247,6 +256,8 @@ final class AppState {
         pendingAttachments = []
         composerText = ""
         errorBanner = nil
+        let validIDs = Set(availableSkills.map(\.id))
+        activeSkillIDs = config.defaultEnabledSkillIDs.intersection(validIDs)
     }
 
     func reloadSidebar() async {
@@ -478,9 +489,20 @@ final class AppState {
             return
         }
 
+        // Detect optional `/skill-slug` prefix invocation
+        var finalText = text
+        var turnExtraSkill: SkillDefinition?
+        if let slashMatch = SkillManager.extractSlashInvokedSkill(from: text, availableSkills: availableSkills) {
+            turnExtraSkill = slashMatch.skill
+            activeSkillIDs.insert(slashMatch.skill.id)
+            if !slashMatch.remainder.isEmpty {
+                finalText = slashMatch.remainder
+            }
+        }
+
         let userMessage = ChatMessage(
             role: .user,
-            content: text,
+            content: finalText,
             attachments: pendingAttachments
         )
         composerText = ""
@@ -492,7 +514,7 @@ final class AppState {
         currentConversation.modelID = model
         currentConversation.updatedAt = Date()
 
-        startAssistantGeneration(provider: provider, modelID: model)
+        startAssistantGeneration(provider: provider, modelID: model, extraSkill: turnExtraSkill)
     }
 
     func regenerateLastResponse() {
@@ -526,9 +548,17 @@ final class AppState {
         }
     }
 
-    private func startAssistantGeneration(provider: APIProviderConfig, modelID: String) {
+    private func startAssistantGeneration(
+        provider: APIProviderConfig,
+        modelID: String,
+        extraSkill: SkillDefinition? = nil
+    ) {
         isGenerating = true
         let history = currentConversation.messages
+        var skillsForTurn = activeSkills
+        if let extraSkill, !skillsForTurn.contains(where: { $0.id == extraSkill.id }) {
+            skillsForTurn.append(extraSkill)
+        }
         let runConfig = ChatRunConfiguration(
             provider: provider,
             apiKey: apiKeys[provider.id],
@@ -536,7 +566,8 @@ final class AppState {
             generation: config.generation,
             webSearchEnabled: webSearchEnabled,
             mcpServerConfigs: config.mcpServers,
-            activeMCPServerIDs: activeMCPServerIDs
+            activeMCPServerIDs: activeMCPServerIDs,
+            activeSkills: skillsForTurn
         )
 
         generationTask = Task {
@@ -626,6 +657,102 @@ final class AppState {
         saveConfig()
     }
 
+    // MARK: - Skills (.md) Management
+
+    func reloadSkills() {
+        let loaded = SkillManager.loadSkills(
+            additionalDirectories: config.additionalSkillDirectories
+        )
+        availableSkills = loaded
+        let validIDs = Set(loaded.map(\.id))
+        activeSkillIDs = activeSkillIDs.intersection(validIDs)
+        for defID in config.defaultEnabledSkillIDs where validIDs.contains(defID) {
+            if currentConversation.messages.isEmpty {
+                activeSkillIDs.insert(defID)
+            }
+        }
+    }
+
+    func toggleSkillForCurrentChat(id: String) {
+        if activeSkillIDs.contains(id) {
+            activeSkillIDs.remove(id)
+        } else {
+            activeSkillIDs.insert(id)
+        }
+    }
+
+    func toggleDefaultSkill(id: String) {
+        if config.defaultEnabledSkillIDs.contains(id) {
+            config.defaultEnabledSkillIDs.remove(id)
+        } else {
+            config.defaultEnabledSkillIDs.insert(id)
+            activeSkillIDs.insert(id)
+        }
+        saveConfig()
+    }
+
+    func importSkillFiles(urls: [URL]) {
+        do {
+            let imported = try SkillManager.importSkillFiles(urls: urls)
+            reloadSkills()
+            if !imported.isEmpty {
+                showToast("Imported \(imported.count) skill\(imported.count == 1 ? "" : "s")")
+            }
+        } catch {
+            errorBanner = "Skill import failed: \(error.localizedDescription)"
+        }
+    }
+
+    @discardableResult
+    func saveManagedSkill(
+        existingFilePath: String? = nil,
+        name: String,
+        description: String,
+        instructions: String
+    ) -> SkillDefinition? {
+        do {
+            let saved = try SkillManager.saveManagedSkill(
+                existingFilePath: existingFilePath,
+                name: name,
+                description: description,
+                instructions: instructions
+            )
+            reloadSkills()
+            showToast("Saved skill \"\(saved.name)\"")
+            return saved
+        } catch {
+            errorBanner = "Failed to save skill: \(error.localizedDescription)"
+            return nil
+        }
+    }
+
+    func deleteSkill(_ skill: SkillDefinition) {
+        do {
+            try SkillManager.deleteManagedSkill(skill)
+            activeSkillIDs.remove(skill.id)
+            config.defaultEnabledSkillIDs.remove(skill.id)
+            saveConfig()
+            reloadSkills()
+            showToast("Deleted skill \"\(skill.name)\"")
+        } catch {
+            errorBanner = error.localizedDescription
+        }
+    }
+
+    func addSkillDirectory(path: String) {
+        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !config.additionalSkillDirectories.contains(trimmed) else { return }
+        config.additionalSkillDirectories.append(trimmed)
+        saveConfig()
+        reloadSkills()
+    }
+
+    func removeSkillDirectory(path: String) {
+        config.additionalSkillDirectories.removeAll { $0 == path }
+        saveConfig()
+        reloadSkills()
+    }
+
     func showToast(_ message: String) {
         statusToast = message
         Task {
@@ -639,6 +766,7 @@ final class AppState {
 
 enum SettingsTab: String, Hashable {
     case connections
+    case skills
     case mcp
     case tools
 }
