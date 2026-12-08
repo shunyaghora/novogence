@@ -11,31 +11,10 @@ struct SidebarView: View {
             // Brand + New Temporary Chat button
             VStack(spacing: 10) {
                 HStack(spacing: 8) {
-                    ZStack {
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .fill(
-                                LinearGradient(
-                                    colors: [Color.accentColor, Color.indigo],
-                                    startPoint: .topLeading,
-                                    endPoint: .bottomTrailing
-                                )
-                            )
-                            .frame(width: 26, height: 26)
-                        Image(systemName: "sparkles")
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(.white)
-                    }
+                    AppBrandIconView(size: 26, cornerRadius: 7)
                     Text("NovoChat")
                         .font(.system(size: 16, weight: .bold))
                     Spacer()
-                    Button {
-                        appState.startNewTemporaryChat()
-                    } label: {
-                        Image(systemName: "square.and.pencil")
-                            .font(.system(size: 14, weight: .medium))
-                    }
-                    .buttonStyle(.borderless)
-                    .help("New Temporary Chat (⌘N)")
                 }
 
                 Button {
@@ -97,7 +76,7 @@ struct SidebarView: View {
                 .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
             }
             .padding(.horizontal, 12)
-            .padding(.top, 12)
+            .padding(.top, 10)
             .padding(.bottom, 10)
 
             Divider()

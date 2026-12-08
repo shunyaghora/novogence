@@ -112,77 +112,65 @@ struct ChatView: View {
     }
 
     private var welcomeView: some View {
-        VStack(spacing: 20) {
-            Spacer()
+        ScrollView {
+            VStack(spacing: 18) {
+                AppBrandIconView(size: 58, cornerRadius: 15)
+                    .shadow(color: Color.accentColor.opacity(0.22), radius: 12, y: 4)
 
-            ZStack {
-                RoundedRectangle(cornerRadius: 18, style: .continuous)
-                    .fill(
-                        LinearGradient(
-                            colors: [Color.accentColor, Color.indigo],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
-                        )
-                    )
-                    .frame(width: 58, height: 58)
-                    .shadow(color: Color.accentColor.opacity(0.28), radius: 14, y: 5)
-                Image(systemName: "sparkles")
-                    .font(.system(size: 26, weight: .semibold))
-                    .foregroundStyle(.white)
-            }
-
-            VStack(spacing: 6) {
-                Text("Welcome to NovoChat")
-                    .font(.title.weight(.bold))
-                Text("Temporary Mode is active — conversations are not saved until you click Save Chat (⌘S).")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-            }
-
-            if appState.selectedModelID.isEmpty {
-                HStack(spacing: 10) {
-                    Image(systemName: "server.rack")
-                        .foregroundStyle(.orange)
-                    Text("Connect your LM Studio or OpenAI-compatible server to start chatting.")
+                VStack(spacing: 6) {
+                    Text("Welcome to NovoChat")
+                        .font(.title.weight(.bold))
+                    Text("Temporary Mode is active — conversations are not saved until you click Save Chat (⌘S).")
                         .font(.callout)
-                    Button("Configure Server") {
-                        appState.settingsSelectedTab = .connections
-                        appState.showingSettingsSheet = true
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
                 }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 10)
-                .background(Color.orange.opacity(0.1), in: RoundedRectangle(cornerRadius: 10))
-            }
 
-            HStack(spacing: 12) {
-                featureCard(
-                    icon: "doc.viewfinder",
-                    color: .blue,
-                    title: "Local Docs & Vision",
-                    subtitle: "Drop PDFs, DOCX, XLSX, CSV, code, or images"
-                )
-                featureCard(
-                    icon: "globe",
-                    color: .teal,
-                    title: "DuckDuckGo Search",
-                    subtitle: "Built-in local web search with zero API keys"
-                )
-                featureCard(
-                    icon: "puzzlepiece.extension",
-                    color: .purple,
-                    title: "MCP Servers",
-                    subtitle: "Connect local stdio or remote HTTP MCP tools"
-                )
-            }
-            .frame(maxWidth: 680)
+                if appState.selectedModelID.isEmpty {
+                    HStack(spacing: 10) {
+                        Image(systemName: "server.rack")
+                            .foregroundStyle(.orange)
+                        Text("Connect your LM Studio or OpenAI-compatible server to start chatting.")
+                            .font(.callout)
+                        Button("Configure Server") {
+                            appState.settingsSelectedTab = .connections
+                            appState.showingSettingsSheet = true
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+                    .background(Color.orange.opacity(0.1), in: RoundedRectangle(cornerRadius: 10))
+                }
 
-            Spacer()
+                HStack(spacing: 12) {
+                    featureCard(
+                        icon: "doc.viewfinder",
+                        color: .blue,
+                        title: "Local Docs & Vision",
+                        subtitle: "Drop PDFs, DOCX, XLSX, CSV, code, or images"
+                    )
+                    featureCard(
+                        icon: "globe",
+                        color: .teal,
+                        title: "DuckDuckGo Search",
+                        subtitle: "Built-in local web search with zero API keys"
+                    )
+                    featureCard(
+                        icon: "puzzlepiece.extension",
+                        color: .purple,
+                        title: "MCP Servers",
+                        subtitle: "Connect local stdio or remote HTTP MCP tools"
+                    )
+                }
+                .frame(maxWidth: 680)
+            }
+            .padding(.horizontal, 24)
+            .padding(.vertical, 28)
+            .frame(maxWidth: .infinity)
         }
-        .padding(.horizontal, 24)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     private func featureCard(icon: String, color: Color, title: String, subtitle: String) -> some View {

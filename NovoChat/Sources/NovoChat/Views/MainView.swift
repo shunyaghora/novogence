@@ -1,5 +1,36 @@
+import AppKit
 import NovoChatCore
 import SwiftUI
+
+struct AppBrandIconView: View {
+    let size: CGFloat
+    let cornerRadius: CGFloat
+
+    var body: some View {
+        if let appIcon = NSApp.applicationIconImage {
+            Image(nsImage: appIcon)
+                .resizable()
+                .scaledToFit()
+                .frame(width: size, height: size)
+                .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+        } else {
+            ZStack {
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .fill(
+                        LinearGradient(
+                            colors: [Color.accentColor, Color.indigo],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                    )
+                    .frame(width: size, height: size)
+                Image(systemName: "sparkles")
+                    .font(.system(size: size * 0.46, weight: .semibold))
+                    .foregroundStyle(.white)
+            }
+        }
+    }
+}
 
 struct MainView: View {
     @Bindable var appState: AppState

@@ -6,6 +6,7 @@ import UniformTypeIdentifiers
 struct ComposerView: View {
     @Bindable var appState: AppState
     @State private var previewAttachment: ChatAttachment?
+    @State private var editorHeight: CGFloat = 36
 
     var body: some View {
         VStack(spacing: 8) {
@@ -80,6 +81,7 @@ struct ComposerView: View {
             VStack(spacing: 8) {
                 ComposerTextEditor(
                     text: $appState.composerText,
+                    measuredHeight: $editorHeight,
                     placeholder: "Message \(appState.selectedModelID.isEmpty ? "NovoChat" : appState.selectedModelID)... (Enter to send, Shift+Enter for newline)",
                     onSubmit: {
                         appState.sendMessage()
@@ -88,7 +90,7 @@ struct ComposerView: View {
                         appState.attachImageFromPasteboard()
                     }
                 )
-                .frame(minHeight: 40, maxHeight: 150)
+                .frame(height: editorHeight)
 
                 HStack(spacing: 8) {
                     // Attach Files / Images Button
@@ -221,12 +223,16 @@ struct ComposerView: View {
     }
 }
 
-/// Custom AppKit-backed NSTextView for reliable Enter-to-send, Shift+Enter newline, and Cmd+V image paste.
+/// Custom AppKit-backed NSTextView for reliable Enter-to-send, Shift+Enter newline, Cmd+V image paste, and compact auto-sizing.
 struct ComposerTextEditor: NSViewRepresentable {
     @Binding var text: String
+    @Binding var measuredHeight: CGFloat
     let placeholder: String
     let onSubmit: () -> Void
     let onPasteImage: () -> Bool
+
+    private static let minHeight: CGFloat = 34
+    private static let maxHeight: CGFloat = 136
 
     func makeCoordinator() -> Coordinator {
         Coordinator(self)
@@ -256,20 +262,28 @@ struct ComposerTextEditor: NSViewRepresentable {
         textView.string = text
 
         scrollView.documentView = textView
+        DispatchQueue.main.async {
+            context.coordinator.recalculateHeight(for: textView)
+        }
         return scrollView
     }
 
     func updateNSView(_ nsView: NSScrollView, context: Context) {
+        context.coordinator.parent = self
         guard let textView = nsView.documentView as? SubmittingTextView else { return }
         textView.onSubmit = onSubmit
         textView.onPasteImage = onPasteImage
         textView.placeholderString = placeholder
         if textView.string != text {
             textView.string = text
+            DispatchQueue.main.async {
+                context.coordinator.recalculateHeight(for: textView)
+            }
         }
         textView.needsDisplay = true
     }
 
+    @MainActor
     final class Coordinator: NSObject, NSTextViewDelegate {
         var parent: ComposerTextEditor
         init(_ parent: ComposerTextEditor) { self.parent = parent }
@@ -277,7 +291,24 @@ struct ComposerTextEditor: NSViewRepresentable {
         func textDidChange(_ notification: Notification) {
             guard let textView = notification.object as? NSTextView else { return }
             parent.text = textView.string
+            recalculateHeight(for: textView)
             textView.needsDisplay = true
+        }
+
+        func recalculateHeight(for textView: NSTextView) {
+            guard let layoutManager = textView.layoutManager,
+                  let textContainer = textView.textContainer else { return }
+            layoutManager.ensureLayout(for: textContainer)
+            let usedRect = layoutManager.usedRect(for: textContainer)
+            let inset = textView.textContainerInset.height * 2
+            let contentHeight = usedRect.height + inset + 4
+            let clamped = min(max(contentHeight, ComposerTextEditor.minHeight), ComposerTextEditor.maxHeight)
+            if abs(parent.measuredHeight - clamped) > 0.5 {
+                let target = clamped
+                DispatchQueue.main.async {
+                    self.parent.measuredHeight = target
+                }
+            }
         }
     }
 }

@@ -37,8 +37,12 @@ cp "$BIN_PATH" "$MACOS_DIR/$APP_NAME"
 chmod +x "$MACOS_DIR/$APP_NAME"
 cp "$ROOT_DIR/Resources/Info.plist" "$CONTENTS_DIR/Info.plist"
 
-echo "==> Generating AppIcon.icns..."
-swift - "$RESOURCES_DIR/AppIcon.icns" <<'EOF'
+if [[ -f "$ROOT_DIR/Resources/AppIcon.icns" ]]; then
+    echo "==> Copying custom AppIcon.icns..."
+    cp "$ROOT_DIR/Resources/AppIcon.icns" "$RESOURCES_DIR/AppIcon.icns"
+else
+    echo "==> Generating fallback AppIcon.icns..."
+    swift - "$RESOURCES_DIR/AppIcon.icns" <<'EOF'
 import CoreGraphics
 import Foundation
 import ImageIO
@@ -156,6 +160,7 @@ withUnsafeBytes(of: &totalLen) { icns.append(contentsOf: $0) }
 icns.append(body)
 try icns.write(to: outURL)
 EOF
+fi
 
 echo "==> Ad-hoc code signing $APP_BUNDLE..."
 codesign --force --deep --sign - "$APP_BUNDLE" >/dev/null 2>&1 || true

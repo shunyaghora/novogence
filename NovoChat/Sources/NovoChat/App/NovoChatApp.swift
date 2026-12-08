@@ -3,10 +3,26 @@ import SwiftUI
 
 final class NovoChatAppDelegate: NSObject, NSApplicationDelegate {
     var onTerminate: (@MainActor () async -> Void)?
+    var onReopenMainWindow: (@MainActor () -> Void)?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
         NSApp.activate(ignoringOtherApps: true)
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if !flag {
+            if let minimized = sender.windows.first(where: { $0.isMiniaturized }) {
+                minimized.deminiaturize(nil)
+                minimized.makeKeyAndOrderFront(nil)
+            } else {
+                Task { @MainActor [weak self] in
+                    self?.onReopenMainWindow?()
+                }
+            }
+            sender.activate(ignoringOtherApps: true)
+        }
+        return true
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -24,23 +40,31 @@ final class NovoChatAppDelegate: NSObject, NSApplicationDelegate {
 @main
 struct NovoChatApp: App {
     @NSApplicationDelegateAdaptor(NovoChatAppDelegate.self) var appDelegate
+    @Environment(\.openWindow) private var openWindow
     @State private var appState = AppState()
 
     var body: some Scene {
-        WindowGroup("NovoChat") {
+        Window("NovoChat", id: "main") {
             MainView(appState: appState)
-                .frame(minWidth: 940, minHeight: 620)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(WindowMinSizeConfigurator(minSize: NSSize(width: 820, height: 560)))
                 .onAppear {
                     appDelegate.onTerminate = { [appState] in
                         await appState.shutdown()
                     }
+                    appDelegate.onReopenMainWindow = { [openWindow] in
+                        openWindow(id: "main")
+                        NSApp.activate(ignoringOtherApps: true)
+                    }
                 }
         }
+        .defaultSize(width: 1120, height: 740)
         .windowStyle(.titleBar)
-        .windowToolbarStyle(.unified(showsTitle: false))
         .commands {
             CommandGroup(replacing: .newItem) {
                 Button("New Temporary Chat") {
+                    openWindow(id: "main")
+                    NSApp.activate(ignoringOtherApps: true)
                     appState.startNewTemporaryChat()
                 }
                 .keyboardShortcut("n", modifiers: .command)
@@ -80,10 +104,38 @@ struct NovoChatApp: App {
                 Divider()
 
                 Button("Settings...") {
+                    openWindow(id: "main")
+                    NSApp.activate(ignoringOtherApps: true)
                     appState.showingSettingsSheet = true
                 }
                 .keyboardShortcut(",", modifiers: .command)
             }
+        }
+    }
+}
+
+/// Ensures the backing NSWindow enforces the exact minimum content size so SwiftUI never clips top/bottom views.
+private struct WindowMinSizeConfigurator: NSViewRepresentable {
+    let minSize: NSSize
+
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView()
+        DispatchQueue.main.async {
+            apply(to: view.window)
+        }
+        return view
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        DispatchQueue.main.async {
+            apply(to: nsView.window)
+        }
+    }
+
+    private func apply(to window: NSWindow?) {
+        guard let window else { return }
+        if window.contentMinSize != minSize {
+            window.contentMinSize = minSize
         }
     }
 }
