@@ -304,24 +304,27 @@ final class AppState {
         showToast("Saved chat \"\(cleanedTitle)\"")
     }
 
-    func generateAITitleForCurrentChat() async -> String {
+    func generateAITitleForCurrentChat() async throws -> String {
         guard let provider = activeProvider,
               !selectedModelID.isEmpty,
               let firstUser = currentConversation.messages.first(where: { $0.role == .user }) else {
             return currentConversation.suggestedTitle
         }
-        let firstAssistant = currentConversation.messages.first(where: { $0.role == .assistant })?.content ?? ""
-        do {
-            return try await openAIClient.generateTitle(
-                provider: provider,
-                apiKey: apiKeys[provider.id],
-                modelID: selectedModelID,
-                userPrompt: firstUser.content,
-                assistantReply: firstAssistant
-            )
-        } catch {
-            return currentConversation.suggestedTitle
+        var userSummary = firstUser.content.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !firstUser.attachments.isEmpty {
+            let fileNames = firstUser.attachments.map(\.filename).joined(separator: ", ")
+            userSummary = userSummary.isEmpty
+                ? "Attached files: \(fileNames)"
+                : "\(userSummary) [Attachments: \(fileNames)]"
         }
+        let firstAssistant = currentConversation.messages.first(where: { $0.role == .assistant })?.content ?? ""
+        return try await openAIClient.generateTitle(
+            provider: provider,
+            apiKey: apiKeys[provider.id],
+            modelID: selectedModelID,
+            userPrompt: userSummary,
+            assistantReply: firstAssistant
+        )
     }
 
     func renameConversation(id: UUID, newTitle: String) async {

@@ -372,28 +372,28 @@ public final class OpenAIClient: Sendable {
         modelID: String,
         userPrompt: String,
         assistantReply: String,
-        timeoutSeconds: Double = 30
+        timeoutSeconds: Double = 60
     ) async throws -> String {
         guard let url = provider.endpointURL(path: "/chat/completions") else {
             throw OpenAIClientError.invalidURL(provider.baseURL)
         }
         let snippet = """
-        User: \(userPrompt.prefix(400))
-        Assistant: \(assistantReply.prefix(400))
+        User: \(userPrompt.prefix(600))
+        Assistant: \(assistantReply.prefix(600))
         """
         let body: JSONValue = .object([
             "model": .string(modelID),
             "stream": .bool(false),
             "temperature": .double(0.3),
-            "max_tokens": .int(24),
+            "max_tokens": .int(1024),
             "messages": .array([
                 .object([
                     "role": .string("system"),
-                    "content": .string("Generate a short 3 to 6 word title for this conversation. Output ONLY the plain title with no quotes, punctuation, or thinking tags.")
+                    "content": .string("You generate concise conversation titles. Reply with ONLY a plain 3 to 6 word title summarizing the topic. Do not include quotes, markdown, labels like 'Title:', or explanations.")
                 ]),
                 .object([
                     "role": .string("user"),
-                    "content": .string(snippet)
+                    "content": .string("Create a short 3 to 6 word title for this conversation:\n\n\(snippet)")
                 ])
             ])
         ])
@@ -414,16 +414,52 @@ public final class OpenAIClient: Sendable {
         }
 
         let json = try JSONDecoder().decode(JSONValue.self, from: data)
-        var rawTitle = json["choices"]?[0]?["message"]?["content"]?.stringValue ?? ""
-        // Strip any <think>...</think> if a reasoning model emits one
-        if let endThink = rawTitle.range(of: "</think>") {
-            rawTitle = String(rawTitle[endThink.upperBound...])
+        let rawContent = json["choices"]?[0]?["message"]?["content"]?.stringValue ?? ""
+        guard let cleaned = Self.extractCleanTitle(from: rawContent) else {
+            throw OpenAIClientError.decodingError("Model returned an empty title (reasoning may have exhausted tokens).")
         }
-        let cleaned = rawTitle
+        return cleaned
+    }
+
+    public static func extractCleanTitle(from rawResponse: String) -> String? {
+        var text = rawResponse
+        // Remove closed <think>...</think> blocks (case-insensitive, multiline)
+        if let regex = try? NSRegularExpression(pattern: "(?is)<think>.*?</think>") {
+            text = regex.stringByReplacingMatches(
+                in: text,
+                range: NSRange(text.startIndex..., in: text),
+                withTemplate: ""
+            )
+        }
+        // If an unclosed <think> tag remains, discard everything from <think> onward
+        if let unclosed = text.range(of: "<think>", options: .caseInsensitive) {
+            text = String(text[..<unclosed.lowerBound])
+        }
+        // Pick the first meaningful non-empty line
+        let lines = text
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard var line = lines.first else { return nil }
+
+        // Strip common prefixes like "Title:" or Markdown headings
+        for prefix in ["title:", "chat title:", "conversation title:", "### ", "## ", "# "] {
+            if line.lowercased().hasPrefix(prefix) {
+                line = String(line.dropFirst(prefix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
+        // Strip surrounding markdown bold/code and quotes
+        line = line
+            .replacingOccurrences(of: "**", with: "")
+            .replacingOccurrences(of: "`", with: "")
+            .trimmingCharacters(in: CharacterSet(charactersIn: "\"'“”‘’*"))
             .trimmingCharacters(in: .whitespacesAndNewlines)
-            .trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
-            .replacingOccurrences(of: "\n", with: " ")
-        return cleaned.isEmpty ? "Saved Chat" : String(cleaned.prefix(80))
+        while line.hasSuffix(".") || line.hasSuffix(":") {
+            line.removeLast()
+            line = line.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        guard !line.isEmpty else { return nil }
+        return String(line.prefix(80))
     }
 
     /// Converts conversation messages into OpenAI-compatible JSON message payloads (supporting vision images, document context, and tool calls).

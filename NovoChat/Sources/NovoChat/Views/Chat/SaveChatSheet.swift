@@ -7,6 +7,7 @@ struct SaveChatSheet: View {
 
     @State private var title: String = ""
     @State private var isGeneratingTitle = false
+    @State private var titleError: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -31,9 +32,14 @@ struct SaveChatSheet: View {
                     Spacer()
                     Button {
                         isGeneratingTitle = true
+                        titleError = nil
                         Task {
-                            let generated = await appState.generateAITitleForCurrentChat()
-                            title = generated
+                            do {
+                                let generated = try await appState.generateAITitleForCurrentChat()
+                                title = generated
+                            } catch {
+                                titleError = error.localizedDescription
+                            }
                             isGeneratingTitle = false
                         }
                     } label: {
@@ -57,6 +63,13 @@ struct SaveChatSheet: View {
                     .onSubmit {
                         saveAndClose()
                     }
+
+                if let titleError {
+                    Text(titleError)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                        .lineLimit(2)
+                }
             }
 
             HStack {

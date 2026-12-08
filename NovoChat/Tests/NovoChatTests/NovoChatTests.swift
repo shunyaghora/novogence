@@ -418,4 +418,18 @@ struct NovoChatTests {
         #expect(decodedLegacy.additionalSkillDirectories.isEmpty)
         #expect(decodedLegacy.defaultEnabledSkillIDs.isEmpty)
     }
+
+    @Test("AI title extraction strips think blocks, prefixes, quotes, and rejects empty/truncated thinking")
+    func aiTitleExtractionHandlesReasoningModels() {
+        let withThink = "<think>\nLet me summarize this chat...\n</think>\n\nTitle: \"SwiftUI Window Layout Fixes.\"\n"
+        #expect(OpenAIClient.extractCleanTitle(from: withThink) == "SwiftUI Window Layout Fixes")
+
+        let withMarkdown = "**LM Studio MCP Setup**"
+        #expect(OpenAIClient.extractCleanTitle(from: withMarkdown) == "LM Studio MCP Setup")
+
+        let truncatedThink = "<think>Thinking about what title to choose..."
+        #expect(OpenAIClient.extractCleanTitle(from: truncatedThink) == nil)
+
+        #expect(OpenAIClient.extractCleanTitle(from: "   \n  ") == nil)
+    }
 }
