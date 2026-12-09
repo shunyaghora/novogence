@@ -14,6 +14,8 @@ import com.novogence.novotunes.NovoTunesApplication
 /**
  * Background Media3 MediaSessionService providing Android media notification controls,
  * lockscreen artwork/metadata, and Bluetooth/headset transport button support.
+ *
+ * Lifecycle is managed cleanly by Media3 via MediaController binding (never manual startForegroundService).
  */
 class PlaybackService : MediaSessionService() {
     private var mediaSession: MediaSession? = null
@@ -41,7 +43,7 @@ class PlaybackService : MediaSessionService() {
                     COMMAND_SEEK_TO_NEXT,
                     COMMAND_SEEK_TO_NEXT_MEDIA_ITEM,
                     COMMAND_SEEK_TO_PREVIOUS,
-                    COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM -> engine.state.value.currentTrack != null
+                    COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM -> true
                     else -> super.isCommandAvailable(command)
                 }
             }
@@ -86,14 +88,21 @@ class PlaybackService : MediaSessionService() {
         mediaSession
 
     override fun onTaskRemoved(rootIntent: Intent?) {
-        val player = mediaSession?.player
-        if (player == null || !player.playWhenReady || player.mediaItemCount == 0) {
+        try {
+            val player = mediaSession?.player
+            if (player == null || !player.playWhenReady || player.mediaItemCount == 0) {
+                stopSelf()
+            }
+        } catch (_: Throwable) {
             stopSelf()
         }
     }
 
     override fun onDestroy() {
-        mediaSession?.release()
+        try {
+            mediaSession?.release()
+        } catch (_: Throwable) {
+        }
         mediaSession = null
         super.onDestroy()
     }

@@ -58,6 +58,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -498,13 +499,17 @@ private fun PlaybackAndCacheTab(
                 )
                 Spacer(modifier = Modifier.height(10.dp))
 
+                var sliderCacheMB by remember(state.config.remoteCacheMaxMB) {
+                    mutableIntStateOf(state.config.remoteCacheMaxMB.coerceIn(128, 4096))
+                }
+
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
                     Text("Maximum cache size", style = MaterialTheme.typography.bodyMedium)
                     Text(
-                        text = "${state.config.remoteCacheMaxMB} MB",
+                        text = "$sliderCacheMB MB",
                         style = MaterialTheme.typography.bodyMedium,
                         fontWeight = FontWeight.SemiBold,
                         color = MaterialTheme.colorScheme.primary
@@ -512,10 +517,12 @@ private fun PlaybackAndCacheTab(
                 }
 
                 Slider(
-                    value = state.config.remoteCacheMaxMB.toFloat().coerceIn(128f, 4096f),
+                    value = sliderCacheMB.toFloat(),
                     onValueChange = { raw ->
-                        val stepped = ((raw / 128f).roundToInt() * 128).coerceIn(128, 4096)
-                        onCacheLimitChanged(stepped)
+                        sliderCacheMB = ((raw / 128f).roundToInt() * 128).coerceIn(128, 4096)
+                    },
+                    onValueChangeFinished = {
+                        onCacheLimitChanged(sliderCacheMB)
                     },
                     valueRange = 128f..4096f,
                     steps = 30
@@ -596,19 +603,25 @@ fun SourceEditorDialog(
     var sshPrivateKey by remember(existingSource) { mutableStateOf("") }
     var sshKeyModified by remember(existingSource) { mutableStateOf(false) }
 
-    // Apply externally picked folder URI or SSH key content
-    if (pickedLocalTreeUri != null) {
-        location = pickedLocalTreeUri
-        if (name.isBlank()) {
-            name = pickedLocalTreeUri.substringAfterLast("%2F").substringAfterLast('/')
-                .substringAfterLast(':').ifBlank { "Local Music" }
+    // Apply externally picked folder URI or SSH key content safely outside composition
+    LaunchedEffect(pickedLocalTreeUri, pickedSshKeyContent) {
+        var consumed = false
+        if (pickedLocalTreeUri != null) {
+            location = pickedLocalTreeUri
+            if (name.isBlank()) {
+                name = pickedLocalTreeUri.substringAfterLast("%2F").substringAfterLast('/')
+                    .substringAfterLast(':').ifBlank { "Local Music" }
+            }
+            consumed = true
         }
-        onClearPickedValues()
-    }
-    if (pickedSshKeyContent != null) {
-        sshPrivateKey = pickedSshKeyContent
-        sshKeyModified = true
-        onClearPickedValues()
+        if (pickedSshKeyContent != null) {
+            sshPrivateKey = pickedSshKeyContent
+            sshKeyModified = true
+            consumed = true
+        }
+        if (consumed) {
+            onClearPickedValues()
+        }
     }
 
     AlertDialog(

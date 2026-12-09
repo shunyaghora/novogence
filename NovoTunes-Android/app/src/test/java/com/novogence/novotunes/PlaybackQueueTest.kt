@@ -115,4 +115,27 @@ class PlaybackQueueTest {
         assertEquals(tracks[2].id, jumped?.id)
         assertTrue(qJump.upcomingTracks.any { it.id == extraEnd.id })
     }
+
+    @Test
+    fun duplicateQueueEntriesAndEmptyQueueAreSafe() {
+        val empty = PlaybackQueue()
+        assertNull(empty.currentTrack)
+        assertNull(empty.advanceNext().second)
+        assertNull(empty.movePrevious().second)
+        assertNull(empty.jumpTo("missing").second)
+
+        val tracks = sampleTracks(2)
+        var q = PlaybackQueue().withQueue(tracks, startingAtTrackId = tracks[0].id)
+        // Re-enqueue track[0] twice (same track ID)
+        q = q.withEnqueuedNext(tracks[0]).withAppended(tracks[0])
+        assertEquals(4, q.orderedTracks.size)
+
+        val (q2, next) = q.advanceNext()
+        assertEquals(tracks[0].id, next?.id)
+        assertEquals(1, q2.currentOrderIndex)
+
+        val cleared = q2.cleared()
+        assertNull(cleared.currentTrack)
+        assertTrue(cleared.orderedTracks.isEmpty())
+    }
 }

@@ -332,20 +332,26 @@ data class FolderNode(
         return null
     }
 
-    fun replaceTrack(updated: Track): FolderNode {
-        val idx = directTracks.indexOfFirst { it.id == updated.id }
-        if (idx >= 0) {
-            val copy = directTracks.toMutableList()
-            copy[idx] = updated
-            return copy(directTracks = copy)
-        }
+    fun replaceTrack(updated: Track): FolderNode = replaceTracks(mapOf(updated.id to updated))
+
+    fun replaceTracks(updates: Map<String, Track>): FolderNode {
+        if (updates.isEmpty()) return this
         var changed = false
+        val newDirect = directTracks.map { track ->
+            val replacement = updates[track.id]
+            if (replacement != null && replacement != track) {
+                changed = true
+                replacement
+            } else {
+                track
+            }
+        }
         val newChildren = subfolders.map { child ->
-            val replaced = child.replaceTrack(updated)
+            val replaced = child.replaceTracks(updates)
             if (replaced !== child) changed = true
             replaced
         }
-        return if (changed) copy(subfolders = newChildren) else this
+        return if (changed) copy(directTracks = newDirect, subfolders = newChildren) else this
     }
 
     companion object {
@@ -385,16 +391,19 @@ object FolderTreeBuilder {
 
         fun freeze(node: MutableNode): FolderNode {
             val sortedTracks = node.tracks.sortedWith { lhs, rhs ->
-                val lNum = lhs.trackNumber
-                val rNum = rhs.trackNumber
-                if (lNum != null && rNum != null && lNum != rNum) {
-                    lNum.compareTo(rNum)
+                val numCmp = (lhs.trackNumber ?: Int.MAX_VALUE).compareTo(rhs.trackNumber ?: Int.MAX_VALUE)
+                if (numCmp != 0) {
+                    numCmp
                 } else {
-                    AudioFileSupport.naturalCompare(lhs.fileName, rhs.fileName)
+                    val nameCmp = AudioFileSupport.naturalCompare(lhs.fileName, rhs.fileName)
+                    if (nameCmp != 0) nameCmp else lhs.id.compareTo(rhs.id)
                 }
             }
             val sortedChildren = node.children.values
-                .sortedWith { a, b -> AudioFileSupport.naturalCompare(a.name, b.name) }
+                .sortedWith { a, b ->
+                    val nameCmp = AudioFileSupport.naturalCompare(a.name, b.name)
+                    if (nameCmp != 0) nameCmp else a.relativePath.compareTo(b.relativePath)
+                }
                 .map(::freeze)
 
             return FolderNode(

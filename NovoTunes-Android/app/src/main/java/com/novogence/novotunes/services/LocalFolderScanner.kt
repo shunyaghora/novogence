@@ -118,7 +118,15 @@ class LocalFolderScanner(private val context: Context) {
             }
         }
 
+        val seenNames = hashSetOf<String>()
         for (item in audioFiles) {
+            val isDuplicateName = !seenNames.add(item.name.lowercase())
+            val explicitId = if (isDuplicateName) {
+                val baseRel = if (relativeFolderPath.isEmpty()) item.name else "$relativeFolderPath/${item.name}"
+                "${source.id}::$baseRel#${item.uriString.hashCode()}"
+            } else {
+                null
+            }
             tracks.add(
                 Track.create(
                     sourceId = source.id,
@@ -127,7 +135,8 @@ class LocalFolderScanner(private val context: Context) {
                     fileName = item.name,
                     location = TrackLocation.LocalUri(item.uriString),
                     fileSize = item.size,
-                    folderArtworkUri = folderCoverUri
+                    folderArtworkUri = folderCoverUri,
+                    explicitId = explicitId
                 )
             )
         }

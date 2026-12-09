@@ -2,7 +2,7 @@ package com.novogence.novotunes.ui.components
 
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -16,7 +16,7 @@ import com.novogence.novotunes.R
 @Composable
 fun AppBrandIcon(
     size: Dp = 64.dp,
-    cornerRadius: Dp = 16.dp,
+    @Suppress("UNUSED_PARAMETER") cornerRadius: Dp = 16.dp,
     modifier: Modifier = Modifier
 ) {
     Image(
@@ -25,7 +25,7 @@ fun AppBrandIcon(
         contentScale = ContentScale.Crop,
         modifier = modifier
             .size(size)
-            .shadow(elevation = 6.dp, shape = RoundedCornerShape(cornerRadius))
-            .clip(RoundedCornerShape(cornerRadius))
+            .shadow(elevation = 6.dp, shape = CircleShape)
+            .clip(CircleShape)
     )
 }

@@ -22,7 +22,8 @@
 -dontwarn org.conscrypt.**
 -dontwarn org.openjsse.**
 
-# SMBJ / BouncyCastle / ASN1
+# SMBJ / BouncyCastle / ASN1 / MBassador event bus
+-keepattributes Signature,EnclosingMethod,RuntimeVisibleAnnotations
 -dontwarn com.hierynomus.**
 -dontwarn org.bouncycastle.**
 -dontwarn net.engio.mbassy.**
@@ -31,6 +32,7 @@
 -dontwarn java.lang.management.**
 -keep class com.hierynomus.** { *; }
 -keep class org.bouncycastle.** { *; }
+-keep class net.engio.mbassy.** { *; }
 
 # JSch (SSH / SFTP)
 -dontwarn com.jcraft.jsch.**

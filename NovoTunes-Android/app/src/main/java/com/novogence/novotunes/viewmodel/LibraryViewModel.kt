@@ -17,6 +17,7 @@ import com.novogence.novotunes.data.models.TrackLocation
 import com.novogence.novotunes.data.storage.RemoteCacheManager
 import com.novogence.novotunes.playback.AudioPlayerEngine
 import com.novogence.novotunes.playback.PlayerUiState
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
@@ -28,6 +29,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.io.File
 
 sealed class SidebarSelection {
@@ -140,18 +143,14 @@ data class LibraryUiState(
 
     private fun sortTracks(tracks: List<Track>): List<Track> {
         val comparator = Comparator<Track> { lhs, rhs ->
-            when (sortOption) {
+            val primary = when (sortOption) {
                 TrackSortOption.FILENAME -> {
-                    if (lhs.relativeFolderPath != rhs.relativeFolderPath) {
-                        AudioFileSupport.naturalCompare(lhs.relativeFolderPath, rhs.relativeFolderPath)
+                    val folderCmp = AudioFileSupport.naturalCompare(lhs.relativeFolderPath, rhs.relativeFolderPath)
+                    if (folderCmp != 0) {
+                        folderCmp
                     } else {
-                        val lNum = lhs.trackNumber
-                        val rNum = rhs.trackNumber
-                        if (lNum != null && rNum != null && lNum != rNum) {
-                            lNum.compareTo(rNum)
-                        } else {
-                            AudioFileSupport.naturalCompare(lhs.fileName, rhs.fileName)
-                        }
+                        val numCmp = (lhs.trackNumber ?: Int.MAX_VALUE).compareTo(rhs.trackNumber ?: Int.MAX_VALUE)
+                        if (numCmp != 0) numCmp else AudioFileSupport.naturalCompare(lhs.fileName, rhs.fileName)
                     }
                 }
 
@@ -164,11 +163,21 @@ data class LibraryUiState(
 
                 TrackSortOption.ALBUM -> {
                     val cmp = AudioFileSupport.naturalCompare(lhs.album, rhs.album)
-                    if (cmp != 0) cmp else AudioFileSupport.naturalCompare(lhs.fileName, rhs.fileName)
+                    if (cmp != 0) {
+                        cmp
+                    } else {
+                        val numCmp = (lhs.trackNumber ?: Int.MAX_VALUE).compareTo(rhs.trackNumber ?: Int.MAX_VALUE)
+                        if (numCmp != 0) numCmp else AudioFileSupport.naturalCompare(lhs.fileName, rhs.fileName)
+                    }
                 }
 
-                TrackSortOption.DURATION -> (lhs.durationSeconds ?: 0.0).compareTo(rhs.durationSeconds ?: 0.0)
+                TrackSortOption.DURATION -> {
+                    val lDur = lhs.durationSeconds?.takeIf { it.isFinite() && it >= 0.0 } ?: 0.0
+                    val rDur = rhs.durationSeconds?.takeIf { it.isFinite() && it >= 0.0 } ?: 0.0
+                    lDur.compareTo(rDur)
+                }
             }
+            if (primary != 0) primary else lhs.id.compareTo(rhs.id)
         }
         val sorted = tracks.sortedWith(comparator)
         return if (sortAscending) sorted else sorted.reversed()
@@ -190,19 +199,34 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
     val uiState: StateFlow<LibraryUiState> = _uiState.asStateFlow()
 
     private val enrichmentJobs = mutableMapOf<String, Job>()
+    private val configSaveMutex = Mutex()
+    private val metadataCallback: (Track) -> Unit = { updatedTrack ->
+        applyTrackMetadataUpdate(updatedTrack)
+    }
+    private val prefsCallback: () -> Unit = {
+        syncPlaybackPrefsToConfig()
+    }
 
     init {
-        player.onTrackMetadataUpdated = { updatedTrack ->
-            applyTrackMetadataUpdate(updatedTrack)
-        }
-        player.onPlaybackPreferencesChanged = {
-            syncPlaybackPrefsToConfig()
-        }
+        player.onTrackMetadataUpdated = metadataCallback
+        player.onPlaybackPreferencesChanged = prefsCallback
 
         viewModelScope.launch {
             refreshCacheSizeLabel()
             rescanAllSources()
         }
+    }
+
+    override fun onCleared() {
+        if (player.onTrackMetadataUpdated === metadataCallback) {
+            player.onTrackMetadataUpdated = null
+        }
+        if (player.onPlaybackPreferencesChanged === prefsCallback) {
+            player.onPlaybackPreferencesChanged = null
+        }
+        enrichmentJobs.values.forEach { it.cancel() }
+        enrichmentJobs.clear()
+        super.onCleared()
     }
 
     // Navigation & UI toggles
@@ -282,7 +306,7 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
             // Some providers may not support persistable permissions; still attempt scan
         }
 
-        val doc = DocumentFile.fromTreeUri(app, treeUri)
+        val doc = runCatching { DocumentFile.fromTreeUri(app, treeUri) }.getOrNull()
         val folderName = doc?.name?.takeIf { it.isNotBlank() }
             ?: treeUri.lastPathSegment?.substringAfterLast(':')?.substringAfterLast('/')
             ?: "Music Folder"
@@ -434,22 +458,31 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
     private fun startBackgroundMetadataEnrichment(sourceId: String, tracks: List<Track>) {
         enrichmentJobs.remove(sourceId)?.cancel()
         enrichmentJobs[sourceId] = viewModelScope.launch(Dispatchers.IO) {
+            val batch = LinkedHashMap<String, Track>()
+            var lastFlushMs = System.currentTimeMillis()
+
             for (track in tracks) {
                 if (!isActive) return@launch
-                val meta = when (val loc = track.location) {
-                    is TrackLocation.LocalUri -> app.metadataExtractor.extract(
-                        track = track,
-                        contentUri = Uri.parse(loc.uriString),
-                        includeArtwork = false
-                    )
+                val meta = try {
+                    when (val loc = track.location) {
+                        is TrackLocation.LocalUri -> app.metadataExtractor.extract(
+                            track = track,
+                            contentUri = Uri.parse(loc.uriString),
+                            includeArtwork = false
+                        )
 
-                    is TrackLocation.LocalFile -> app.metadataExtractor.extract(
-                        track = track,
-                        localFile = File(loc.path),
-                        includeArtwork = false
-                    )
+                        is TrackLocation.LocalFile -> app.metadataExtractor.extract(
+                            track = track,
+                            localFile = File(loc.path),
+                            includeArtwork = false
+                        )
 
-                    else -> continue
+                        else -> continue
+                    }
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Throwable) {
+                    continue
                 }
 
                 val updated = track.copy(
@@ -460,18 +493,34 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
                     durationSeconds = meta.durationSeconds ?: track.durationSeconds
                 )
                 if (updated != track) {
-                    applyTrackMetadataUpdate(updated)
+                    batch[updated.id] = updated
                 }
+
+                val now = System.currentTimeMillis()
+                if (batch.size >= 15 || (batch.isNotEmpty() && now - lastFlushMs >= 300L)) {
+                    applyTrackMetadataBatch(sourceId, batch.toMap())
+                    batch.clear()
+                    lastFlushMs = now
+                }
+            }
+
+            if (batch.isNotEmpty() && isActive) {
+                applyTrackMetadataBatch(sourceId, batch.toMap())
             }
         }
     }
 
     private fun applyTrackMetadataUpdate(updated: Track) {
+        applyTrackMetadataBatch(updated.sourceId, mapOf(updated.id to updated))
+    }
+
+    private fun applyTrackMetadataBatch(sourceId: String, updates: Map<String, Track>) {
+        if (updates.isEmpty()) return
         _uiState.update { state ->
-            val tree = state.sourceTrees[updated.sourceId] ?: return@update state
-            val replaced = tree.replaceTrack(updated)
+            val tree = state.sourceTrees[sourceId] ?: return@update state
+            val replaced = tree.replaceTracks(updates)
             if (replaced === tree) state
-            else state.copy(sourceTrees = state.sourceTrees + (updated.sourceId to replaced))
+            else state.copy(sourceTrees = state.sourceTrees + (sourceId to replaced))
         }
     }
 
@@ -512,12 +561,23 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
     }
 
     // Config & Cache
+    private fun persistConfigAsync(config: AppConfig) {
+        app.currentConfig = config
+        viewModelScope.launch(Dispatchers.IO) {
+            configSaveMutex.withLock {
+                try {
+                    app.configStore.save(config)
+                } catch (_: Throwable) {
+                }
+            }
+        }
+    }
+
     private fun saveConfig() {
         val state = _uiState.value
         val updated = state.config.copy(includeSubfoldersByDefault = state.includeSubfolders)
-        app.currentConfig = updated
         _uiState.update { it.copy(config = updated) }
-        app.configStore.save(updated)
+        persistConfigAsync(updated)
     }
 
     private fun syncPlaybackPrefsToConfig() {
@@ -527,16 +587,14 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
             repeatMode = pState.queue.repeatMode,
             volume = pState.volume.toDouble()
         )
-        app.currentConfig = updated
         _uiState.update { it.copy(config = updated) }
-        app.configStore.save(updated)
+        persistConfigAsync(updated)
     }
 
     fun updateCacheLimit(maxMB: Int) {
         val updated = _uiState.value.config.copy(remoteCacheMaxMB = maxMB)
-        app.currentConfig = updated
         _uiState.update { it.copy(config = updated) }
-        app.configStore.save(updated)
+        persistConfigAsync(updated)
         viewModelScope.launch {
             app.cacheManager.updateLimit(maxMB)
             app.cacheManager.pruneIfNeeded()

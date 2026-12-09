@@ -1,11 +1,14 @@
 package com.novogence.novotunes
 
 import android.Manifest
+import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
+import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -95,14 +98,41 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
+                fun launchFolderPicker(forDialog: Boolean) {
+                    pickingForDialog = forDialog
+                    try {
+                        folderPickerLauncher.launch(null)
+                    } catch (_: ActivityNotFoundException) {
+                        pickingForDialog = false
+                        Toast.makeText(
+                            this@MainActivity,
+                            "No folder picker found on this device. Enter the path manually in Settings.",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                }
+
+                fun launchSshKeyPicker() {
+                    try {
+                        sshKeyPickerLauncher.launch(arrayOf("*/*"))
+                    } catch (_: ActivityNotFoundException) {
+                        Toast.makeText(
+                            this@MainActivity,
+                            "No file picker found on this device. Paste the key directly instead.",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                }
+
+                BackHandler(enabled = state.showingSettings) {
+                    viewModel.setShowingSettings(false)
+                }
+
                 if (state.showingSettings) {
                     SettingsScreen(
                         viewModel = viewModel,
                         state = state,
-                        onPickLocalFolder = {
-                            pickingForDialog = false
-                            folderPickerLauncher.launch(null)
-                        },
+                        onPickLocalFolder = { launchFolderPicker(forDialog = false) },
                         onBack = { viewModel.setShowingSettings(false) }
                     )
                 } else {
@@ -110,10 +140,7 @@ class MainActivity : ComponentActivity() {
                         viewModel = viewModel,
                         state = state,
                         playerState = playerState,
-                        onPickLocalFolder = {
-                            pickingForDialog = false
-                            folderPickerLauncher.launch(null)
-                        }
+                        onPickLocalFolder = { launchFolderPicker(forDialog = false) }
                     )
                 }
 
@@ -140,13 +167,8 @@ class MainActivity : ComponentActivity() {
                         initialType = state.addSourceInitialType,
                         pickedLocalTreeUri = pickedTreeUriForDialog,
                         pickedSshKeyContent = pickedSshKeyForDialog,
-                        onRequestPickLocalFolder = {
-                            pickingForDialog = true
-                            folderPickerLauncher.launch(null)
-                        },
-                        onRequestPickSshKey = {
-                            sshKeyPickerLauncher.launch(arrayOf("*/*"))
-                        },
+                        onRequestPickLocalFolder = { launchFolderPicker(forDialog = true) },
+                        onRequestPickSshKey = { launchSshKeyPicker() },
                         onClearPickedValues = {
                             pickedTreeUriForDialog = null
                             pickedSshKeyForDialog = null

@@ -1,12 +1,11 @@
 package com.novogence.novotunes.playback
 
+import android.content.ComponentName
 import android.content.Context
-import android.content.Intent
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.net.Uri
-import android.os.Build
 import androidx.annotation.OptIn
+import androidx.core.content.ContextCompat
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
@@ -17,6 +16,9 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
+import androidx.media3.session.MediaController
+import androidx.media3.session.SessionToken
+import com.google.common.util.concurrent.ListenableFuture
 import com.novogence.novotunes.data.models.MusicSource
 import com.novogence.novotunes.data.models.PlaybackQueue
 import com.novogence.novotunes.data.models.RepeatMode
@@ -27,6 +29,7 @@ import com.novogence.novotunes.services.MetadataExtractor
 import com.novogence.novotunes.services.SftpService
 import com.novogence.novotunes.services.SmbService
 import com.novogence.novotunes.services.WebDAVService
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -74,17 +77,21 @@ class AudioPlayerEngine(
     private val _state = MutableStateFlow(
         PlayerUiState(
             queue = PlaybackQueue(shuffleEnabled = initialShuffle, repeatMode = initialRepeat),
-            volume = initialVolume.toFloat().coerceIn(0f, 1f)
+            volume = initialVolume.toFloat().takeIf { it.isFinite() }?.coerceIn(0f, 1f) ?: 1f
         )
     )
     val state: StateFlow<PlayerUiState> = _state.asStateFlow()
 
+    @Volatile
     var onTrackMetadataUpdated: ((Track) -> Unit)? = null
+
+    @Volatile
     var onPlaybackPreferencesChanged: (() -> Unit)? = null
 
     private var loadJob: Job? = null
     private var prefetchJob: Job? = null
     private var tickerJob: Job? = null
+    private var controllerFuture: ListenableFuture<MediaController>? = null
 
     val exoPlayer: ExoPlayer = ExoPlayer.Builder(context)
         .setAudioAttributes(
@@ -147,75 +154,109 @@ class AudioPlayerEngine(
         startPositionTicker()
     }
 
+    /**
+     * Binds to PlaybackService using Media3's MediaController so MediaSessionService
+     * automatically manages its foreground notification lifecycle without ever triggering
+     * ForegroundServiceDidNotStartInTimeException.
+     */
+    private fun ensureSessionConnected() {
+        if (controllerFuture != null) return
+        try {
+            val token = SessionToken(context, ComponentName(context, PlaybackService::class.java))
+            val future = MediaController.Builder(context, token).buildAsync()
+            future.addListener(
+                {
+                    try {
+                        future.get()
+                    } catch (_: Throwable) {
+                        controllerFuture = null
+                    }
+                },
+                ContextCompat.getMainExecutor(context)
+            )
+            controllerFuture = future
+        } catch (_: Throwable) {
+            controllerFuture = null
+        }
+    }
+
     private fun startPositionTicker() {
         tickerJob?.cancel()
         tickerJob = scope.launch {
             while (isActive) {
-                val player = exoPlayer
-                if (player.playbackState == Player.STATE_READY || player.playbackState == Player.STATE_BUFFERING) {
-                    val posSec = (player.currentPosition.coerceAtLeast(0L)) / 1000.0
-                    val durMs = player.duration
-                    val durSec = if (durMs != C.TIME_UNSET && durMs > 0) durMs / 1000.0 else _state.value.durationSeconds
-                    _state.update { current ->
-                        if (kotlin.math.abs(current.currentTimeSeconds - posSec) > 0.05 ||
-                            kotlin.math.abs(current.durationSeconds - durSec) > 0.25
-                        ) {
-                            current.copy(currentTimeSeconds = posSec, durationSeconds = durSec)
+                try {
+                    val player = exoPlayer
+                    if (player.playbackState == Player.STATE_READY || player.playbackState == Player.STATE_BUFFERING) {
+                        val posSec = (player.currentPosition.coerceAtLeast(0L)) / 1000.0
+                        val durMs = player.duration
+                        val durSec = if (durMs != C.TIME_UNSET && durMs > 0) {
+                            durMs / 1000.0
                         } else {
-                            current
+                            _state.value.durationSeconds.takeIf { it.isFinite() && it >= 0.0 } ?: 0.0
+                        }
+                        _state.update { current ->
+                            if (kotlin.math.abs(current.currentTimeSeconds - posSec) > 0.05 ||
+                                kotlin.math.abs(current.durationSeconds - durSec) > 0.25
+                            ) {
+                                current.copy(currentTimeSeconds = posSec, durationSeconds = durSec)
+                            } else {
+                                current
+                            }
                         }
                     }
+                } catch (_: Throwable) {
                 }
                 delay(250L)
             }
         }
     }
 
-    private fun ensurePlaybackServiceStarted() {
-        try {
-            val intent = Intent(context, PlaybackService::class.java)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                context.startForegroundService(intent)
-            } else {
-                context.startService(intent)
-            }
-        } catch (_: Exception) {
-            // Foreground service may be restricted if called from background; playback still continues in-process
-        }
-    }
-
     fun play(tracks: List<Track>, startingAtTrackId: String? = null) {
-        val updatedQueue = _state.value.queue.withQueue(tracks, startingAtTrackId)
-        _state.update { it.copy(queue = updatedQueue) }
-        val track = updatedQueue.currentTrack ?: return
-        startLoadingAndPlaying(track)
-    }
-
-    fun jumpToQueueTrack(trackId: String) {
-        val (updatedQueue, track) = _state.value.queue.jumpTo(trackId)
-        _state.update { it.copy(queue = updatedQueue) }
-        if (track != null) {
+        scope.launch {
+            val updatedQueue = _state.value.queue.withQueue(tracks, startingAtTrackId)
+            _state.update { it.copy(queue = updatedQueue) }
+            val track = updatedQueue.currentTrack ?: return@launch
             startLoadingAndPlaying(track)
         }
     }
 
+    fun jumpToQueueTrack(trackId: String) {
+        scope.launch {
+            val (updatedQueue, track) = _state.value.queue.jumpTo(trackId)
+            _state.update { it.copy(queue = updatedQueue) }
+            if (track != null) {
+                startLoadingAndPlaying(track)
+            }
+        }
+    }
+
     fun togglePlayPause() {
-        if (_state.value.currentTrack == null) return
-        if (exoPlayer.isPlaying) {
-            pause()
-        } else {
-            resume()
+        scope.launch {
+            if (_state.value.currentTrack == null) return@launch
+            if (exoPlayer.isPlaying) {
+                pauseInternal()
+            } else {
+                resumeInternal()
+            }
         }
     }
 
     fun pause() {
+        scope.launch { pauseInternal() }
+    }
+
+    private fun pauseInternal() {
         exoPlayer.pause()
         _state.update { it.copy(isPlaying = false) }
     }
 
     fun resume() {
+        scope.launch { resumeInternal() }
+    }
+
+    private fun resumeInternal() {
         if (_state.value.currentTrack == null) return
-        ensurePlaybackServiceStarted()
+        ensureSessionConnected()
         if (exoPlayer.playbackState == Player.STATE_ENDED) {
             exoPlayer.seekTo(0)
         }
@@ -224,6 +265,12 @@ class AudioPlayerEngine(
     }
 
     fun stop() {
+        scope.launch {
+            stopInternal()
+        }
+    }
+
+    private fun stopInternal() {
         loadJob?.cancel()
         prefetchJob?.cancel()
         exoPlayer.stop()
@@ -240,94 +287,123 @@ class AudioPlayerEngine(
     }
 
     fun clearQueue() {
-        stop()
-        _state.update { it.copy(queue = it.queue.cleared()) }
+        scope.launch {
+            stopInternal()
+            _state.update { it.copy(queue = it.queue.cleared()) }
+        }
     }
 
     fun nextTrack(automatic: Boolean = false) {
-        val currentState = _state.value
-        if (automatic && currentState.queue.repeatMode == RepeatMode.ONE && currentState.currentTrack != null) {
-            seekTo(0.0)
-            exoPlayer.play()
-            _state.update { it.copy(isPlaying = true) }
-            return
-        }
+        scope.launch {
+            val currentState = _state.value
+            if (automatic && currentState.queue.repeatMode == RepeatMode.ONE && currentState.currentTrack != null) {
+                seekToInternal(0.0)
+                exoPlayer.play()
+                _state.update { it.copy(isPlaying = true) }
+                return@launch
+            }
 
-        val (updatedQueue, next) = currentState.queue.advanceNext(automatic = automatic)
-        _state.update { it.copy(queue = updatedQueue) }
-        if (next != null) {
-            startLoadingAndPlaying(next)
-        } else {
-            exoPlayer.pause()
-            _state.update { it.copy(isPlaying = false, currentTimeSeconds = 0.0) }
+            val (updatedQueue, next) = currentState.queue.advanceNext(automatic = automatic)
+            _state.update { it.copy(queue = updatedQueue) }
+            if (next != null) {
+                startLoadingAndPlaying(next)
+            } else {
+                exoPlayer.pause()
+                _state.update { it.copy(isPlaying = false, currentTimeSeconds = 0.0) }
+            }
         }
     }
 
     fun previousTrack() {
-        val currentSec = (exoPlayer.currentPosition.coerceAtLeast(0L)) / 1000.0
-        if (currentSec > 3.0) {
-            seekTo(0.0)
-            return
-        }
-        val (updatedQueue, prev) = _state.value.queue.movePrevious()
-        _state.update { it.copy(queue = updatedQueue) }
-        if (prev != null) {
-            startLoadingAndPlaying(prev)
+        scope.launch {
+            val currentSec = (exoPlayer.currentPosition.coerceAtLeast(0L)) / 1000.0
+            if (currentSec > 3.0) {
+                seekToInternal(0.0)
+                return@launch
+            }
+            val (updatedQueue, prev) = _state.value.queue.movePrevious()
+            _state.update { it.copy(queue = updatedQueue) }
+            if (prev != null) {
+                startLoadingAndPlaying(prev)
+            }
         }
     }
 
     fun seekTo(seconds: Double) {
-        val dur = _state.value.durationSeconds.coerceAtLeast(0.0)
-        val clamped = if (dur > 0.0) seconds.coerceIn(0.0, dur) else seconds.coerceAtLeast(0.0)
+        scope.launch { seekToInternal(seconds) }
+    }
+
+    private fun seekToInternal(seconds: Double) {
+        val safeSec = seconds.takeIf { it.isFinite() } ?: 0.0
+        val dur = _state.value.durationSeconds.takeIf { it.isFinite() && it >= 0.0 } ?: 0.0
+        val clamped = if (dur > 0.0) safeSec.coerceIn(0.0, dur) else safeSec.coerceAtLeast(0.0)
         exoPlayer.seekTo((clamped * 1000.0).toLong())
         _state.update { it.copy(currentTimeSeconds = clamped) }
     }
 
-    fun setVolume(volume: Float) {
-        val clamped = volume.coerceIn(0f, 1f)
-        val muted = _state.value.isMuted
-        exoPlayer.volume = if (muted) 0f else clamped
-        _state.update { it.copy(volume = clamped) }
+    fun setVolume(volume: Float, persist: Boolean = true) {
+        scope.launch {
+            val clamped = volume.takeIf { it.isFinite() }?.coerceIn(0f, 1f) ?: 1f
+            val muted = _state.value.isMuted
+            exoPlayer.volume = if (muted) 0f else clamped
+            _state.update { it.copy(volume = clamped) }
+            if (persist) {
+                onPlaybackPreferencesChanged?.invoke()
+            }
+        }
+    }
+
+    fun persistPlaybackPreferences() {
         onPlaybackPreferencesChanged?.invoke()
     }
 
     fun toggleMute() {
-        val newMuted = !_state.value.isMuted
-        exoPlayer.volume = if (newMuted) 0f else _state.value.volume
-        _state.update { it.copy(isMuted = newMuted) }
+        scope.launch {
+            val newMuted = !_state.value.isMuted
+            exoPlayer.volume = if (newMuted) 0f else _state.value.volume
+            _state.update { it.copy(isMuted = newMuted) }
+        }
     }
 
     fun toggleShuffle() {
-        val updated = _state.value.queue.withShuffle(!_state.value.queue.shuffleEnabled)
-        _state.update { it.copy(queue = updated) }
-        onPlaybackPreferencesChanged?.invoke()
-        schedulePrefetchForNextTrack()
-    }
-
-    fun cycleRepeatMode() {
-        val updated = _state.value.queue.withNextRepeatMode()
-        _state.update { it.copy(queue = updated) }
-        onPlaybackPreferencesChanged?.invoke()
-        schedulePrefetchForNextTrack()
-    }
-
-    fun enqueueNext(track: Track) {
-        val wasEmpty = _state.value.currentTrack == null
-        val updated = _state.value.queue.withEnqueuedNext(track)
-        _state.update { it.copy(queue = updated) }
-        if (wasEmpty) {
-            updated.currentTrack?.let { startLoadingAndPlaying(it) }
-        } else {
+        scope.launch {
+            val updated = _state.value.queue.withShuffle(!_state.value.queue.shuffleEnabled)
+            _state.update { it.copy(queue = updated) }
+            onPlaybackPreferencesChanged?.invoke()
             schedulePrefetchForNextTrack()
         }
     }
 
+    fun cycleRepeatMode() {
+        scope.launch {
+            val updated = _state.value.queue.withNextRepeatMode()
+            _state.update { it.copy(queue = updated) }
+            onPlaybackPreferencesChanged?.invoke()
+            schedulePrefetchForNextTrack()
+        }
+    }
+
+    fun enqueueNext(track: Track) {
+        scope.launch {
+            val wasEmpty = _state.value.currentTrack == null
+            val updated = _state.value.queue.withEnqueuedNext(track)
+            _state.update { it.copy(queue = updated) }
+            if (wasEmpty) {
+                updated.currentTrack?.let { startLoadingAndPlaying(it) }
+            } else {
+                schedulePrefetchForNextTrack()
+            }
+        }
+    }
+
     fun appendToQueue(track: Track) {
-        val wasEmpty = _state.value.currentTrack == null
-        val updated = _state.value.queue.withAppended(track)
-        _state.update { it.copy(queue = updated) }
-        if (wasEmpty) {
-            updated.currentTrack?.let { startLoadingAndPlaying(it) }
+        scope.launch {
+            val wasEmpty = _state.value.currentTrack == null
+            val updated = _state.value.queue.withAppended(track)
+            _state.update { it.copy(queue = updated) }
+            if (wasEmpty) {
+                updated.currentTrack?.let { startLoadingAndPlaying(it) }
+            }
         }
     }
 
@@ -338,34 +414,70 @@ class AudioPlayerEngine(
     @OptIn(UnstableApi::class)
     private fun startLoadingAndPlaying(track: Track) {
         loadJob?.cancel()
-        ensurePlaybackServiceStarted()
+        ensureSessionConnected()
 
+        val initialDuration = track.durationSeconds?.takeIf { it.isFinite() && it >= 0.0 } ?: 0.0
         _state.update {
             it.copy(
                 lastPlaybackError = null,
                 isLoadingTrack = true,
                 currentTimeSeconds = 0.0,
-                durationSeconds = track.durationSeconds ?: 0.0,
+                durationSeconds = initialDuration,
                 currentArtwork = null
             )
         }
 
         loadJob = scope.launch {
             try {
-                // Quick local folder artwork preview before full extraction
-                val initialArtBytes = withContext(Dispatchers.IO) {
-                    metadataExtractor.loadLocalFolderArtwork(track.folderArtworkUri)
-                }
-                if (initialArtBytes != null) {
-                    decodeBitmap(initialArtBytes)?.let { bmp ->
-                        _state.update { it.copy(currentArtwork = bmp) }
+                val resolved = resolvePlayableAsset(track)
+
+                // For local & cached remote files (LocalUri, LocalFile, SMB, SFTP), extract metadata
+                // and scaled artwork upfront (~10-20ms) so MediaSession receives rich metadata on the
+                // very first MediaItem without needing mid-playback replaceMediaItem().
+                var activeTrack = track
+                var uiArtwork: Bitmap? = null
+                var notificationArtBytes: ByteArray? = null
+
+                if (resolved.localFile != null || resolved.contentUri != null) {
+                    val extracted = metadataExtractor.extract(
+                        track = track,
+                        localFile = resolved.localFile,
+                        contentUri = resolved.contentUri,
+                        includeArtwork = true
+                    )
+                    activeTrack = track.copy(
+                        title = extracted.title ?: track.title,
+                        artist = extracted.artist ?: track.artist,
+                        album = extracted.album ?: track.album,
+                        trackNumber = extracted.trackNumber ?: track.trackNumber,
+                        durationSeconds = extracted.durationSeconds ?: track.durationSeconds
+                    )
+                    val artRaw = extracted.artworkBytes
+                    if (artRaw != null) {
+                        val (bmp, notifBytes) = withContext(Dispatchers.Default) {
+                            MetadataExtractor.decodeScaledBitmap(artRaw, maxDimension = 512) to
+                                MetadataExtractor.encodeNotificationArtwork(artRaw, maxDimension = 384)
+                        }
+                        uiArtwork = bmp
+                        notificationArtBytes = notifBytes
+                    }
+
+                    _state.update { current ->
+                        current.copy(
+                            queue = current.queue.withUpdatedTrack(activeTrack),
+                            durationSeconds = activeTrack.durationSeconds?.takeIf { it.isFinite() && it > 0.0 }
+                                ?: current.durationSeconds,
+                            currentArtwork = uiArtwork
+                        )
+                    }
+                    if (activeTrack != track) {
+                        onTrackMetadataUpdated?.invoke(activeTrack)
                     }
                 }
 
-                val resolved = resolvePlayableAsset(track)
-                val mediaMeta = buildMediaMetadata(track, initialArtBytes)
+                val mediaMeta = buildMediaMetadata(activeTrack, notificationArtBytes)
                 val mediaItem = MediaItem.Builder()
-                    .setMediaId(track.id)
+                    .setMediaId(activeTrack.id)
                     .setUri(resolved.uri)
                     .setMediaMetadata(mediaMeta)
                     .build()
@@ -384,60 +496,52 @@ class AudioPlayerEngine(
                 exoPlayer.prepare()
                 exoPlayer.play()
 
-                // Async metadata + artwork extraction
-                val extracted = metadataExtractor.extract(
-                    track = track,
-                    localFile = resolved.localFile,
-                    contentUri = resolved.contentUri,
-                    remoteUrl = resolved.remoteUrl,
-                    httpHeaders = resolved.httpHeaders,
-                    includeArtwork = true
-                )
-
-                val enriched = track.copy(
-                    title = extracted.title ?: track.title,
-                    artist = extracted.artist ?: track.artist,
-                    album = extracted.album ?: track.album,
-                    trackNumber = extracted.trackNumber ?: track.trackNumber,
-                    durationSeconds = extracted.durationSeconds ?: track.durationSeconds
-                )
-
-                _state.update { current ->
-                    current.copy(
-                        queue = current.queue.withUpdatedTrack(enriched),
-                        durationSeconds = enriched.durationSeconds ?: current.durationSeconds
+                // For WebDAV remote streams, enrich metadata & remote folder cover asynchronously
+                // without calling replaceMediaItem() (which would restart the ProgressiveMediaSource stream).
+                if (resolved.remoteUrl != null) {
+                    val extracted = metadataExtractor.extract(
+                        track = activeTrack,
+                        remoteUrl = resolved.remoteUrl,
+                        httpHeaders = resolved.httpHeaders,
+                        includeArtwork = true
                     )
-                }
-                onTrackMetadataUpdated?.invoke(enriched)
-
-                var finalArtBytes = extracted.artworkBytes
-                if (finalArtBytes == null && track.folderArtworkUri?.startsWith("http") == true) {
-                    val source = sourceLookup(track.sourceId)
-                    if (source != null) {
-                        val pwd = secretStore.loadPassword(source.id)
-                        finalArtBytes = webDAVService.fetchBytes(track.folderArtworkUri, source.username, pwd)
+                    val enriched = activeTrack.copy(
+                        title = extracted.title ?: activeTrack.title,
+                        artist = extracted.artist ?: activeTrack.artist,
+                        album = extracted.album ?: activeTrack.album,
+                        trackNumber = extracted.trackNumber ?: activeTrack.trackNumber,
+                        durationSeconds = extracted.durationSeconds ?: activeTrack.durationSeconds
+                    )
+                    var artRaw = extracted.artworkBytes
+                    if (artRaw == null && track.folderArtworkUri?.startsWith("http") == true) {
+                        val source = sourceLookup(track.sourceId)
+                        if (source != null) {
+                            val pwd = secretStore.loadPassword(source.id)
+                            artRaw = webDAVService.fetchBytes(track.folderArtworkUri, source.username, pwd)
+                        }
                     }
-                }
-
-                if (finalArtBytes != null) {
-                    decodeBitmap(finalArtBytes)?.let { bmp ->
-                        _state.update { it.copy(currentArtwork = bmp) }
+                    val bmp = artRaw?.let { bytes ->
+                        withContext(Dispatchers.Default) {
+                            MetadataExtractor.decodeScaledBitmap(bytes, maxDimension = 512)
+                        }
                     }
-                }
-
-                // Update Media3 notification metadata with enriched title/artist/album/artwork
-                val currentItem = exoPlayer.currentMediaItem
-                if (currentItem != null && currentItem.mediaId == track.id) {
-                    val updatedItem = currentItem.buildUpon()
-                        .setMediaMetadata(buildMediaMetadata(enriched, finalArtBytes ?: initialArtBytes))
-                        .build()
-                    exoPlayer.replaceMediaItem(exoPlayer.currentMediaItemIndex, updatedItem)
+                    _state.update { current ->
+                        current.copy(
+                            queue = current.queue.withUpdatedTrack(enriched),
+                            durationSeconds = enriched.durationSeconds?.takeIf { it.isFinite() && it > 0.0 }
+                                ?: current.durationSeconds,
+                            currentArtwork = bmp ?: current.currentArtwork
+                        )
+                    }
+                    if (enriched != activeTrack) {
+                        onTrackMetadataUpdated?.invoke(enriched)
+                    }
                 }
 
                 schedulePrefetchForNextTrack()
-            } catch (e: kotlinx.coroutines.CancellationException) {
-                throw e
-            } catch (e: Exception) {
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Throwable) {
                 _state.update {
                     it.copy(
                         isLoadingTrack = false,
@@ -510,7 +614,7 @@ class AudioPlayerEngine(
                     try {
                         val pwd = secretStore.loadPassword(source.id)
                         smbService.ensureLocalCachedFile(source, loc.remotePath, pwd)
-                    } catch (_: Exception) {
+                    } catch (_: Throwable) {
                     }
                 }
             }
@@ -522,7 +626,7 @@ class AudioPlayerEngine(
                         val pwd = secretStore.loadPassword(source.id)
                         val key = secretStore.loadSshKey(source.id)
                         sftpService.ensureLocalCachedFile(source, loc.remotePath, pwd, key)
-                    } catch (_: Exception) {
+                    } catch (_: Throwable) {
                     }
                 }
             }
@@ -533,29 +637,23 @@ class AudioPlayerEngine(
         }
     }
 
-    private fun buildMediaMetadata(track: Track, artworkBytes: ByteArray?): MediaMetadata {
+    private fun buildMediaMetadata(track: Track, compactArtworkBytes: ByteArray?): MediaMetadata {
         val builder = MediaMetadata.Builder()
             .setTitle(track.title)
             .setArtist(track.artist.ifEmpty { track.sourceName })
             .setAlbumTitle(track.album)
-        if (artworkBytes != null && artworkBytes.isNotEmpty()) {
-            builder.setArtworkData(artworkBytes, MediaMetadata.PICTURE_TYPE_FRONT_COVER)
+        if (compactArtworkBytes != null && compactArtworkBytes.isNotEmpty()) {
+            builder.setArtworkData(compactArtworkBytes, MediaMetadata.PICTURE_TYPE_FRONT_COVER)
         }
         return builder.build()
-    }
-
-    private suspend fun decodeBitmap(bytes: ByteArray): Bitmap? = withContext(Dispatchers.Default) {
-        try {
-            BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
-        } catch (_: Exception) {
-            null
-        }
     }
 
     fun release() {
         loadJob?.cancel()
         prefetchJob?.cancel()
         tickerJob?.cancel()
+        controllerFuture?.let { MediaController.releaseFuture(it) }
+        controllerFuture = null
         exoPlayer.release()
     }
 }

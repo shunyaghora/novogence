@@ -377,7 +377,7 @@ fun LibraryScreen(
                             modifier = Modifier.fillMaxSize(),
                             contentPadding = PaddingValues(vertical = 4.dp)
                         ) {
-                            itemsIndexed(tracks, key = { _, track -> track.id }) { index, track ->
+                            itemsIndexed(tracks, key = { index, track -> "${index}_${track.id}" }) { index, track ->
                                 TrackRow(
                                     index = index + 1,
                                     track = track,
@@ -772,7 +772,9 @@ private fun MiniPlayerBar(
     onNext: () -> Unit
 ) {
     val track = playerState.currentTrack
-    val progress = if (playerState.durationSeconds > 0.0) {
+    val progress = if (playerState.durationSeconds.isFinite() && playerState.durationSeconds > 0.0 &&
+        playerState.currentTimeSeconds.isFinite()
+    ) {
         (playerState.currentTimeSeconds / playerState.durationSeconds).toFloat().coerceIn(0f, 1f)
     } else 0f
 

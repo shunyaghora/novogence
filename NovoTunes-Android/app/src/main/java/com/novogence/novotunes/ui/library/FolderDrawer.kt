@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -241,7 +242,7 @@ fun FolderDrawerSheet(
                     }
 
                     // Flattened hierarchical folder tree rows
-                    items(flattenedItems, key = { it.node.id }) { item ->
+                    itemsIndexed(flattenedItems, key = { idx, item -> "${idx}_${item.node.id}" }) { _, item ->
                         val isSelected = (state.selection as? SidebarSelection.Folder)?.nodeId == item.node.id
                         val isCollapsed = collapsedNodes[item.node.id] == true
                         val syncState = if (item.isSourceRoot) {

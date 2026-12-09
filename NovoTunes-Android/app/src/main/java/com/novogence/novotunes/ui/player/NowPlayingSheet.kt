@@ -17,7 +17,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -81,8 +81,8 @@ fun NowPlayingSheet(
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val track = playerState.currentTrack
 
-    var isScrubbing by remember { mutableStateOf(false) }
-    var scrubPosition by remember { mutableFloatStateOf(0f) }
+    var isScrubbing by remember(track?.id) { mutableStateOf(false) }
+    var scrubPosition by remember(track?.id) { mutableFloatStateOf(0f) }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -204,21 +204,23 @@ fun NowPlayingSheet(
             Spacer(modifier = Modifier.height(18.dp))
 
             // Scrubber
-            val totalSeconds = playerState.durationSeconds.coerceAtLeast(1.0)
-            val displayedTime = if (isScrubbing) scrubPosition.toDouble() else playerState.currentTimeSeconds
+            val safeDuration = playerState.durationSeconds.takeIf { it.isFinite() && it > 0.0 } ?: 0.0
+            val sliderMax = safeDuration.coerceAtLeast(1.0).toFloat()
+            val safeCurrent = playerState.currentTimeSeconds.takeIf { it.isFinite() && it >= 0.0 } ?: 0.0
+            val displayedTime = if (isScrubbing) scrubPosition.toDouble() else safeCurrent
 
             Slider(
-                value = displayedTime.toFloat().coerceIn(0f, totalSeconds.toFloat()),
+                value = displayedTime.toFloat().takeIf { it.isFinite() }?.coerceIn(0f, sliderMax) ?: 0f,
                 onValueChange = { newVal ->
                     isScrubbing = true
-                    scrubPosition = newVal
+                    scrubPosition = newVal.coerceIn(0f, sliderMax)
                 },
                 onValueChangeFinished = {
                     isScrubbing = false
                     player.seekTo(scrubPosition.toDouble())
                 },
-                valueRange = 0f..totalSeconds.toFloat(),
-                enabled = track != null && playerState.durationSeconds > 0.0,
+                valueRange = 0f..sliderMax,
+                enabled = track != null && safeDuration > 0.0,
                 modifier = Modifier.fillMaxWidth()
             )
 
@@ -232,7 +234,7 @@ fun NowPlayingSheet(
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
                 Text(
-                    text = if (playerState.durationSeconds > 0.0) Track.formatTime(playerState.durationSeconds) else "--:--",
+                    text = if (safeDuration > 0.0) Track.formatTime(safeDuration) else "--:--",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -323,10 +325,14 @@ fun NowPlayingSheet(
                 }
 
                 Slider(
-                    value = if (playerState.isMuted) 0f else playerState.volume,
+                    value = (if (playerState.isMuted) 0f else playerState.volume)
+                        .takeIf { it.isFinite() }?.coerceIn(0f, 1f) ?: 1f,
                     onValueChange = {
                         if (playerState.isMuted && it > 0f) player.toggleMute()
-                        player.setVolume(it)
+                        player.setVolume(it, persist = false)
+                    },
+                    onValueChangeFinished = {
+                        player.persistPlaybackPreferences()
                     },
                     valueRange = 0f..1f,
                     modifier = Modifier.weight(1f)
@@ -414,7 +420,7 @@ fun QueueBottomSheet(
                         .fillMaxWidth()
                         .height(420.dp)
                 ) {
-                    items(ordered, key = { it.id }) { track ->
+                    itemsIndexed(ordered, key = { index, track -> "${index}_${track.id}" }) { _, track ->
                         val isCurrent = track.id == activeId
                         Row(
                             modifier = Modifier
