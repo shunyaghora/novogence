@@ -8,6 +8,7 @@ import com.novogence.novochat.data.models.MCPServerConfig
 import com.novogence.novochat.data.models.MCPTransportType
 import com.novogence.novochat.data.models.MessageRole
 import com.novogence.novochat.data.models.SkillDefinition
+import com.novogence.novochat.services.ApiErrorFormatter
 import com.novogence.novochat.services.DuckDuckGoSearchService
 import com.novogence.novochat.services.OpenAIClient
 import com.novogence.novochat.services.OpenAISSEParser
@@ -230,5 +231,32 @@ class NovoChatUnitTests {
         )
         assertEquals(null, OpenAIClient.cleanGeneratedTitle("<think>truncated reasoning without closing tag"))
         assertEquals(null, OpenAIClient.cleanGeneratedTitle("   "))
+    }
+
+    @Test
+    fun apiErrorFormatterHandlesCloudflareHtmlJsonAndNetworkErrors() {
+        val cf530Html = """
+            <!DOCTYPE html>
+            <html lang="en-US">
+            <head><title>Origin DNS error | lm.example.com | Cloudflare</title></head>
+            <body><div class="cf-error-details">Error 1033 Argo Tunnel error</div></body>
+            </html>
+        """.trimIndent()
+        val msg530 = ApiErrorFormatter.formatHttpError(530, cf530Html, "text/html; charset=UTF-8")
+        assertTrue(msg530.contains("530"))
+        assertTrue(msg530.contains("Cloudflare"))
+        assertTrue(!msg530.contains("<html") && !msg530.contains("<!DOCTYPE"))
+
+        val cf502Html = "<!DOCTYPE html><html><head><title>502 Bad Gateway</title></head><body>Cloudflare Ray ID</body></html>"
+        val msg502 = ApiErrorFormatter.formatHttpError(502, cf502Html, "text/html")
+        assertTrue(msg502.contains("502") && msg502.contains("offline"))
+        assertTrue(!msg502.contains("<"))
+
+        val jsonErr = """{"error":{"message":"No models loaded in LM Studio","type":"invalid_request_error"}}"""
+        val msgJson = ApiErrorFormatter.formatHttpError(400, jsonErr, "application/json")
+        assertEquals("No models loaded in LM Studio (HTTP 400)", msgJson)
+
+        val connectMsg = ApiErrorFormatter.formatThrowable(java.net.ConnectException("Failed to connect"))
+        assertTrue(connectMsg.contains("Could not connect"))
     }
 }

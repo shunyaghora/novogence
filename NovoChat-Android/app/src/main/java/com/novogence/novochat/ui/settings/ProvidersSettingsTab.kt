@@ -55,6 +55,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.novogence.novochat.data.models.APIProviderConfig
 import com.novogence.novochat.data.models.KeyValuePair
+import com.novogence.novochat.services.ApiErrorFormatter
 import com.novogence.novochat.viewmodel.AppUiState
 import com.novogence.novochat.viewmodel.AppViewModel
 import kotlinx.coroutines.launch
@@ -318,7 +319,7 @@ fun ProvidersSettingsTab(
                             testStatus = "Connected! Found $n model${if (n == 1) "" else "s"} in ${fetched.latencyMs} ms."
                         }.onFailure { err ->
                             testIsError = true
-                            testStatus = err.localizedMessage ?: err.message ?: "Connection failed"
+                            testStatus = ApiErrorFormatter.formatThrowable(err)
                         }
                     }
                 },

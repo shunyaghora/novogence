@@ -32,15 +32,20 @@ import okhttp3.RequestBody.Companion.toRequestBody
 
 sealed class OpenAIClientException(message: String) : Exception(message) {
     class InvalidURL(url: String) : OpenAIClientException("Invalid API URL: $url")
-    class HttpError(val statusCode: Int, val bodyMessage: String) :
-        OpenAIClientException("API error (HTTP $statusCode): $bodyMessage") {
+    class HttpError(
+        val statusCode: Int,
+        val rawBody: String,
+        val displayMessage: String = ApiErrorFormatter.formatHttpError(statusCode, rawBody)
+    ) : OpenAIClientException(displayMessage) {
         val looksLikeUnsupportedToolsError: Boolean
             get() {
                 if (statusCode !in 400..422) return false
-                val lower = bodyMessage.lowercase()
+                val lower = rawBody.lowercase()
                 return lower.contains("tool") || lower.contains("function")
             }
     }
+
+    class InvalidResponse(message: String) : OpenAIClientException(message)
 
     class EmptyModelSelection :
         OpenAIClientException("Please select a model before sending a message.")
@@ -230,15 +235,28 @@ class OpenAIClient {
         val start = System.currentTimeMillis()
         client.newCall(reqBuilder.build()).execute().use { response ->
             val latencyMs = (System.currentTimeMillis() - start).toInt().coerceAtLeast(0)
+            val contentType = response.header("Content-Type")
             val bodyStr = response.body?.string().orEmpty()
             if (!response.isSuccessful) {
                 throw OpenAIClientException.HttpError(
-                    response.code,
-                    bodyStr.ifBlank { "HTTP ${response.code}" }
+                    statusCode = response.code,
+                    rawBody = bodyStr,
+                    displayMessage = ApiErrorFormatter.formatHttpError(response.code, bodyStr, contentType)
+                )
+            }
+            if (ApiErrorFormatter.looksLikeHtml(bodyStr, contentType)) {
+                throw OpenAIClientException.InvalidResponse(
+                    ApiErrorFormatter.formatUnexpectedHtmlResponse(forStream = false)
                 )
             }
 
-            val root = json.parseToJsonElement(bodyStr).jsonObject
+            val root = try {
+                json.parseToJsonElement(bodyStr).jsonObject
+            } catch (_: Exception) {
+                throw OpenAIClientException.InvalidResponse(
+                    "Server returned an invalid JSON response from /models. Verify your Base URL."
+                )
+            }
             val models = mutableListOf<ModelInfo>()
             val dataList = root["data"] as? JsonArray
             val modelsList = root["models"] as? JsonArray
@@ -315,18 +333,34 @@ class OpenAIClient {
         val call = client.newCall(reqBuilder.build())
         try {
             call.execute().use { response ->
+                val contentType = response.header("Content-Type")
                 if (!response.isSuccessful) {
                     val errBody = response.body?.string()?.take(16_384).orEmpty()
                     throw OpenAIClientException.HttpError(
-                        response.code,
-                        errBody.ifBlank { "HTTP ${response.code}" }
+                        statusCode = response.code,
+                        rawBody = errBody,
+                        displayMessage = ApiErrorFormatter.formatHttpError(response.code, errBody, contentType)
+                    )
+                }
+                if (contentType?.contains("text/html", ignoreCase = true) == true) {
+                    throw OpenAIClientException.InvalidResponse(
+                        ApiErrorFormatter.formatUnexpectedHtmlResponse(forStream = true)
                     )
                 }
 
                 val source = response.body?.source() ?: return@use
+                var sawNonEmptyLine = false
                 while (!source.exhausted()) {
                     currentCoroutineContext().ensureActive()
                     val line = source.readUtf8Line() ?: break
+                    if (!sawNonEmptyLine && line.isNotBlank()) {
+                        sawNonEmptyLine = true
+                        if (ApiErrorFormatter.looksLikeHtml(line)) {
+                            throw OpenAIClientException.InvalidResponse(
+                                ApiErrorFormatter.formatUnexpectedHtmlResponse(forStream = true)
+                            )
+                        }
+                    }
                     val delta = OpenAISSEParser.parseLine(line)
                     if (delta != null) {
                         emit(delta)
@@ -390,9 +424,19 @@ class OpenAIClient {
         )
 
         client.newCall(reqBuilder.build()).execute().use { response ->
+            val contentType = response.header("Content-Type")
             val raw = response.body?.string().orEmpty()
             if (!response.isSuccessful) {
-                throw OpenAIClientException.HttpError(response.code, raw.ifBlank { "HTTP ${response.code}" })
+                throw OpenAIClientException.HttpError(
+                    statusCode = response.code,
+                    rawBody = raw,
+                    displayMessage = ApiErrorFormatter.formatHttpError(response.code, raw, contentType)
+                )
+            }
+            if (ApiErrorFormatter.looksLikeHtml(raw, contentType)) {
+                throw OpenAIClientException.InvalidResponse(
+                    ApiErrorFormatter.formatUnexpectedHtmlResponse(forStream = false)
+                )
             }
             val root = json.parseToJsonElement(raw).jsonObject
             val msgObj = ((root["choices"] as? JsonArray)?.firstOrNull() as? JsonObject)

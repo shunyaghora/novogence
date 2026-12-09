@@ -1,6 +1,7 @@
 package com.novogence.novochat.services.mcp
 
 import com.novogence.novochat.data.models.MCPServerConfig
+import com.novogence.novochat.services.ApiErrorFormatter
 import com.novogence.novochat.services.HttpClientFactory
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -38,7 +39,9 @@ sealed class MCPTransportException(message: String) : Exception(message) {
     class ProcessLaunchFailed(msg: String) : MCPTransportException("Failed to launch MCP server: $msg")
     class ProcessExited(code: Int) : MCPTransportException("MCP server process exited with code $code.")
     class InvalidEndpoint(url: String) : MCPTransportException("Invalid MCP server URL: $url")
-    class HttpError(code: Int, msg: String) : MCPTransportException("MCP HTTP error $code: $msg")
+    class HttpError(code: Int, msg: String) : MCPTransportException(
+        if (msg.contains("HTTP $code")) "MCP: $msg" else "MCP HTTP error $code: $msg"
+    )
     class Timeout(method: String) : MCPTransportException("MCP request '$method' timed out.")
     class InvalidResponse(msg: String) : MCPTransportException("Invalid MCP response: $msg")
     class RpcError(code: Int, msg: String) : MCPTransportException("MCP error ($code): $msg")
@@ -110,14 +113,19 @@ class HTTPMCPTransport(private val config: MCPServerConfig) : MCPTransport {
             response.header("Mcp-Session-Id")?.takeIf { it.isNotEmpty() }?.let { sid ->
                 mutex.withLock { sessionID = sid }
             }
+            val contentType = response.header("Content-Type")
             val body = response.body?.string().orEmpty()
             if (!response.isSuccessful) {
-                mutex.withLock { appendLog("[error] HTTP ${response.code}: $body") }
-                throw MCPTransportException.HttpError(response.code, body.ifBlank { "HTTP ${response.code}" })
+                val friendly = ApiErrorFormatter.formatHttpError(response.code, body, contentType)
+                mutex.withLock { appendLog("[error] $friendly") }
+                throw MCPTransportException.HttpError(response.code, friendly)
             }
 
-            val contentType = response.header("Content-Type")?.lowercase().orEmpty()
-            val rpcObj: JsonObject = if (contentType.contains("text/event-stream")) {
+            val lowerCT = contentType?.lowercase().orEmpty()
+            if (ApiErrorFormatter.looksLikeHtml(body, contentType)) {
+                throw MCPTransportException.InvalidResponse("MCP server returned an HTML page instead of a JSON-RPC response.")
+            }
+            val rpcObj: JsonObject = if (lowerCT.contains("text/event-stream")) {
                 extractRPCMessageFromSSE(body, id)
                     ?: throw MCPTransportException.InvalidResponse("No JSON-RPC payload found in SSE response")
             } else {

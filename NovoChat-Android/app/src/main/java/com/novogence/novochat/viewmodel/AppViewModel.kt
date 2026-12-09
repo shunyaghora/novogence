@@ -19,6 +19,7 @@ import com.novogence.novochat.data.models.SkillDefinition
 import com.novogence.novochat.data.storage.ConfigStore
 import com.novogence.novochat.data.storage.DatabaseManager
 import com.novogence.novochat.data.storage.SecretStore
+import com.novogence.novochat.services.ApiErrorFormatter
 import com.novogence.novochat.services.ChatOrchestrator
 import com.novogence.novochat.services.ChatRunConfiguration
 import com.novogence.novochat.services.DuckDuckGoSearchService
@@ -294,7 +295,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 showToast("Loaded $n model${if (n == 1) "" else "s"} (${result.latencyMs} ms)")
             }
         } catch (e: Exception) {
-            val errMsg = e.localizedMessage ?: e.message ?: "Connection failed"
+            val errMsg = ApiErrorFormatter.formatThrowable(e)
             _uiState.update { it.copy(isFetchingModels = false, lastModelFetchError = errMsg) }
             if (!silent) {
                 setError("Could not load models from ${provider.name}: $errMsg")
@@ -718,7 +719,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                val errText = e.localizedMessage ?: e.message ?: "Request failed"
+                val errText = ApiErrorFormatter.formatThrowable(e)
                 _uiState.update { cur ->
                     val id = assistantMessageID
                     val newMsgs = if (id != null) {
