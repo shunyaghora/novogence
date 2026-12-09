@@ -24,6 +24,7 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import com.novogence.novotunes.ui.library.LibraryScreen
 import com.novogence.novotunes.ui.player.NowPlayingSheet
 import com.novogence.novotunes.ui.player.QueueBottomSheet
+import com.novogence.novotunes.ui.player.SleepTimerDialog
 import com.novogence.novotunes.ui.settings.SettingsScreen
 import com.novogence.novotunes.ui.settings.SourceEditorDialog
 import com.novogence.novotunes.ui.theme.NovoTunesTheme
@@ -132,6 +133,7 @@ class MainActivity : ComponentActivity() {
                     SettingsScreen(
                         viewModel = viewModel,
                         state = state,
+                        playerState = playerState,
                         onPickLocalFolder = { launchFolderPicker(forDialog = false) },
                         onBack = { viewModel.setShowingSettings(false) }
                     )
@@ -149,6 +151,7 @@ class MainActivity : ComponentActivity() {
                         playerState = playerState,
                         player = viewModel.player,
                         onOpenQueue = { viewModel.setShowingQueueSheet(true) },
+                        onOpenSleepTimer = { viewModel.setShowingSleepTimerDialog(true) },
                         onDismiss = { viewModel.setShowingNowPlaying(false) }
                     )
                 }
@@ -158,6 +161,16 @@ class MainActivity : ComponentActivity() {
                         playerState = playerState,
                         player = viewModel.player,
                         onDismiss = { viewModel.setShowingQueueSheet(false) }
+                    )
+                }
+
+                if (state.showingSleepTimerDialog) {
+                    SleepTimerDialog(
+                        remainingSeconds = playerState.sleepTimerRemainingSeconds,
+                        onStartTimer = { minutes -> viewModel.player.startSleepTimer(minutes) },
+                        onExtendTimer = { extra -> viewModel.player.extendSleepTimer(extra) },
+                        onCancelTimer = { viewModel.player.cancelSleepTimer() },
+                        onDismiss = { viewModel.setShowingSleepTimerDialog(false) }
                     )
                 }
 

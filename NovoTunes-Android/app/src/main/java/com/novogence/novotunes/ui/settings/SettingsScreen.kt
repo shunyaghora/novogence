@@ -76,7 +76,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.novogence.novotunes.data.models.MusicSource
+import com.novogence.novotunes.data.models.SleepTimerCalculator
 import com.novogence.novotunes.data.models.SourceType
+import com.novogence.novotunes.playback.PlayerUiState
 import com.novogence.novotunes.ui.library.sourceTypeIcon
 import com.novogence.novotunes.viewmodel.LibraryUiState
 import com.novogence.novotunes.viewmodel.LibraryViewModel
@@ -89,6 +91,7 @@ import kotlin.math.roundToInt
 fun SettingsScreen(
     viewModel: LibraryViewModel,
     state: LibraryUiState,
+    playerState: PlayerUiState,
     onPickLocalFolder: () -> Unit,
     onBack: () -> Unit
 ) {
@@ -144,9 +147,11 @@ fun SettingsScreen(
             } else {
                 PlaybackAndCacheTab(
                     state = state,
+                    sleepTimerRemainingSeconds = playerState.sleepTimerRemainingSeconds,
                     configPath = viewModel.configFilePath(),
                     onIncludeSubfoldersChanged = { viewModel.setIncludeSubfolders(it) },
                     onAutoTrackAdvanceChanged = { viewModel.setAutoTrackAdvance(it) },
+                    onOpenSleepTimer = { viewModel.setShowingSleepTimerDialog(true) },
                     onCacheLimitChanged = { viewModel.updateCacheLimit(it) },
                     onClearCache = { viewModel.clearRemoteCache() },
                     onViewConfigJson = { showConfigJsonDialog = true }
@@ -450,9 +455,11 @@ private fun SourceCard(
 @Composable
 private fun PlaybackAndCacheTab(
     state: LibraryUiState,
+    sleepTimerRemainingSeconds: Long?,
     configPath: String,
     onIncludeSubfoldersChanged: (Boolean) -> Unit,
     onAutoTrackAdvanceChanged: (Boolean) -> Unit,
+    onOpenSleepTimer: () -> Unit,
     onCacheLimitChanged: (Int) -> Unit,
     onClearCache: () -> Unit,
     onViewConfigJson: () -> Unit
@@ -519,6 +526,34 @@ private fun PlaybackAndCacheTab(
                         checked = state.includeSubfolders,
                         onCheckedChange = onIncludeSubfoldersChanged
                     )
+                }
+                Spacer(modifier = Modifier.height(12.dp))
+                HorizontalDivider()
+                Spacer(modifier = Modifier.height(12.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Sleep timer (one-time)",
+                            style = MaterialTheme.typography.bodyMedium
+                        )
+                        Text(
+                            text = if (sleepTimerRemainingSeconds != null) {
+                                "Active — pausing playback in ${SleepTimerCalculator.formatCountdown(sleepTimerRemainingSeconds)}"
+                            } else {
+                                "Stop playback after a set duration, then automatically disable."
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (sleepTimerRemainingSeconds != null) MaterialTheme.colorScheme.primary
+                            else MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(12.dp))
+                    OutlinedButton(onClick = onOpenSleepTimer) {
+                        Text(if (sleepTimerRemainingSeconds != null) "Manage" else "Set")
+                    }
                 }
             }
         }

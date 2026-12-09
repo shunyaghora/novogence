@@ -67,6 +67,7 @@ data class LibraryUiState(
     val showingSettings: Boolean = false,
     val showingNowPlaying: Boolean = false,
     val showingQueueSheet: Boolean = false,
+    val showingSleepTimerDialog: Boolean = false,
     val showingAddSourceDialog: Boolean = false,
     val addSourceInitialType: SourceType = SourceType.SMB,
     val editingSource: MusicSource? = null
@@ -275,6 +276,10 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
 
     fun setShowingQueueSheet(showing: Boolean) {
         _uiState.update { it.copy(showingQueueSheet = showing) }
+    }
+
+    fun setShowingSleepTimerDialog(showing: Boolean) {
+        _uiState.update { it.copy(showingSleepTimerDialog = showing) }
     }
 
     fun openAddSourceDialog(initialType: SourceType = SourceType.SMB) {

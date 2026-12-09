@@ -181,6 +181,28 @@ data class AppConfig(
     val remoteCacheMaxMB: Int = 512
 )
 
+object SleepTimerCalculator {
+    const val MIN_MINUTES = 1
+    const val MAX_MINUTES = 720
+    val PRESET_MINUTES = listOf(5, 10, 15, 30, 45, 60, 90, 120)
+
+    fun endTimeMillis(nowElapsedMs: Long, durationMinutes: Int): Long {
+        val clamped = durationMinutes.coerceIn(MIN_MINUTES, MAX_MINUTES)
+        return nowElapsedMs + clamped * 60_000L
+    }
+
+    fun remainingSeconds(endTimeMs: Long, nowElapsedMs: Long): Long {
+        val diffMs = endTimeMs - nowElapsedMs
+        if (diffMs <= 0L) return 0L
+        return (diffMs + 999L) / 1000L
+    }
+
+    fun isExpired(endTimeMs: Long, nowElapsedMs: Long): Boolean = nowElapsedMs >= endTimeMs
+
+    fun formatCountdown(remainingSeconds: Long): String =
+        Track.formatTime(remainingSeconds.coerceAtLeast(0L).toDouble())
+}
+
 sealed class TrackLocation {
     abstract val isRemote: Boolean
 

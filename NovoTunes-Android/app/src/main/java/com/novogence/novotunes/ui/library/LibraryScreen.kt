@@ -23,6 +23,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Sort
 import androidx.compose.material.icons.filled.AccountTree
+import androidx.compose.material.icons.filled.Bedtime
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CloudQueue
@@ -81,6 +82,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.novogence.novotunes.data.models.SleepTimerCalculator
 import com.novogence.novotunes.data.models.SourceType
 import com.novogence.novotunes.data.models.Track
 import com.novogence.novotunes.playback.PlayerUiState
@@ -239,6 +241,13 @@ fun LibraryScreen(
                         PlaybackErrorBanner(
                             message = playerState.lastPlaybackError,
                             onDismiss = { viewModel.player.dismissError() }
+                        )
+                    }
+                    if (playerState.sleepTimerRemainingSeconds != null) {
+                        SleepTimerActiveBanner(
+                            remainingSeconds = playerState.sleepTimerRemainingSeconds,
+                            onManage = { viewModel.setShowingSleepTimerDialog(true) },
+                            onCancel = { viewModel.player.cancelSleepTimer() }
                         )
                     }
                     MiniPlayerBar(
@@ -754,6 +763,47 @@ private fun PlaybackErrorBanner(
             )
             TextButton(onClick = onDismiss) {
                 Text("Dismiss")
+            }
+        }
+    }
+}
+
+@Composable
+private fun SleepTimerActiveBanner(
+    remainingSeconds: Long,
+    onManage: () -> Unit,
+    onCancel: () -> Unit
+) {
+    Surface(
+        color = MaterialTheme.colorScheme.primaryContainer,
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onManage)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Icon(
+                imageVector = Icons.Filled.Bedtime,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                modifier = Modifier.size(16.dp)
+            )
+            Spacer(modifier = Modifier.width(8.dp))
+            Text(
+                text = "Sleep timer: ${SleepTimerCalculator.formatCountdown(remainingSeconds)}",
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.Medium,
+                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                maxLines = 1,
+                softWrap = false,
+                modifier = Modifier.weight(1f)
+            )
+            TextButton(onClick = onCancel) {
+                Text("Cancel")
             }
         }
     }

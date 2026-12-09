@@ -4,6 +4,7 @@ import android.content.ComponentName
 import android.content.Context
 import android.graphics.Bitmap
 import android.net.Uri
+import android.os.SystemClock
 import androidx.annotation.OptIn
 import androidx.core.content.ContextCompat
 import androidx.media3.common.AudioAttributes
@@ -22,6 +23,7 @@ import com.google.common.util.concurrent.ListenableFuture
 import com.novogence.novotunes.data.models.MusicSource
 import com.novogence.novotunes.data.models.PlaybackQueue
 import com.novogence.novotunes.data.models.RepeatMode
+import com.novogence.novotunes.data.models.SleepTimerCalculator
 import com.novogence.novotunes.data.models.Track
 import com.novogence.novotunes.data.models.TrackLocation
 import com.novogence.novotunes.data.storage.SecretStore
@@ -54,6 +56,7 @@ data class PlayerUiState(
     val volume: Float = 1.0f,
     val isMuted: Boolean = false,
     val autoTrackAdvance: Boolean = true,
+    val sleepTimerRemainingSeconds: Long? = null,
     val currentArtwork: Bitmap? = null,
     val lastPlaybackError: String? = null
 ) {
@@ -94,6 +97,8 @@ class AudioPlayerEngine(
     private var loadJob: Job? = null
     private var prefetchJob: Job? = null
     private var tickerJob: Job? = null
+    private var sleepTimerJob: Job? = null
+    private var sleepTimerEndElapsedMs: Long? = null
     private var controllerFuture: ListenableFuture<MediaController>? = null
 
     val exoPlayer: ExoPlayer = ExoPlayer.Builder(context)
@@ -333,6 +338,69 @@ class AudioPlayerEngine(
                 schedulePrefetchForNextTrack()
             }
         }
+    }
+
+    /**
+     * Starts a one-time sleep timer that pauses playback after [durationMinutes]
+     * and automatically disables itself once triggered.
+     */
+    fun startSleepTimer(durationMinutes: Int) {
+        scope.launch {
+            val now = SystemClock.elapsedRealtime()
+            val endMs = SleepTimerCalculator.endTimeMillis(now, durationMinutes)
+            startSleepTimerUntil(endMs)
+        }
+    }
+
+    fun extendSleepTimer(extraMinutes: Int) {
+        scope.launch {
+            val now = SystemClock.elapsedRealtime()
+            val baseEnd = sleepTimerEndElapsedMs?.takeIf { it > now } ?: now
+            val maxEnd = SleepTimerCalculator.endTimeMillis(now, SleepTimerCalculator.MAX_MINUTES)
+            val newEnd = (baseEnd + extraMinutes.coerceAtLeast(1) * 60_000L).coerceAtMost(maxEnd)
+            startSleepTimerUntil(newEnd)
+        }
+    }
+
+    fun cancelSleepTimer() {
+        scope.launch {
+            clearSleepTimerInternal()
+        }
+    }
+
+    private fun startSleepTimerUntil(endElapsedMs: Long) {
+        sleepTimerJob?.cancel()
+        sleepTimerEndElapsedMs = endElapsedMs
+        val initialRemaining = SleepTimerCalculator.remainingSeconds(endElapsedMs, SystemClock.elapsedRealtime())
+        _state.update { it.copy(sleepTimerRemainingSeconds = initialRemaining) }
+
+        sleepTimerJob = scope.launch {
+            while (isActive) {
+                val now = SystemClock.elapsedRealtime()
+                val target = sleepTimerEndElapsedMs ?: break
+                if (SleepTimerCalculator.isExpired(target, now)) {
+                    pauseInternal()
+                    clearSleepTimerInternal()
+                    break
+                }
+                val remaining = SleepTimerCalculator.remainingSeconds(target, now)
+                _state.update { current ->
+                    if (current.sleepTimerRemainingSeconds != remaining) {
+                        current.copy(sleepTimerRemainingSeconds = remaining)
+                    } else {
+                        current
+                    }
+                }
+                delay(500L)
+            }
+        }
+    }
+
+    private fun clearSleepTimerInternal() {
+        sleepTimerJob?.cancel()
+        sleepTimerJob = null
+        sleepTimerEndElapsedMs = null
+        _state.update { it.copy(sleepTimerRemainingSeconds = null) }
     }
 
     fun previousTrack() {
@@ -673,6 +741,8 @@ class AudioPlayerEngine(
         loadJob?.cancel()
         prefetchJob?.cancel()
         tickerJob?.cancel()
+        sleepTimerJob?.cancel()
+        sleepTimerEndElapsedMs = null
         controllerFuture?.let { MediaController.releaseFuture(it) }
         controllerFuture = null
         exoPlayer.release()

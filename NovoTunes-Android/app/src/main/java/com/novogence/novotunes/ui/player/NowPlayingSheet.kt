@@ -24,6 +24,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.QueueMusic
 import androidx.compose.material.icons.automirrored.filled.VolumeOff
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
+import androidx.compose.material.icons.filled.Bedtime
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.MusicNote
@@ -66,6 +67,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.novogence.novotunes.data.models.RepeatMode
+import com.novogence.novotunes.data.models.SleepTimerCalculator
 import com.novogence.novotunes.data.models.Track
 import com.novogence.novotunes.playback.AudioPlayerEngine
 import com.novogence.novotunes.playback.PlayerUiState
@@ -76,6 +78,7 @@ fun NowPlayingSheet(
     playerState: PlayerUiState,
     player: AudioPlayerEngine,
     onOpenQueue: () -> Unit,
+    onOpenSleepTimer: () -> Unit,
     onDismiss: () -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -311,7 +314,7 @@ fun NowPlayingSheet(
 
             Spacer(modifier = Modifier.height(14.dp))
 
-            // Volume & Up Next Row
+            // Volume Row
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically
@@ -341,8 +344,33 @@ fun NowPlayingSheet(
                     valueRange = 0f..1f,
                     modifier = Modifier.weight(1f)
                 )
+            }
 
-                Spacer(modifier = Modifier.width(8.dp))
+            // Sleep Timer & Queue Row
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                val timerRem = playerState.sleepTimerRemainingSeconds
+                TextButton(onClick = onOpenSleepTimer) {
+                    Icon(
+                        imageVector = Icons.Filled.Bedtime,
+                        contentDescription = null,
+                        tint = if (timerRem != null) MaterialTheme.colorScheme.primary
+                        else MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = if (timerRem != null) "Timer: ${SleepTimerCalculator.formatCountdown(timerRem)}"
+                        else "Sleep Timer",
+                        color = if (timerRem != null) MaterialTheme.colorScheme.primary
+                        else MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        softWrap = false
+                    )
+                }
 
                 TextButton(onClick = onOpenQueue) {
                     Icon(
@@ -351,7 +379,11 @@ fun NowPlayingSheet(
                         modifier = Modifier.size(18.dp)
                     )
                     Spacer(modifier = Modifier.width(4.dp))
-                    Text("Queue (${playerState.queue.orderedTracks.size})")
+                    Text(
+                        text = "Queue (${playerState.queue.orderedTracks.size})",
+                        maxLines = 1,
+                        softWrap = false
+                    )
                 }
             }
         }
