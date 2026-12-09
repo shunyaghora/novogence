@@ -146,6 +146,7 @@ fun SettingsScreen(
                     state = state,
                     configPath = viewModel.configFilePath(),
                     onIncludeSubfoldersChanged = { viewModel.setIncludeSubfolders(it) },
+                    onAutoTrackAdvanceChanged = { viewModel.setAutoTrackAdvance(it) },
                     onCacheLimitChanged = { viewModel.updateCacheLimit(it) },
                     onClearCache = { viewModel.clearRemoteCache() },
                     onViewConfigJson = { showConfigJsonDialog = true }
@@ -242,7 +243,7 @@ private fun MusicSourcesTab(
                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
                     modifier = Modifier
                         .weight(1f)
-                        .height(44.dp)
+                        .height(50.dp)
                 ) {
                     Icon(Icons.Filled.CreateNewFolder, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(modifier = Modifier.width(6.dp))
@@ -253,7 +254,7 @@ private fun MusicSourcesTab(
                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
                     modifier = Modifier
                         .weight(1f)
-                        .height(44.dp)
+                        .height(50.dp)
                 ) {
                     Icon(Icons.Filled.Add, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(modifier = Modifier.width(6.dp))
@@ -451,6 +452,7 @@ private fun PlaybackAndCacheTab(
     state: LibraryUiState,
     configPath: String,
     onIncludeSubfoldersChanged: (Boolean) -> Unit,
+    onAutoTrackAdvanceChanged: (Boolean) -> Unit,
     onCacheLimitChanged: (Int) -> Unit,
     onClearCache: () -> Unit,
     onViewConfigJson: () -> Unit
@@ -468,11 +470,35 @@ private fun PlaybackAndCacheTab(
         ) {
             Column(modifier = Modifier.padding(16.dp)) {
                 Text(
-                    text = "Browsing Defaults",
+                    text = "Playback & Browsing",
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.Bold
                 )
                 Spacer(modifier = Modifier.height(10.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Auto-advance to next track",
+                            style = MaterialTheme.typography.bodyMedium
+                        )
+                        Text(
+                            text = "Automatically play the next track when the current one ends. When off, playback stops after each track.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(12.dp))
+                    Switch(
+                        checked = state.config.autoTrackAdvance,
+                        onCheckedChange = onAutoTrackAdvanceChanged
+                    )
+                }
+                Spacer(modifier = Modifier.height(12.dp))
+                HorizontalDivider()
+                Spacer(modifier = Modifier.height(12.dp))
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically

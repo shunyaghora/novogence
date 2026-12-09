@@ -174,6 +174,7 @@ enum class RepeatMode {
 data class AppConfig(
     val sources: List<MusicSource> = emptyList(),
     val includeSubfoldersByDefault: Boolean = true,
+    val autoTrackAdvance: Boolean = true,
     val shuffleEnabled: Boolean = false,
     val repeatMode: RepeatMode = RepeatMode.OFF,
     val volume: Double = 1.0,

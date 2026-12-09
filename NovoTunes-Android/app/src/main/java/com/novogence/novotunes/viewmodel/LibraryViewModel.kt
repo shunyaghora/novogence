@@ -243,6 +243,13 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
         saveConfig()
     }
 
+    fun setAutoTrackAdvance(enabled: Boolean) {
+        player.setAutoTrackAdvance(enabled)
+        val updated = _uiState.value.config.copy(autoTrackAdvance = enabled)
+        _uiState.update { it.copy(config = updated) }
+        persistConfigAsync(updated)
+    }
+
     fun setSearchQuery(query: String) {
         _uiState.update { it.copy(searchQuery = query) }
     }
@@ -583,6 +590,7 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
     private fun syncPlaybackPrefsToConfig() {
         val pState = playerState.value
         val updated = _uiState.value.config.copy(
+            autoTrackAdvance = pState.autoTrackAdvance,
             shuffleEnabled = pState.queue.shuffleEnabled,
             repeatMode = pState.queue.repeatMode,
             volume = pState.volume.toDouble()

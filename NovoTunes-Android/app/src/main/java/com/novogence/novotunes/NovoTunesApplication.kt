@@ -73,6 +73,7 @@ class NovoTunesApplication : Application() {
             initialShuffle = loaded.shuffleEnabled,
             initialRepeat = loaded.repeatMode,
             initialVolume = loaded.volume,
+            initialAutoTrackAdvance = loaded.autoTrackAdvance,
             sourceLookup = { id: String ->
                 currentConfig.sources.firstOrNull { it.id == id }
             }

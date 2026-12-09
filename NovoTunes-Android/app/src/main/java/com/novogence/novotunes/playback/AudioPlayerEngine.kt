@@ -53,6 +53,7 @@ data class PlayerUiState(
     val durationSeconds: Double = 0.0,
     val volume: Float = 1.0f,
     val isMuted: Boolean = false,
+    val autoTrackAdvance: Boolean = true,
     val currentArtwork: Bitmap? = null,
     val lastPlaybackError: String? = null
 ) {
@@ -70,6 +71,7 @@ class AudioPlayerEngine(
     initialShuffle: Boolean = false,
     initialRepeat: RepeatMode = RepeatMode.OFF,
     initialVolume: Double = 1.0,
+    initialAutoTrackAdvance: Boolean = true,
     private val sourceLookup: (String) -> MusicSource?
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -77,7 +79,8 @@ class AudioPlayerEngine(
     private val _state = MutableStateFlow(
         PlayerUiState(
             queue = PlaybackQueue(shuffleEnabled = initialShuffle, repeatMode = initialRepeat),
-            volume = initialVolume.toFloat().takeIf { it.isFinite() }?.coerceIn(0f, 1f) ?: 1f
+            volume = initialVolume.toFloat().takeIf { it.isFinite() }?.coerceIn(0f, 1f) ?: 1f,
+            autoTrackAdvance = initialAutoTrackAdvance
         )
     )
     val state: StateFlow<PlayerUiState> = _state.asStateFlow()
@@ -303,6 +306,13 @@ class AudioPlayerEngine(
                 return@launch
             }
 
+            if (automatic && !currentState.autoTrackAdvance) {
+                exoPlayer.pause()
+                exoPlayer.seekTo(0)
+                _state.update { it.copy(isPlaying = false, currentTimeSeconds = 0.0) }
+                return@launch
+            }
+
             val (updatedQueue, next) = currentState.queue.advanceNext(automatic = automatic)
             _state.update { it.copy(queue = updatedQueue) }
             if (next != null) {
@@ -310,6 +320,17 @@ class AudioPlayerEngine(
             } else {
                 exoPlayer.pause()
                 _state.update { it.copy(isPlaying = false, currentTimeSeconds = 0.0) }
+            }
+        }
+    }
+
+    fun setAutoTrackAdvance(enabled: Boolean) {
+        scope.launch {
+            if (_state.value.autoTrackAdvance == enabled) return@launch
+            _state.update { it.copy(autoTrackAdvance = enabled) }
+            onPlaybackPreferencesChanged?.invoke()
+            if (enabled) {
+                schedulePrefetchForNextTrack()
             }
         }
     }

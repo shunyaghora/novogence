@@ -39,6 +39,7 @@ class ConfigAndCacheTest {
                 )
             ),
             includeSubfoldersByDefault = false,
+            autoTrackAdvance = false,
             shuffleEnabled = true,
             repeatMode = RepeatMode.ALL,
             volume = 0.75,
@@ -46,6 +47,10 @@ class ConfigAndCacheTest {
         )
         store.save(sample)
         assertEquals(sample, store.load())
+
+        // Backward compatibility: older config.json without autoTrackAdvance defaults to true
+        file.writeText("""{"includeSubfoldersByDefault":true,"shuffleEnabled":false}""", Charsets.UTF_8)
+        assertEquals(true, store.load().autoTrackAdvance)
     }
 
     @Test
