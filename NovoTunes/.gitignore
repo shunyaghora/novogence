@@ -1,0 +1,16 @@
+# Swift Package Manager & Build Outputs
+.build/
+.swiftpm/
+build/
+DerivedData/
+*.xcodeproj
+*.xcworkspace
+
+# macOS
+.DS_Store
+*.swp
+*.swo
+*~
+
+# Local config / caches
+secrets.json
