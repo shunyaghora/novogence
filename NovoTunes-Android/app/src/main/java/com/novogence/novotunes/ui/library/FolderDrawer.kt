@@ -2,16 +2,13 @@ package com.novogence.novotunes.ui.library
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -23,8 +20,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.filled.QueueMusic
-import androidx.compose.material.icons.filled.CloudQueue
-import androidx.compose.material.icons.filled.CreateNewFolder
 import androidx.compose.material.icons.filled.Dns
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.FolderOpen
@@ -37,13 +32,11 @@ import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalDrawerSheet
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -88,9 +81,7 @@ fun FolderDrawerSheet(
     onSelectFolder: (String) -> Unit,
     onPlayFolder: (FolderNode, Boolean) -> Unit,
     onRescanSource: (MusicSource) -> Unit,
-    onRescanAll: () -> Unit,
-    onAddLocalFolder: () -> Unit,
-    onAddRemoteSource: () -> Unit
+    onRescanAll: () -> Unit
 ) {
     // Track collapsed nodes (default expanded so hierarchy is immediately visible, matching macOS)
     val collapsedNodes = remember { mutableStateMapOf<String, Boolean>() }
@@ -223,7 +214,7 @@ fun FolderDrawerSheet(
                 if (state.enabledSources.isEmpty()) {
                     item(key = "empty_sources") {
                         Text(
-                            text = "No folders configured yet.\nAdd a local or remote folder below.",
+                            text = "No folders configured yet.\nOpen Settings to add a local or remote folder.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
@@ -268,45 +259,6 @@ fun FolderDrawerSheet(
                             onRescan = { onRescanSource(item.source) }
                         )
                     }
-                }
-            }
-
-            HorizontalDivider()
-
-            // Drawer Bottom Actions
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .navigationBarsPadding()
-                    .padding(horizontal = 12.dp, vertical = 12.dp),
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                FilledTonalButton(
-                    onClick = onAddLocalFolder,
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
-                    modifier = Modifier.weight(1f)
-                ) {
-                    Icon(
-                        Icons.Filled.CreateNewFolder,
-                        contentDescription = null,
-                        modifier = Modifier.size(16.dp)
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text("Local", maxLines = 1, softWrap = false)
-                }
-
-                OutlinedButton(
-                    onClick = onAddRemoteSource,
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
-                    modifier = Modifier.weight(1f)
-                ) {
-                    Icon(
-                        Icons.Filled.CloudQueue,
-                        contentDescription = null,
-                        modifier = Modifier.size(16.dp)
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text("Remote", maxLines = 1, softWrap = false)
                 }
             }
         }

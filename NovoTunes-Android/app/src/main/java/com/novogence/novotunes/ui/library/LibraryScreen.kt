@@ -121,15 +121,7 @@ fun LibraryScreen(
                     scope.launch { drawerState.close() }
                 },
                 onRescanSource = { viewModel.rescanSource(it) },
-                onRescanAll = { viewModel.rescanAllSources() },
-                onAddLocalFolder = {
-                    scope.launch { drawerState.close() }
-                    onPickLocalFolder()
-                },
-                onAddRemoteSource = {
-                    scope.launch { drawerState.close() }
-                    viewModel.openAddSourceDialog(SourceType.SMB)
-                }
+                onRescanAll = { viewModel.rescanAllSources() }
             )
         }
     ) {
