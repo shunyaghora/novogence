@@ -3,6 +3,8 @@ import NovoTunesCore
 import SwiftUI
 
 final class NovoTunesAppDelegate: NSObject, NSApplicationDelegate {
+    var onWillTerminate: (() -> Void)?
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
         NSApp.activate(ignoringOtherApps: true)
@@ -10,6 +12,10 @@ final class NovoTunesAppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         true
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        onWillTerminate?()
     }
 }
 
@@ -22,6 +28,11 @@ struct NovoTunesApp: App {
         WindowGroup("NovoTunes") {
             ContentView(library: library)
                 .frame(minWidth: 900, minHeight: 600)
+                .onAppear {
+                    appDelegate.onWillTerminate = { [library] in
+                        library.persistLastPlaybackState()
+                    }
+                }
         }
         .windowStyle(.titleBar)
         .defaultSize(width: 1120, height: 720)

@@ -31,6 +31,7 @@ final class AudioPlayerEngine {
 
     var onTrackMetadataUpdated: ((Track) -> Void)?
     var onPlaybackPreferencesChanged: (() -> Void)?
+    var onPlaybackStateChanged: (() -> Void)?
 
     private let player = AVPlayer()
     private var timeObserverToken: Any?
@@ -38,6 +39,9 @@ final class AudioPlayerEngine {
     private var statusObservation: NSKeyValueObservation?
     private var loadTask: Task<Void, Never>?
     private var prefetchTask: Task<Void, Never>?
+    private var pendingInitialSeekTime: TimeInterval?
+    private var shouldPlayAfterPendingSeek: Bool = false
+    private var lastPeriodicSaveDate: Date = .distantPast
 
     private let sftpService: SFTPService
     private let webDAVService: WebDAVService
@@ -46,6 +50,19 @@ final class AudioPlayerEngine {
 
     var currentTrack: Track? {
         queue.currentTrack
+    }
+
+    var currentPlaybackTimestamp: TimeInterval {
+        if let pending = pendingInitialSeekTime {
+            return max(0, pending)
+        }
+        if player.currentItem != nil {
+            let live = CMTimeGetSeconds(player.currentTime())
+            if live.isFinite && live >= 0 {
+                return live
+            }
+        }
+        return max(0, currentTime)
     }
 
     init(
@@ -72,13 +89,21 @@ final class AudioPlayerEngine {
     func play(tracks: [Track], startingAt trackID: String? = nil) {
         queue.setQueue(tracks: tracks, startingAt: trackID)
         if let track = queue.currentTrack {
-            startLoadingAndPlaying(track)
+            startLoading(track, initialTime: 0, autoPlay: true)
+        }
+    }
+
+    /// Restores a previously saved queue, track, and playback timestamp without starting audio unexpectedly.
+    func restore(tracks: [Track], trackID: String, timestamp: TimeInterval) {
+        queue.setQueue(tracks: tracks, startingAt: trackID)
+        if let track = queue.currentTrack {
+            startLoading(track, initialTime: max(0, timestamp), autoPlay: false)
         }
     }
 
     func jumpToQueueTrack(id: String) {
         if let track = queue.jumpTo(trackID: id) {
-            startLoadingAndPlaying(track)
+            startLoading(track, initialTime: 0, autoPlay: true)
         }
     }
 
@@ -92,21 +117,48 @@ final class AudioPlayerEngine {
     }
 
     func pause() {
+        shouldPlayAfterPendingSeek = false
         player.pause()
         isPlaying = false
         updateNowPlayingInfo()
+        onPlaybackStateChanged?()
     }
 
     func resume() {
         guard currentTrack != nil else { return }
+        if let targetSeek = pendingInitialSeekTime {
+            if player.currentItem?.status == .readyToPlay {
+                let clamped = duration > 0 ? min(max(targetSeek, 0), max(duration - 0.5, 0)) : max(targetSeek, 0)
+                let cmTime = CMTime(seconds: clamped, preferredTimescale: 600)
+                pendingInitialSeekTime = nil
+                shouldPlayAfterPendingSeek = false
+                currentTime = clamped
+                player.seek(to: cmTime, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+                    Task { @MainActor [weak self] in
+                        guard let self else { return }
+                        self.player.play()
+                        self.isPlaying = true
+                        self.updateNowPlayingInfo()
+                        self.onPlaybackStateChanged?()
+                    }
+                }
+            } else {
+                shouldPlayAfterPendingSeek = true
+                isPlaying = true
+            }
+            return
+        }
         player.play()
         isPlaying = true
         updateNowPlayingInfo()
+        onPlaybackStateChanged?()
     }
 
     func stop() {
         loadTask?.cancel()
         prefetchTask?.cancel()
+        pendingInitialSeekTime = nil
+        shouldPlayAfterPendingSeek = false
         player.pause()
         player.replaceCurrentItem(with: nil)
         isPlaying = false
@@ -127,11 +179,12 @@ final class AudioPlayerEngine {
         }
 
         if let next = queue.advanceNext(automatic: automatic) {
-            startLoadingAndPlaying(next)
+            startLoading(next, initialTime: 0, autoPlay: true)
         } else {
             isPlaying = false
             currentTime = 0
             updateNowPlayingInfo()
+            onPlaybackStateChanged?()
         }
     }
 
@@ -142,17 +195,19 @@ final class AudioPlayerEngine {
             return
         }
         if let prev = queue.movePrevious() {
-            startLoadingAndPlaying(prev)
+            startLoading(prev, initialTime: 0, autoPlay: true)
         }
     }
 
     func seek(to time: TimeInterval) {
         let clamped = min(max(time, 0), max(duration, 0))
+        pendingInitialSeekTime = nil
         let cmTime = CMTime(seconds: clamped, preferredTimescale: 600)
         currentTime = clamped
         player.seek(to: cmTime, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.updateNowPlayingInfo()
+                self?.onPlaybackStateChanged?()
             }
         }
     }
@@ -173,7 +228,7 @@ final class AudioPlayerEngine {
         let wasEmpty = queue.currentTrack == nil
         queue.enqueueNext(track)
         if wasEmpty, let current = queue.currentTrack {
-            startLoadingAndPlaying(current)
+            startLoading(current, initialTime: 0, autoPlay: true)
         }
     }
 
@@ -181,15 +236,18 @@ final class AudioPlayerEngine {
         let wasEmpty = queue.currentTrack == nil
         queue.append(track)
         if wasEmpty, let current = queue.currentTrack {
-            startLoadingAndPlaying(current)
+            startLoading(current, initialTime: 0, autoPlay: true)
         }
     }
 
-    private func startLoadingAndPlaying(_ track: Track) {
+    private func startLoading(_ track: Track, initialTime: TimeInterval, autoPlay: Bool) {
         loadTask?.cancel()
         lastPlaybackError = nil
         isLoadingTrack = true
-        currentTime = 0
+        let clampedInitial = max(0, initialTime.isFinite ? initialTime : 0)
+        pendingInitialSeekTime = clampedInitial > 0 ? clampedInitial : nil
+        shouldPlayAfterPendingSeek = false
+        currentTime = clampedInitial
         duration = track.duration ?? 0
         currentArtwork = nil
 
@@ -211,9 +269,18 @@ final class AudioPlayerEngine {
 
                 self.replacePlayerItem(item)
                 self.player.volume = self.isMuted ? 0 : Float(self.volume)
-                self.player.play()
-                self.isPlaying = true
+                if autoPlay {
+                    self.player.play()
+                    self.isPlaying = true
+                } else {
+                    self.player.pause()
+                    self.isPlaying = false
+                }
                 self.isLoadingTrack = false
+                self.lastPeriodicSaveDate = Date()
+                if autoPlay {
+                    self.onPlaybackStateChanged?()
+                }
 
                 // Load rich metadata & artwork asynchronously
                 let meta = await self.metadataExtractor.metadata(for: track, assetURL: assetURL, httpHeaders: headers)
@@ -227,6 +294,9 @@ final class AudioPlayerEngine {
                 if let dur = meta.duration {
                     enriched.duration = dur
                     self.duration = dur
+                    if self.currentTime > dur {
+                        self.currentTime = max(0, dur - 0.5)
+                    }
                 }
 
                 self.queue.updateTrack(enriched)
@@ -244,6 +314,7 @@ final class AudioPlayerEngine {
                 guard !Task.isCancelled else { return }
                 self.isLoadingTrack = false
                 self.isPlaying = false
+                self.pendingInitialSeekTime = nil
                 self.lastPlaybackError = "Could not play \"\(track.title)\": \(error.localizedDescription)"
             }
         }
@@ -322,11 +393,33 @@ final class AudioPlayerEngine {
                     let dur = CMTimeGetSeconds(observedItem.duration)
                     if dur.isFinite && dur > 0 {
                         self.duration = dur
+                    }
+                    if let targetSeek = self.pendingInitialSeekTime {
+                        let clamped = self.duration > 0
+                            ? min(max(targetSeek, 0), max(self.duration - 0.5, 0))
+                            : max(targetSeek, 0)
+                        let cmTime = CMTime(seconds: clamped, preferredTimescale: 600)
+                        self.currentTime = clamped
+                        self.player.seek(to: cmTime, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+                            Task { @MainActor [weak self] in
+                                guard let self else { return }
+                                self.pendingInitialSeekTime = nil
+                                self.currentTime = clamped
+                                if self.shouldPlayAfterPendingSeek {
+                                    self.shouldPlayAfterPendingSeek = false
+                                    self.player.play()
+                                    self.isPlaying = true
+                                }
+                                self.updateNowPlayingInfo()
+                            }
+                        }
+                    } else {
                         self.updateNowPlayingInfo()
                     }
                 case .failed:
                     self.isPlaying = false
                     self.isLoadingTrack = false
+                    self.pendingInitialSeekTime = nil
                     let msg = observedItem.error?.localizedDescription ?? "Unknown playback error"
                     self.lastPlaybackError = "Playback failed: \(msg)"
                 default:
@@ -341,15 +434,21 @@ final class AudioPlayerEngine {
         timeObserverToken = player.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] time in
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                let secs = CMTimeGetSeconds(time)
-                if secs.isFinite && secs >= 0 {
-                    self.currentTime = secs
+                if self.pendingInitialSeekTime == nil {
+                    let secs = CMTimeGetSeconds(time)
+                    if secs.isFinite && secs >= 0 {
+                        self.currentTime = secs
+                    }
                 }
                 if let item = self.player.currentItem {
                     let dur = CMTimeGetSeconds(item.duration)
                     if dur.isFinite && dur > 0 && abs(dur - self.duration) > 0.5 {
                         self.duration = dur
                     }
+                }
+                if self.isPlaying && Date().timeIntervalSince(self.lastPeriodicSaveDate) >= 5.0 {
+                    self.lastPeriodicSaveDate = Date()
+                    self.onPlaybackStateChanged?()
                 }
             }
         }

@@ -49,12 +49,18 @@ final class LibraryViewModel {
     var player: AudioPlayerEngine!
 
     private var metadataEnrichmentTasks: [UUID: Task<Void, Never>] = [:]
+    private var pendingRestoreState: LastPlaybackState?
+    private var lifecycleObservers: [NSObjectProtocol] = []
 
     init(configStore: ConfigStore = ConfigStore()) {
         self.configStore = configStore
         let loaded = configStore.load()
         self.config = loaded
         self.includeSubfolders = loaded.includeSubfoldersByDefault
+        self.pendingRestoreState = loaded.lastPlaybackState
+        if let savedFolderID = loaded.lastPlaybackState?.selectedFolderNodeID {
+            self.selection = .folder(nodeID: savedFolderID)
+        }
 
         let cache = RemoteCacheManager(maxMB: loaded.remoteCacheMaxMB)
         self.cacheManager = cache
@@ -79,6 +85,29 @@ final class LibraryViewModel {
         self.player.onPlaybackPreferencesChanged = { [weak self] in
             self?.syncPlaybackPrefsToConfig()
         }
+        self.player.onPlaybackStateChanged = { [weak self] in
+            self?.persistLastPlaybackState()
+        }
+
+        let willTerminate = NotificationCenter.default.addObserver(
+            forName: NSApplication.willTerminateNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.persistLastPlaybackState()
+            }
+        }
+        let willResign = NotificationCenter.default.addObserver(
+            forName: NSApplication.willResignActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.persistLastPlaybackState()
+            }
+        }
+        lifecycleObservers = [willTerminate, willResign]
 
         Task {
             await refreshCacheSizeLabel()
@@ -262,6 +291,7 @@ final class LibraryViewModel {
             }
         }
         isScanningAny = false
+        attemptRestoreLastPlaybackIfNeeded(allowPartialQueue: true)
     }
 
     func rescanSource(_ source: MusicSource) async {
@@ -297,6 +327,8 @@ final class LibraryViewModel {
 
             sourceTrees[source.id] = tree
             syncStates[source.id] = .ready(trackCount: tree.totalTrackCount)
+
+            attemptRestoreLastPlaybackIfNeeded(allowPartialQueue: !isScanningAny)
 
             // Kick off lightweight background metadata enrichment for local & mounted SMB tracks
             if source.type == .local || source.type == .smb {
@@ -370,6 +402,7 @@ final class LibraryViewModel {
     // MARK: - Playback Triggers
 
     func playTrack(_ track: Track) {
+        pendingRestoreState = nil
         let list = displayedTracks
         if list.contains(where: { $0.id == track.id }) {
             player.play(tracks: list, startingAt: track.id)
@@ -379,6 +412,7 @@ final class LibraryViewModel {
     }
 
     func playCurrentSelection(shuffled: Bool = false) {
+        pendingRestoreState = nil
         let list = displayedTracks
         guard !list.isEmpty else { return }
         if shuffled && !player.queue.shuffleEnabled {
@@ -388,11 +422,94 @@ final class LibraryViewModel {
     }
 
     func playFolderNode(_ node: FolderNode, recursive: Bool) {
+        pendingRestoreState = nil
         let tracks = recursive ? node.allTracksRecursive : node.directTracks
         guard !tracks.isEmpty else { return }
         selection = .folder(nodeID: node.id)
         includeSubfolders = recursive
         player.play(tracks: tracks, startingAt: tracks.first?.id)
+    }
+
+    // MARK: - Session Persistence & Restoration
+
+    func persistLastPlaybackState() {
+        guard let current = player.currentTrack else {
+            // If we haven't finished restoring yet, preserve the previously saved state.
+            return
+        }
+
+        let selectedFolderID: String?
+        if case .folder(let nodeID) = selection {
+            selectedFolderID = nodeID
+        } else {
+            selectedFolderID = nil
+        }
+
+        let queueIDs = player.queue.orderedTracks.map(\.id)
+        config.lastPlaybackState = LastPlaybackState(
+            trackID: current.id,
+            timestamp: player.currentPlaybackTimestamp,
+            selectedFolderNodeID: selectedFolderID,
+            queueTrackIDs: queueIDs.isEmpty ? nil : queueIDs
+        )
+        config.shuffleEnabled = player.queue.shuffleEnabled
+        config.repeatMode = player.queue.repeatMode
+        config.volume = player.volume
+        config.includeSubfoldersByDefault = includeSubfolders
+        try? configStore.save(config)
+    }
+
+    private func attemptRestoreLastPlaybackIfNeeded(allowPartialQueue: Bool) {
+        guard let saved = pendingRestoreState, player.currentTrack == nil else { return }
+
+        let allAvailable = allTracks
+        let tracksByID = Dictionary(allAvailable.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        guard let savedTrack = tracksByID[saved.trackID] else { return }
+
+        var restoredQueue: [Track] = []
+        if let savedQueueIDs = saved.queueTrackIDs, !savedQueueIDs.isEmpty {
+            let resolved = savedQueueIDs.compactMap { tracksByID[$0] }
+            if !allowPartialQueue && resolved.count < savedQueueIDs.count {
+                // Wait for remaining sources in the scan batch before locking in a partial queue.
+                return
+            }
+            if resolved.contains(where: { $0.id == saved.trackID }) {
+                restoredQueue = resolved
+            }
+        }
+
+        if restoredQueue.isEmpty {
+            if let folderID = saved.selectedFolderNodeID {
+                selection = .folder(nodeID: folderID)
+                if let node = selectedFolderNode {
+                    let folderTracks = includeSubfolders ? node.allTracksRecursive : node.directTracks
+                    if folderTracks.contains(where: { $0.id == saved.trackID }) {
+                        restoredQueue = folderTracks
+                    }
+                }
+            }
+        }
+
+        if restoredQueue.isEmpty {
+            if let sourceTracks = sourceTrees[savedTrack.sourceID]?.allTracksRecursive,
+               sourceTracks.contains(where: { $0.id == saved.trackID }) {
+                restoredQueue = sourceTracks
+            } else {
+                restoredQueue = [savedTrack]
+            }
+        }
+
+        if let folderID = saved.selectedFolderNodeID {
+            let folderExists = sourceTrees.values.contains { $0.findNode(id: folderID) != nil }
+            if folderExists {
+                selection = .folder(nodeID: folderID)
+            } else if allowPartialQueue {
+                selection = .allTracks
+            }
+        }
+
+        pendingRestoreState = nil
+        player.restore(tracks: restoredQueue, trackID: saved.trackID, timestamp: saved.timestamp)
     }
 
     // MARK: - Config & Cache

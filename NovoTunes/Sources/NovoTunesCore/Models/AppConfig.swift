@@ -30,6 +30,25 @@ public enum RepeatMode: String, Codable, CaseIterable, Sendable {
     }
 }
 
+public struct LastPlaybackState: Codable, Equatable, Sendable {
+    public var trackID: String
+    public var timestamp: TimeInterval
+    public var selectedFolderNodeID: String?
+    public var queueTrackIDs: [String]?
+
+    public init(
+        trackID: String,
+        timestamp: TimeInterval,
+        selectedFolderNodeID: String? = nil,
+        queueTrackIDs: [String]? = nil
+    ) {
+        self.trackID = trackID
+        self.timestamp = max(0, timestamp.isFinite ? timestamp : 0)
+        self.selectedFolderNodeID = selectedFolderNodeID
+        self.queueTrackIDs = queueTrackIDs
+    }
+}
+
 public struct AppConfig: Codable, Equatable, Sendable {
     public var sources: [MusicSource]
     public var includeSubfoldersByDefault: Bool
@@ -37,6 +56,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
     public var repeatMode: RepeatMode
     public var volume: Double
     public var remoteCacheMaxMB: Int
+    public var lastPlaybackState: LastPlaybackState?
 
     public init(
         sources: [MusicSource] = [],
@@ -44,7 +64,8 @@ public struct AppConfig: Codable, Equatable, Sendable {
         shuffleEnabled: Bool = false,
         repeatMode: RepeatMode = .off,
         volume: Double = 0.85,
-        remoteCacheMaxMB: Int = 512
+        remoteCacheMaxMB: Int = 512,
+        lastPlaybackState: LastPlaybackState? = nil
     ) {
         self.sources = sources
         self.includeSubfoldersByDefault = includeSubfoldersByDefault
@@ -52,6 +73,28 @@ public struct AppConfig: Codable, Equatable, Sendable {
         self.repeatMode = repeatMode
         self.volume = volume
         self.remoteCacheMaxMB = remoteCacheMaxMB
+        self.lastPlaybackState = lastPlaybackState
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case sources
+        case includeSubfoldersByDefault
+        case shuffleEnabled
+        case repeatMode
+        case volume
+        case remoteCacheMaxMB
+        case lastPlaybackState
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.sources = try container.decodeIfPresent([MusicSource].self, forKey: .sources) ?? []
+        self.includeSubfoldersByDefault = try container.decodeIfPresent(Bool.self, forKey: .includeSubfoldersByDefault) ?? true
+        self.shuffleEnabled = try container.decodeIfPresent(Bool.self, forKey: .shuffleEnabled) ?? false
+        self.repeatMode = try container.decodeIfPresent(RepeatMode.self, forKey: .repeatMode) ?? .off
+        self.volume = try container.decodeIfPresent(Double.self, forKey: .volume) ?? 0.85
+        self.remoteCacheMaxMB = try container.decodeIfPresent(Int.self, forKey: .remoteCacheMaxMB) ?? 512
+        self.lastPlaybackState = try container.decodeIfPresent(LastPlaybackState.self, forKey: .lastPlaybackState)
     }
 }
 
