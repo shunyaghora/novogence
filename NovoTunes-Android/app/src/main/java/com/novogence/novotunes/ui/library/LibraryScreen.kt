@@ -41,13 +41,13 @@ import androidx.compose.material.icons.filled.Shuffle
 import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -129,10 +129,6 @@ fun LibraryScreen(
                 onAddRemoteSource = {
                     scope.launch { drawerState.close() }
                     viewModel.openAddSourceDialog(SourceType.SMB)
-                },
-                onOpenSettings = {
-                    scope.launch { drawerState.close() }
-                    viewModel.setShowingSettings(true)
                 }
             )
         }
@@ -298,38 +294,57 @@ fun LibraryScreen(
                         Button(
                             onClick = { viewModel.playCurrentSelection(shuffled = false) },
                             enabled = state.displayedTracks.isNotEmpty(),
-                            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp)
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp)
                         ) {
                             Icon(Icons.Filled.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(modifier = Modifier.width(4.dp))
-                            Text("Play")
+                            Text("Play", maxLines = 1, softWrap = false)
                         }
 
                         FilledTonalButton(
                             onClick = { viewModel.playCurrentSelection(shuffled = true) },
                             enabled = state.displayedTracks.isNotEmpty(),
-                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp)
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)
                         ) {
                             Icon(Icons.Filled.Shuffle, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text("Shuffle")
+                            Spacer(modifier = Modifier.width(5.dp))
+                            Text("Shuffle", maxLines = 1, softWrap = false)
                         }
 
                         Spacer(modifier = Modifier.weight(1f))
 
                         if (state.selection is SidebarSelection.Folder) {
-                            FilterChip(
-                                selected = state.includeSubfolders,
-                                onClick = { viewModel.setIncludeSubfolders(!state.includeSubfolders) },
-                                label = { Text("Subfolders", maxLines = 1) },
-                                leadingIcon = {
+                            if (state.includeSubfolders) {
+                                FilledTonalButton(
+                                    onClick = { viewModel.setIncludeSubfolders(false) },
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                                    colors = ButtonDefaults.filledTonalButtonColors(
+                                        containerColor = MaterialTheme.colorScheme.primaryContainer,
+                                        contentColor = MaterialTheme.colorScheme.onPrimaryContainer
+                                    )
+                                ) {
                                     Icon(
                                         imageVector = Icons.Filled.AccountTree,
                                         contentDescription = null,
                                         modifier = Modifier.size(16.dp)
                                     )
+                                    Spacer(modifier = Modifier.width(5.dp))
+                                    Text("Subfolders", maxLines = 1, softWrap = false)
                                 }
-                            )
+                            } else {
+                                OutlinedButton(
+                                    onClick = { viewModel.setIncludeSubfolders(true) },
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Filled.AccountTree,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(5.dp))
+                                    Text("Subfolders", maxLines = 1, softWrap = false)
+                                }
+                            }
                         }
                     }
                     HorizontalDivider()
