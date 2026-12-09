@@ -201,6 +201,7 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
 
     private val enrichmentJobs = mutableMapOf<String, Job>()
     private val configSaveMutex = Mutex()
+    private var pendingRestoreSelectionNodeId: String? = player.restoredSelectionFolderNodeId
     private val metadataCallback: (Track) -> Unit = { updatedTrack ->
         applyTrackMetadataUpdate(updatedTrack)
     }
@@ -232,10 +233,14 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
 
     // Navigation & UI toggles
     fun selectAllTracks() {
+        pendingRestoreSelectionNodeId = null
+        player.setActiveSelectionFolderNodeId(null)
         _uiState.update { it.copy(selection = SidebarSelection.AllTracks) }
     }
 
     fun selectFolder(nodeId: String) {
+        pendingRestoreSelectionNodeId = null
+        player.setActiveSelectionFolderNodeId(nodeId)
         _uiState.update { it.copy(selection = SidebarSelection.Folder(nodeId)) }
     }
 
@@ -447,10 +452,30 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
             }
 
             _uiState.update { state ->
+                val updatedTrees = state.sourceTrees + (source.id to tree)
+                val targetRestoreId = pendingRestoreSelectionNodeId
+                val restoredSelection = if (targetRestoreId != null && tree.findNode(targetRestoreId) != null) {
+                    pendingRestoreSelectionNodeId = null
+                    SidebarSelection.Folder(targetRestoreId)
+                } else {
+                    state.selection
+                }
                 state.copy(
-                    sourceTrees = state.sourceTrees + (source.id to tree),
-                    syncStates = state.syncStates + (source.id to SourceSyncState.Ready(tree.totalTrackCount))
+                    sourceTrees = updatedTrees,
+                    syncStates = state.syncStates + (source.id to SourceSyncState.Ready(tree.totalTrackCount)),
+                    selection = restoredSelection
                 )
+            }
+
+            // Hydrate restored single-track queue with the folder's/selection's full track list
+            val restoredTrack = playerState.value.currentTrack
+            if (restoredTrack != null && restoredTrack.sourceId == source.id) {
+                val tracksForQueue = _uiState.value.displayedTracks
+                if (tracksForQueue.any { it.id == restoredTrack.id }) {
+                    player.hydrateRestoredQueue(tracksForQueue)
+                } else {
+                    player.hydrateRestoredQueue(tree.allTracksRecursive)
+                }
             }
 
             if (source.type == SourceType.LOCAL) {
@@ -562,6 +587,8 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
     fun playFolderNode(node: FolderNode, recursive: Boolean) {
         val tracks = if (recursive) node.allTracksRecursive else node.directTracks
         if (tracks.isEmpty()) return
+        pendingRestoreSelectionNodeId = null
+        player.setActiveSelectionFolderNodeId(node.id)
         _uiState.update {
             it.copy(
                 selection = SidebarSelection.Folder(node.id),

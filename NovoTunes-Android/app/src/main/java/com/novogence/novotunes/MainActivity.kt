@@ -31,6 +31,11 @@ import com.novogence.novotunes.ui.theme.NovoTunesTheme
 import com.novogence.novotunes.viewmodel.LibraryViewModel
 
 class MainActivity : ComponentActivity() {
+    override fun onStop() {
+        super.onStop()
+        (application as? NovoTunesApplication)?.audioEngine?.savePlaybackStateBlocking()
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()

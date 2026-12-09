@@ -20,12 +20,15 @@ import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
 import com.google.common.util.concurrent.ListenableFuture
+import com.novogence.novotunes.data.models.LastPlaybackState
 import com.novogence.novotunes.data.models.MusicSource
 import com.novogence.novotunes.data.models.PlaybackQueue
 import com.novogence.novotunes.data.models.RepeatMode
+import com.novogence.novotunes.data.models.SavedTrack
 import com.novogence.novotunes.data.models.SleepTimerCalculator
 import com.novogence.novotunes.data.models.Track
 import com.novogence.novotunes.data.models.TrackLocation
+import com.novogence.novotunes.data.storage.PlaybackStateStore
 import com.novogence.novotunes.data.storage.SecretStore
 import com.novogence.novotunes.services.MetadataExtractor
 import com.novogence.novotunes.services.SftpService
@@ -71,6 +74,7 @@ class AudioPlayerEngine(
     private val sftpService: SftpService,
     private val webDAVService: WebDAVService,
     private val metadataExtractor: MetadataExtractor,
+    private val playbackStateStore: PlaybackStateStore,
     initialShuffle: Boolean = false,
     initialRepeat: RepeatMode = RepeatMode.OFF,
     initialVolume: Double = 1.0,
@@ -100,6 +104,19 @@ class AudioPlayerEngine(
     private var sleepTimerJob: Job? = null
     private var sleepTimerEndElapsedMs: Long? = null
     private var controllerFuture: ListenableFuture<MediaController>? = null
+
+    @Volatile
+    private var activeSelectionFolderNodeId: String? = null
+
+    @Volatile
+    var restoredSelectionFolderNodeId: String? = null
+        private set
+
+    private var restoredPendingRemoteLoad: Boolean = false
+    private var restoredSingleTrackId: String? = null
+    private var lastPersistElapsedMs: Long = 0L
+    private var lastPersistedTrackId: String? = null
+    private var lastPersistedTimeSec: Double = -1.0
 
     val exoPlayer: ExoPlayer = ExoPlayer.Builder(context)
         .setAudioAttributes(
@@ -160,6 +177,135 @@ class AudioPlayerEngine(
         })
 
         startPositionTicker()
+        restoreSavedPlaybackState()
+    }
+
+    fun setActiveSelectionFolderNodeId(nodeId: String?) {
+        activeSelectionFolderNodeId = nodeId
+    }
+
+    private fun restoreSavedPlaybackState() {
+        val saved = playbackStateStore.load() ?: return
+        val track = saved.track.toTrack()
+        val rawPos = saved.positionSeconds.takeIf { it.isFinite() && it >= 0.0 } ?: 0.0
+        val dur = track.durationSeconds?.takeIf { it.isFinite() && it > 0.0 }
+        val clampedPos = if (dur != null) rawPos.coerceIn(0.0, dur) else rawPos
+
+        activeSelectionFolderNodeId = saved.selectionFolderNodeId
+        restoredSelectionFolderNodeId = saved.selectionFolderNodeId
+        restoredSingleTrackId = track.id
+
+        val restoredQueue = _state.value.queue.withQueue(listOf(track), startingAtTrackId = track.id)
+        _state.update {
+            it.copy(
+                queue = restoredQueue,
+                isPlaying = false,
+                isLoadingTrack = false,
+                currentTimeSeconds = clampedPos,
+                durationSeconds = dur ?: 0.0
+            )
+        }
+
+        if (track.location.isRemote) {
+            restoredPendingRemoteLoad = true
+        } else {
+            startLoadingAndPlaying(
+                track = track,
+                startPositionSeconds = clampedPos,
+                autoPlay = false,
+                silentOnError = true
+            )
+        }
+    }
+
+    /**
+     * When the library finishes scanning after app restart, silently expands a restored
+     * single-track queue into the full folder/selection queue without restarting playback
+     * or altering the restored timestamp.
+     */
+    fun hydrateRestoredQueue(tracks: List<Track>) {
+        scope.launch {
+            val targetId = restoredSingleTrackId ?: return@launch
+            val current = _state.value
+            if (current.queue.items.size != 1 || current.currentTrack?.id != targetId) {
+                restoredSingleTrackId = null
+                return@launch
+            }
+            if (tracks.size <= 1 || tracks.none { it.id == targetId }) return@launch
+
+            val hydrated = current.queue.withQueue(tracks, startingAtTrackId = targetId)
+            val currentTrack = current.currentTrack
+            val finalQueue = if (currentTrack != null) hydrated.withUpdatedTrack(currentTrack) else hydrated
+            restoredSingleTrackId = null
+            _state.update { it.copy(queue = finalQueue) }
+            schedulePrefetchForNextTrack()
+        }
+    }
+
+    private fun buildCurrentPlaybackSnapshot(): LastPlaybackState? {
+        val currentState = _state.value
+        val track = currentState.currentTrack ?: return null
+        val livePos = if (!restoredPendingRemoteLoad &&
+            exoPlayer.mediaItemCount > 0 &&
+            (exoPlayer.playbackState == Player.STATE_READY || exoPlayer.playbackState == Player.STATE_BUFFERING)
+        ) {
+            (exoPlayer.currentPosition.coerceAtLeast(0L)) / 1000.0
+        } else {
+            currentState.currentTimeSeconds
+        }
+        val safePos = livePos.takeIf { it.isFinite() && it >= 0.0 } ?: 0.0
+        val enrichedTrack = if (currentState.durationSeconds.isFinite() && currentState.durationSeconds > 0.0 &&
+            (track.durationSeconds == null || track.durationSeconds <= 0.0)
+        ) {
+            track.copy(durationSeconds = currentState.durationSeconds)
+        } else {
+            track
+        }
+        return LastPlaybackState(
+            track = SavedTrack.from(enrichedTrack),
+            positionSeconds = safePos,
+            selectionFolderNodeId = activeSelectionFolderNodeId
+        )
+    }
+
+    private fun persistPlaybackStateAsync(force: Boolean) {
+        val snapshot = buildCurrentPlaybackSnapshot() ?: return
+        val now = SystemClock.elapsedRealtime()
+        if (!force &&
+            snapshot.track.id == lastPersistedTrackId &&
+            kotlin.math.abs(snapshot.positionSeconds - lastPersistedTimeSec) < 2.0 &&
+            now - lastPersistElapsedMs < 5_000L
+        ) {
+            return
+        }
+        lastPersistElapsedMs = now
+        lastPersistedTrackId = snapshot.track.id
+        lastPersistedTimeSec = snapshot.positionSeconds
+        scope.launch(Dispatchers.IO) {
+            playbackStateStore.save(snapshot)
+        }
+    }
+
+    /**
+     * Synchronously persists the current track and timestamp. Call from Activity.onStop()
+     * and Service.onTaskRemoved() so the state is guaranteed written before process termination.
+     */
+    fun savePlaybackStateBlocking() {
+        val snapshot = try {
+            buildCurrentPlaybackSnapshot()
+        } catch (_: Throwable) {
+            val s = _state.value
+            val t = s.currentTrack ?: return
+            LastPlaybackState(
+                track = SavedTrack.from(t),
+                positionSeconds = s.currentTimeSeconds.takeIf { it.isFinite() && it >= 0.0 } ?: 0.0,
+                selectionFolderNodeId = activeSelectionFolderNodeId
+            )
+        } ?: return
+        lastPersistElapsedMs = SystemClock.elapsedRealtime()
+        lastPersistedTrackId = snapshot.track.id
+        lastPersistedTimeSec = snapshot.positionSeconds
+        playbackStateStore.save(snapshot)
     }
 
     /**
@@ -194,7 +340,10 @@ class AudioPlayerEngine(
             while (isActive) {
                 try {
                     val player = exoPlayer
-                    if (player.playbackState == Player.STATE_READY || player.playbackState == Player.STATE_BUFFERING) {
+                    if (!restoredPendingRemoteLoad &&
+                        player.mediaItemCount > 0 &&
+                        (player.playbackState == Player.STATE_READY || player.playbackState == Player.STATE_BUFFERING)
+                    ) {
                         val posSec = (player.currentPosition.coerceAtLeast(0L)) / 1000.0
                         val durMs = player.duration
                         val durSec = if (durMs != C.TIME_UNSET && durMs > 0) {
@@ -211,6 +360,9 @@ class AudioPlayerEngine(
                                 current
                             }
                         }
+                        if (player.isPlaying) {
+                            persistPlaybackStateAsync(force = false)
+                        }
                     }
                 } catch (_: Throwable) {
                 }
@@ -221,6 +373,7 @@ class AudioPlayerEngine(
 
     fun play(tracks: List<Track>, startingAtTrackId: String? = null) {
         scope.launch {
+            restoredSingleTrackId = null
             val updatedQueue = _state.value.queue.withQueue(tracks, startingAtTrackId)
             _state.update { it.copy(queue = updatedQueue) }
             val track = updatedQueue.currentTrack ?: return@launch
@@ -256,6 +409,7 @@ class AudioPlayerEngine(
     private fun pauseInternal() {
         exoPlayer.pause()
         _state.update { it.copy(isPlaying = false) }
+        persistPlaybackStateAsync(force = true)
     }
 
     fun resume() {
@@ -263,7 +417,17 @@ class AudioPlayerEngine(
     }
 
     private fun resumeInternal() {
-        if (_state.value.currentTrack == null) return
+        val currentTrack = _state.value.currentTrack ?: return
+        if (restoredPendingRemoteLoad || exoPlayer.mediaItemCount == 0) {
+            restoredPendingRemoteLoad = false
+            startLoadingAndPlaying(
+                track = currentTrack,
+                startPositionSeconds = _state.value.currentTimeSeconds,
+                autoPlay = true,
+                silentOnError = false
+            )
+            return
+        }
         ensureSessionConnected()
         if (exoPlayer.playbackState == Player.STATE_ENDED) {
             exoPlayer.seekTo(0)
@@ -296,8 +460,13 @@ class AudioPlayerEngine(
 
     fun clearQueue() {
         scope.launch {
+            restoredPendingRemoteLoad = false
+            restoredSingleTrackId = null
             stopInternal()
             _state.update { it.copy(queue = it.queue.cleared()) }
+            withContext(Dispatchers.IO) {
+                playbackStateStore.clear()
+            }
         }
     }
 
@@ -315,6 +484,7 @@ class AudioPlayerEngine(
                 exoPlayer.pause()
                 exoPlayer.seekTo(0)
                 _state.update { it.copy(isPlaying = false, currentTimeSeconds = 0.0) }
+                persistPlaybackStateAsync(force = true)
                 return@launch
             }
 
@@ -325,6 +495,7 @@ class AudioPlayerEngine(
             } else {
                 exoPlayer.pause()
                 _state.update { it.copy(isPlaying = false, currentTimeSeconds = 0.0) }
+                persistPlaybackStateAsync(force = true)
             }
         }
     }
@@ -426,8 +597,11 @@ class AudioPlayerEngine(
         val safeSec = seconds.takeIf { it.isFinite() } ?: 0.0
         val dur = _state.value.durationSeconds.takeIf { it.isFinite() && it >= 0.0 } ?: 0.0
         val clamped = if (dur > 0.0) safeSec.coerceIn(0.0, dur) else safeSec.coerceAtLeast(0.0)
-        exoPlayer.seekTo((clamped * 1000.0).toLong())
+        if (!restoredPendingRemoteLoad && exoPlayer.mediaItemCount > 0) {
+            exoPlayer.seekTo((clamped * 1000.0).toLong())
+        }
         _state.update { it.copy(currentTimeSeconds = clamped) }
+        persistPlaybackStateAsync(force = true)
     }
 
     fun setVolume(volume: Float, persist: Boolean = true) {
@@ -501,16 +675,27 @@ class AudioPlayerEngine(
     }
 
     @OptIn(UnstableApi::class)
-    private fun startLoadingAndPlaying(track: Track) {
+    private fun startLoadingAndPlaying(
+        track: Track,
+        startPositionSeconds: Double = 0.0,
+        autoPlay: Boolean = true,
+        silentOnError: Boolean = false
+    ) {
         loadJob?.cancel()
-        ensureSessionConnected()
+        restoredPendingRemoteLoad = false
+        if (autoPlay) {
+            ensureSessionConnected()
+        }
 
         val initialDuration = track.durationSeconds?.takeIf { it.isFinite() && it >= 0.0 } ?: 0.0
+        val safeStartSec = startPositionSeconds.takeIf { it.isFinite() && it >= 0.0 } ?: 0.0
+        val startPosMs = (safeStartSec * 1000.0).toLong()
+
         _state.update {
             it.copy(
                 lastPlaybackError = null,
-                isLoadingTrack = true,
-                currentTimeSeconds = 0.0,
+                isLoadingTrack = autoPlay,
+                currentTimeSeconds = safeStartSec,
                 durationSeconds = initialDuration,
                 currentArtwork = null
             )
@@ -576,14 +761,18 @@ class AudioPlayerEngine(
                         .setDefaultRequestProperties(resolved.httpHeaders)
                     val mediaSource = ProgressiveMediaSource.Factory(dataSourceFactory)
                         .createMediaSource(mediaItem)
-                    exoPlayer.setMediaSource(mediaSource)
+                    exoPlayer.setMediaSource(mediaSource, startPosMs)
                 } else {
-                    exoPlayer.setMediaItem(mediaItem)
+                    exoPlayer.setMediaItem(mediaItem, startPosMs)
                 }
 
                 exoPlayer.volume = if (_state.value.isMuted) 0f else _state.value.volume
+                exoPlayer.playWhenReady = autoPlay
                 exoPlayer.prepare()
-                exoPlayer.play()
+                if (autoPlay) {
+                    exoPlayer.play()
+                }
+                persistPlaybackStateAsync(force = true)
 
                 // For WebDAV remote streams, enrich metadata & remote folder cover asynchronously
                 // without calling replaceMediaItem() (which would restart the ProgressiveMediaSource stream).
@@ -635,7 +824,8 @@ class AudioPlayerEngine(
                     it.copy(
                         isLoadingTrack = false,
                         isPlaying = false,
-                        lastPlaybackError = "Could not play \"${track.title}\": ${e.localizedMessage ?: e.javaClass.simpleName}"
+                        lastPlaybackError = if (silentOnError) null
+                        else "Could not play \"${track.title}\": ${e.localizedMessage ?: e.javaClass.simpleName}"
                     )
                 }
             }

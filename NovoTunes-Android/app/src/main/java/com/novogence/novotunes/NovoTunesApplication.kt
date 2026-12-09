@@ -4,6 +4,7 @@ import android.app.Application
 import com.novogence.novotunes.data.models.AppConfig
 import com.novogence.novotunes.data.models.MusicSource
 import com.novogence.novotunes.data.storage.ConfigStore
+import com.novogence.novotunes.data.storage.PlaybackStateStore
 import com.novogence.novotunes.data.storage.RemoteCacheManager
 import com.novogence.novotunes.data.storage.SecretStore
 import com.novogence.novotunes.playback.AudioPlayerEngine
@@ -19,6 +20,8 @@ class NovoTunesApplication : Application() {
     lateinit var httpClient: OkHttpClient
         private set
     lateinit var configStore: ConfigStore
+        private set
+    lateinit var playbackStateStore: PlaybackStateStore
         private set
     lateinit var secretStore: SecretStore
         private set
@@ -50,6 +53,7 @@ class NovoTunesApplication : Application() {
             .build()
 
         configStore = ConfigStore(this)
+        playbackStateStore = PlaybackStateStore(this)
         secretStore = SecretStore(this)
 
         val loaded = configStore.load()
@@ -70,6 +74,7 @@ class NovoTunesApplication : Application() {
             sftpService = sftpService,
             webDAVService = webDAVService,
             metadataExtractor = metadataExtractor,
+            playbackStateStore = playbackStateStore,
             initialShuffle = loaded.shuffleEnabled,
             initialRepeat = loaded.repeatMode,
             initialVolume = loaded.volume,

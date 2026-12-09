@@ -89,6 +89,7 @@ class PlaybackService : MediaSessionService() {
 
     override fun onTaskRemoved(rootIntent: Intent?) {
         try {
+            (application as? NovoTunesApplication)?.audioEngine?.savePlaybackStateBlocking()
             val player = mediaSession?.player
             if (player == null || !player.playWhenReady || player.mediaItemCount == 0) {
                 stopSelf()
@@ -100,6 +101,7 @@ class PlaybackService : MediaSessionService() {
 
     override fun onDestroy() {
         try {
+            (application as? NovoTunesApplication)?.audioEngine?.savePlaybackStateBlocking()
             mediaSession?.release()
         } catch (_: Throwable) {
         }
