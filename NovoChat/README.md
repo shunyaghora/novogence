@@ -27,7 +27,7 @@ A fast, zero-dependency, native macOS desktop chat application (inspired by Open
 # Run unit tests
 ./scripts/test.sh
 
-# Build NovoChat.app bundle
+# Build Universal NovoChat.app bundle (Apple Silicon + Intel)
 ./scripts/build_app.sh
 
 # Launch NovoChat
@@ -35,6 +35,9 @@ open build/NovoChat.app
 
 # Optional: Install to /Applications
 cp -R build/NovoChat.app /Applications/
+
+# If copying releases/NovoChat.app to another Mac and Gatekeeper flags quarantine:
+xattr -cr /Applications/NovoChat.app
 ```
 
 ## Quick Start with Remote LM Studio

@@ -9,7 +9,7 @@ CONTENTS_DIR="$APP_BUNDLE/Contents"
 MACOS_DIR="$CONTENTS_DIR/MacOS"
 RESOURCES_DIR="$CONTENTS_DIR/Resources"
 
-echo "==> Building $APP_NAME (release)..."
+echo "==> Building $APP_NAME (Universal: arm64 + x86_64, release)..."
 cd "$ROOT_DIR"
 
 # If running with macOS 27 Command Line Tools (without Xcode.app's SwiftUIMacros plugin),
@@ -21,9 +21,14 @@ if [[ -z "${SDKROOT:-}" ]] && [[ ! -f "/Library/Developer/CommandLineTools/usr/l
     fi
 fi
 
-swift build -c release --disable-sandbox --product "$APP_NAME"
+ARCH_FLAGS=(--arch arm64 --arch x86_64)
+if [[ "${NOVOCHAT_SINGLE_ARCH:-0}" == "1" ]]; then
+    ARCH_FLAGS=()
+fi
 
-BIN_PATH="$(swift build -c release --disable-sandbox --show-bin-path)/$APP_NAME"
+swift build -c release --disable-sandbox "${ARCH_FLAGS[@]}" --product "$APP_NAME"
+
+BIN_PATH="$(swift build -c release --disable-sandbox "${ARCH_FLAGS[@]}" --show-bin-path)/$APP_NAME"
 if [[ ! -f "$BIN_PATH" ]]; then
     echo "Error: Built executable not found at $BIN_PATH"
     exit 1
