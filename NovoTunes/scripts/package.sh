@@ -11,7 +11,7 @@ DMG_STAGING="${BUILD_DIR}/dmg-staging"
 DMG_PATH="${RELEASES_DIR}/${APP_NAME}.dmg"
 ZIP_PATH="${RELEASES_DIR}/${APP_NAME}.zip"
 
-echo "==> Building ${APP_NAME} (release)..."
+echo "==> Building ${APP_NAME} (Universal: arm64 + x86_64, release)..."
 cd "${PROJECT_DIR}"
 
 if [[ -z "${SDKROOT:-}" ]] && [[ ! -f "/Library/Developer/CommandLineTools/usr/lib/swift/host/plugins/libSwiftUIMacros.dylib" ]]; then
@@ -21,13 +21,19 @@ if [[ -z "${SDKROOT:-}" ]] && [[ ! -f "/Library/Developer/CommandLineTools/usr/l
     fi
 fi
 
-swift build -c release --disable-sandbox --product "${APP_NAME}"
+ARCH_FLAGS=(--arch arm64 --arch x86_64)
+if [[ "${NOVOTUNES_SINGLE_ARCH:-0}" == "1" ]]; then
+    ARCH_FLAGS=()
+fi
 
-BINARY_PATH="$(swift build -c release --disable-sandbox --show-bin-path)/${APP_NAME}"
+swift build -c release --disable-sandbox "${ARCH_FLAGS[@]}" --product "${APP_NAME}"
+
+BINARY_PATH="$(swift build -c release --disable-sandbox "${ARCH_FLAGS[@]}" --show-bin-path)/${APP_NAME}"
 if [[ ! -f "${BINARY_PATH}" ]]; then
     echo "Error: Release binary not found at ${BINARY_PATH}" >&2
     exit 1
 fi
+lipo -info "${BINARY_PATH}"
 
 echo "==> Assembling ${APP_BUNDLE}..."
 rm -rf "${APP_BUNDLE}" "${DMG_STAGING}"
