@@ -427,6 +427,10 @@ class ChatOrchestrator(
             }
         }
 
+        if (ranPhoneToolThisRun && currentCoroutineContext().isActive) {
+            overlay?.bringNovoBotToFront()
+        }
+
         assistantMessage = assistantMessage.copy(isStreaming = false)
         onEvent(OrchestratorEvent.FinishedAssistantMessage(assistantMessage))
         return assistantMessage

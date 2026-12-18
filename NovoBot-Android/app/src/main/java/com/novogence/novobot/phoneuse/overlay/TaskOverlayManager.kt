@@ -1,6 +1,7 @@
 package com.novogence.novobot.phoneuse.overlay
 
 import android.content.Context
+import android.content.Intent
 import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.PixelFormat
@@ -8,6 +9,7 @@ import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
@@ -17,6 +19,7 @@ import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import com.novogence.novobot.MainActivity
 import com.novogence.novobot.phoneuse.service.NovoBotAccessibilityService
 import com.novogence.novobot.phoneuse.service.OverlayHooks
 import kotlinx.coroutines.Dispatchers
@@ -38,7 +41,9 @@ import java.util.concurrent.atomic.AtomicBoolean
 class TaskOverlayManager(private val service: NovoBotAccessibilityService) : OverlayHooks {
 
     private val wm = service.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+    private val powerManager = service.getSystemService(Context.POWER_SERVICE) as PowerManager
     private val mainHandler = Handler(Looper.getMainLooper())
+    private var wakeLock: PowerManager.WakeLock? = null
 
     private var hudView: View? = null
     private var statusDot: View? = null
@@ -77,7 +82,8 @@ class TaskOverlayManager(private val service: NovoBotAccessibilityService) : Ove
                     WindowManager.LayoutParams.WRAP_CONTENT,
                     WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
                     WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                        WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                        WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                        WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON,
                     PixelFormat.TRANSLUCENT,
                 ).apply {
                     gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
@@ -87,6 +93,7 @@ class TaskOverlayManager(private val service: NovoBotAccessibilityService) : Ove
                     service.idleWaiter.ownWindowsChanged()
                     wm.addView(hudView, params)
                     isShowing = true
+                    acquireWakeLock()
                 } catch (_: Exception) {
                     isShowing = false
                 }
@@ -108,6 +115,7 @@ class TaskOverlayManager(private val service: NovoBotAccessibilityService) : Ove
 
     fun hide() {
         _paused.value = false
+        releaseWakeLock()
         mainHandler.post {
             val v = hudView ?: return@post
             if (isShowing) {
@@ -119,6 +127,30 @@ class TaskOverlayManager(private val service: NovoBotAccessibilityService) : Ove
                 }
                 isShowing = false
             }
+        }
+    }
+
+    private fun acquireWakeLock() {
+        try {
+            val wl = wakeLock ?: powerManager.newWakeLock(
+                PowerManager.PARTIAL_WAKE_LOCK,
+                "NovoBot:PhoneUseAutomation"
+            ).apply {
+                setReferenceCounted(false)
+            }.also { wakeLock = it }
+            if (!wl.isHeld) {
+                wl.acquire(MAX_WAKE_LOCK_MS)
+            }
+        } catch (_: Exception) {
+            // Keep running even if wake lock cannot be acquired
+        }
+    }
+
+    private fun releaseWakeLock() {
+        try {
+            wakeLock?.let { if (it.isHeld) it.release() }
+        } catch (_: Exception) {
+            // Ignore release errors
         }
     }
 
@@ -163,7 +195,8 @@ class TaskOverlayManager(private val service: NovoBotAccessibilityService) : Ove
                 WindowManager.LayoutParams.MATCH_PARENT,
                 WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-                    WindowManager.LayoutParams.FLAG_DIM_BEHIND,
+                    WindowManager.LayoutParams.FLAG_DIM_BEHIND or
+                    WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON,
                 PixelFormat.TRANSLUCENT,
             ).apply {
                 gravity = Gravity.CENTER
@@ -210,6 +243,23 @@ class TaskOverlayManager(private val service: NovoBotAccessibilityService) : Ove
             statusDot = null
             statusText = null
             pauseButton = null
+        }
+    }
+
+    /**
+     * Switches focus back to NovoBot once an automated phone-use task completes.
+     * Invoking from the active AccessibilityService bypasses background activity launch limits.
+     */
+    fun bringNovoBotToFront() {
+        mainHandler.post {
+            val intent = Intent(service, MainActivity::class.java).apply {
+                addFlags(
+                    Intent.FLAG_ACTIVITY_NEW_TASK or
+                        Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or
+                        Intent.FLAG_ACTIVITY_SINGLE_TOP
+                )
+            }
+            runCatching { service.startActivity(intent) }
         }
     }
 
@@ -552,5 +602,10 @@ class TaskOverlayManager(private val service: NovoBotAccessibilityService) : Ove
 
     override fun showTouch(x: Int, y: Int, x2: Int?, y2: Int?, long: Boolean) {
         // Keep HUD minimal and non-blocking; no intrusive touch overlay needed.
+    }
+
+    companion object {
+        // Safety cap (30 minutes) so a wake lock can never stay held indefinitely.
+        private const val MAX_WAKE_LOCK_MS = 30 * 60 * 1000L
     }
 }
