@@ -660,10 +660,14 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     private fun handleVoiceError(message: String) {
         val phase = _uiState.value.handsFreePhase
         if (phase == HandsFreePhase.LISTENING) {
-            // In Hands-Free mode, gently retry listening after a short pause on silence/no-match
-            if (message.contains("No speech", ignoreCase = true) || message.contains("timed out", ignoreCase = true)) {
+            // In Hands-Free mode, gently retry listening after a short pause on silence, timeout, reset, or busy state.
+            val recoverable = message.contains("No speech", ignoreCase = true) ||
+                message.contains("timed out", ignoreCase = true) ||
+                message.contains("reset", ignoreCase = true) ||
+                message.contains("busy", ignoreCase = true)
+            if (recoverable) {
                 viewModelScope.launch {
-                    delay(450)
+                    delay(500)
                     if (_uiState.value.handsFreePhase == HandsFreePhase.LISTENING && !_uiState.value.isGenerating) {
                         speechRecognizer.startListening()
                     }
