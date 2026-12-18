@@ -136,7 +136,7 @@ fun ToolsAndParsingSettingsTab(
                 )
                 IconButton(
                     onClick = {
-                        val next = (gen.maxToolIterations + 1).coerceAtMost(25)
+                        val next = (gen.maxToolIterations + 1).coerceAtMost(100)
                         viewModel.updateConfig { it.copy(generation = it.generation.copy(maxToolIterations = next)) }
                     }
                 ) {

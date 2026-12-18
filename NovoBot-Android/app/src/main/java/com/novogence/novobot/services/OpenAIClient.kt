@@ -50,6 +50,14 @@ sealed class OpenAIClientException(message: String) : Exception(message) {
                 val lower = rawBody.lowercase()
                 return lower.contains("reasoning_effort") || lower.contains("reasoning") || lower.contains("thinking")
             }
+
+        val looksLikeUnsupportedImageError: Boolean
+            get() {
+                if (statusCode !in 400..422) return false
+                val lower = rawBody.lowercase()
+                return lower.contains("image") || lower.contains("vision") || lower.contains("multimodal") ||
+                    lower.contains("image_url") || lower.contains("content must be a string")
+            }
     }
 
     class InvalidResponse(message: String) : OpenAIClientException(message)

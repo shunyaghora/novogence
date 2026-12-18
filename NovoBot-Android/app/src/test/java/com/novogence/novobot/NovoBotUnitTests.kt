@@ -8,11 +8,13 @@ import com.novogence.novobot.data.models.MCPServerConfig
 import com.novogence.novobot.data.models.MCPTransportType
 import com.novogence.novobot.data.models.MessageRole
 import com.novogence.novobot.data.models.SkillDefinition
+import com.novogence.novobot.data.models.GenerationSettings
 import com.novogence.novobot.data.models.ReasoningLevel
 import com.novogence.novobot.phoneuse.risk.RiskCategory
 import com.novogence.novobot.phoneuse.risk.RiskGuard
 import com.novogence.novobot.phoneuse.service.OpenUriPolicy
 import com.novogence.novobot.services.ApiErrorFormatter
+import com.novogence.novobot.services.ChatOrchestrator
 import com.novogence.novobot.services.OpenAIClient
 import com.novogence.novobot.services.OpenAISSEParser
 import com.novogence.novobot.services.SkillManager
@@ -129,6 +131,22 @@ class NovoBotUnitTests {
         assertNotNull(OpenUriPolicy.refusal("content://com.novogence.novobot.fileprovider/exports/chat.json", "com.novogence.novobot"))
         assertNull(OpenUriPolicy.refusal("android.settings.WIFI_SETTINGS", "com.novogence.novobot"))
         assertEquals("none", ReasoningLevel.OFF.apiValue)
+        assertEquals(40, GenerationSettings().maxToolIterations)
+
+        val verboseTree = "app: com.android.settings | screen 1080x2400\n" +
+            (1..20).joinToString("\n") { "[$it] TextView \"Item $it\" clickable (540,${it * 100})" }
+        val apiMsgs = mutableListOf(
+            kotlinx.serialization.json.buildJsonObject {
+                put("role", kotlinx.serialization.json.JsonPrimitive("tool"))
+                put("tool_call_id", kotlinx.serialization.json.JsonPrimitive("c1"))
+                put("name", kotlinx.serialization.json.JsonPrimitive("get_screen"))
+                put("content", kotlinx.serialization.json.JsonPrimitive(verboseTree))
+            }
+        )
+        ChatOrchestrator.compactOlderScreenToolMessages(apiMsgs)
+        val compacted = apiMsgs[0]["content"]!!.jsonPrimitive.content
+        assertTrue(compacted.contains("Earlier screen tree omitted"))
+        assertTrue(compacted.length < verboseTree.length)
     }
 
     @Test

@@ -20,6 +20,8 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonPrimitive
 import java.util.UUID
 
 data class ToolApprovalRequest(
@@ -106,10 +108,15 @@ class ChatOrchestrator(
         ).toMutableList()
 
         var useTools = tools.isNotEmpty()
+        var useVision = config.phoneUseVisionScreenshots
         var activeGeneration = config.generation
         val maxIterations = config.generation.maxToolIterations.coerceAtLeast(1)
         var showedOverlay = false
         var lastVisionMsgIndex: Int? = null
+        var retryBudget = MAX_COMPAT_RETRIES
+        var emptyOrTruncatedNudges = 0
+        var ranPhoneToolThisRun = false
+        var finishedNormally = false
 
         val overlay = NovoBotAccessibilityService.instance?.overlay
         if (overlay != null && onStopRequestedFromOverlay != null) {
@@ -125,6 +132,7 @@ class ChatOrchestrator(
                 val turnReasoning = StringBuilder()
                 val thinkSplitter = ThinkTagStreamSplitter()
                 val partialCalls = linkedMapOf<Int, PartialToolCall>()
+                var lastFinishReason: String? = null
 
                 val contentPrefix = if (assistantMessage.content.isEmpty()) "" else assistantMessage.content + "\n\n"
                 val reasoningPrefix = if (assistantMessage.reasoning.isEmpty()) "" else assistantMessage.reasoning + "\n\n"
@@ -140,6 +148,9 @@ class ChatOrchestrator(
                         generation = activeGeneration
                     ).collect { delta ->
                         if (!currentCoroutineContext().isActive) return@collect
+                        delta.finishReason?.takeIf { it.isNotEmpty() }?.let {
+                            lastFinishReason = it
+                        }
                         delta.reasoning?.takeIf { it.isNotEmpty() }?.let {
                             turnReasoning.append(it)
                         }
@@ -149,10 +160,25 @@ class ChatOrchestrator(
                             turnReasoning.append(splitReasoning)
                         }
                         for (tc in delta.toolCalls) {
-                            val current = partialCalls.getOrPut(tc.index) { PartialToolCall() }
-                            tc.id?.takeIf { it.isNotEmpty() }?.let { current.id = it }
-                            tc.name?.takeIf { it.isNotEmpty() }?.let { current.name += it }
-                            tc.argumentsChunk?.takeIf { it.isNotEmpty() }?.let { current.arguments += it }
+                            val current = partialCalls[tc.index]
+                            if (current != null && !tc.id.isNullOrEmpty() && current.id.isNotEmpty() && tc.id != current.id) {
+                                // Some local OpenAI-compatible servers reuse index=0 for sequential calls with new ids.
+                                val nextKey = (partialCalls.keys.maxOrNull() ?: 0) + 1
+                                partialCalls[nextKey] = PartialToolCall(
+                                    id = tc.id,
+                                    name = tc.name.orEmpty(),
+                                    arguments = tc.argumentsChunk.orEmpty()
+                                )
+                            } else {
+                                val target = partialCalls.getOrPut(tc.index) { PartialToolCall() }
+                                tc.id?.takeIf { it.isNotEmpty() }?.let { target.id = it }
+                                tc.name?.takeIf { it.isNotEmpty() }?.let { chunk ->
+                                    if (target.name.isEmpty() || chunk != target.name) {
+                                        target.name += chunk
+                                    }
+                                }
+                                tc.argumentsChunk?.takeIf { it.isNotEmpty() }?.let { target.arguments += it }
+                            }
                         }
                         assistantMessage = assistantMessage.copy(
                             content = contentPrefix + turnContent.toString(),
@@ -170,10 +196,19 @@ class ChatOrchestrator(
                     )
                     onEvent(OrchestratorEvent.UpdateAssistantMessage(assistantMessage))
                 } catch (err: OpenAIClientException.HttpError) {
-                    if (activeGeneration.reasoningLevel != ReasoningLevel.AUTO && err.looksLikeUnsupportedReasoningError) {
+                    if (retryBudget > 0 && activeGeneration.reasoningLevel != ReasoningLevel.AUTO && err.looksLikeUnsupportedReasoningError) {
+                        retryBudget -= 1
                         activeGeneration = activeGeneration.copy(reasoningLevel = ReasoningLevel.AUTO)
                         shouldRetry = true
-                    } else if (useTools && err.looksLikeUnsupportedToolsError && iteration == 0) {
+                    } else if (retryBudget > 0 && useVision && err.looksLikeUnsupportedImageError) {
+                        // Local model is likely text-only: strip image attachments and continue seamlessly.
+                        retryBudget -= 1
+                        useVision = false
+                        stripScreenshotMessages(apiMessages)
+                        lastVisionMsgIndex = null
+                        shouldRetry = true
+                    } else if (retryBudget > 0 && useTools && err.looksLikeUnsupportedToolsError && iteration == 0) {
+                        retryBudget -= 1
                         useTools = false
                         shouldRetry = true
                     } else {
@@ -182,7 +217,7 @@ class ChatOrchestrator(
                 }
 
                 if (shouldRetry) {
-                    iteration += 1
+                    // Do not burn a step iteration slot on automatic compatibility retries.
                     continue
                 }
 
@@ -191,7 +226,32 @@ class ChatOrchestrator(
                 val orderedCalls = partialCalls.keys.sorted()
                     .mapNotNull { partialCalls[it] }
                     .filter { it.name.isNotEmpty() }
-                if (orderedCalls.isEmpty()) break
+                if (orderedCalls.isEmpty()) {
+                    val emptyReply = turnContent.toString().isBlank()
+                    val truncated = lastFinishReason.equals("length", ignoreCase = true)
+                    if (ranPhoneToolThisRun && (emptyReply || truncated) && emptyOrTruncatedNudges < MAX_NUDGES) {
+                        emptyOrTruncatedNudges += 1
+                        val nudge = if (truncated) {
+                            "Your previous response was cut off before completing. Continue with the next required tool call, or summarize if every step is already done."
+                        } else {
+                            "Continue executing the remaining steps of the user's request using the phone-use tools, or summarize if every step is already complete."
+                        }
+                        if (turnContent.isNotEmpty()) {
+                            apiMessages.add(buildJsonObject {
+                                put("role", JsonPrimitive("assistant"))
+                                put("content", JsonPrimitive(turnContent.toString()))
+                            })
+                        }
+                        apiMessages.add(buildJsonObject {
+                            put("role", JsonPrimitive("user"))
+                            put("content", JsonPrimitive(nudge))
+                        })
+                        iteration += 1
+                        continue
+                    }
+                    finishedNormally = true
+                    break
+                }
 
                 val resolvedCalls = orderedCalls.mapIndexed { idx, raw ->
                     val callID = raw.id.ifEmpty { "call_${iteration}_${idx}_${UUID.randomUUID().toString().take(6)}" }
@@ -221,9 +281,18 @@ class ChatOrchestrator(
                 })
 
                 var latestScreenshotBase64: String? = null
+                val anyScreenToolInTurn = resolvedCalls.any { (_, name, _) ->
+                    name in SCREEN_RETURNING_TOOLS
+                }
+                if (anyScreenToolInTurn) {
+                    compactOlderScreenToolMessages(apiMessages)
+                }
 
                 for ((callID, toolName, argsJSON) in resolvedCalls) {
                     if (!currentCoroutineContext().isActive) break
+                    if (phoneUseExecutor?.isPhoneUseTool(toolName) == true) {
+                        ranPhoneToolThisRun = true
+                    }
                     val meta = describeTool(toolName, argsJSON, config.mcpServerConfigs)
                     var record = ToolCallRecord(
                         id = callID,
@@ -277,7 +346,7 @@ class ChatOrchestrator(
                     val (toolOutput, isError, screenshotB64) = executeTool(
                         name = toolName,
                         argumentsJSON = argsJSON,
-                        withVision = config.phoneUseVisionScreenshots,
+                        withVision = useVision,
                         onOverlayStatus = { status ->
                             if (overlay != null) {
                                 if (!showedOverlay) {
@@ -313,7 +382,7 @@ class ChatOrchestrator(
                 }
 
                 // Keep only the newest Set-of-Mark screenshot in context so prompts stay fast and lean.
-                if (latestScreenshotBase64 != null) {
+                if (useVision && latestScreenshotBase64 != null) {
                     lastVisionMsgIndex?.let { oldIdx ->
                         if (oldIdx in apiMessages.indices) {
                             apiMessages[oldIdx] = buildJsonObject {
@@ -345,6 +414,12 @@ class ChatOrchestrator(
                 }
 
                 iteration += 1
+            }
+
+            if (!finishedNormally && currentCoroutineContext().isActive) {
+                val suffix = "\n\n_Reached the maximum step limit ($maxIterations steps). Reply \"continue\" or raise Max tool-calling iterations in Settings → Tools & Parsing._"
+                assistantMessage = assistantMessage.copy(content = assistantMessage.content + suffix)
+                onEvent(OrchestratorEvent.UpdateAssistantMessage(assistantMessage))
             }
         } finally {
             if (showedOverlay) {
@@ -400,5 +475,57 @@ class ChatOrchestrator(
 
         val res = mcpManager.executeTool(name, argumentsJSON)
         return Triple(res.output, res.isError, null)
+    }
+
+    companion object {
+        private const val MAX_COMPAT_RETRIES = 3
+        private const val MAX_NUDGES = 2
+        private const val COMPACT_THRESHOLD_CHARS = 300
+
+        internal val SCREEN_RETURNING_TOOLS = setOf(
+            "get_screen", "screenshot", "tap", "long_press", "type_text", "scroll",
+            "swipe", "pinch", "rotate", "two_finger_swipe", "press_key",
+            "open_app", "open_uri", "wait", "batch"
+        )
+
+        /**
+         * Replaces verbose older phone-use screen trees with a single-line digest so local
+         * LLMs do not exhaust their context window mid-task.
+         */
+        internal fun compactOlderScreenToolMessages(apiMessages: MutableList<JsonObject>) {
+            for (i in apiMessages.indices) {
+                val msg = apiMessages[i]
+                val role = msg["role"]?.jsonPrimitive?.contentOrNull
+                val name = msg["name"]?.jsonPrimitive?.contentOrNull
+                if (role == "tool" && name in SCREEN_RETURNING_TOOLS) {
+                    val content = msg["content"]?.jsonPrimitive?.contentOrNull ?: continue
+                    if (content.length <= COMPACT_THRESHOLD_CHARS) continue
+                    val firstLine = content.lineSequence().firstOrNull()?.take(140).orEmpty()
+                    val callId = msg["tool_call_id"]?.jsonPrimitive?.contentOrNull
+                    apiMessages[i] = buildJsonObject {
+                        put("role", JsonPrimitive("tool"))
+                        if (callId != null) put("tool_call_id", JsonPrimitive(callId))
+                        put("name", JsonPrimitive(name))
+                        put("content", JsonPrimitive("$firstLine\n[Earlier screen tree omitted to save context]"))
+                    }
+                }
+            }
+        }
+
+        private fun stripScreenshotMessages(apiMessages: MutableList<JsonObject>) {
+            for (i in apiMessages.indices) {
+                val msg = apiMessages[i]
+                val role = msg["role"]?.jsonPrimitive?.contentOrNull
+                if (role == "user" && msg["content"] !is JsonPrimitive) {
+                    val raw = msg.toString()
+                    if (raw.contains("Latest Set-of-Mark annotated phone screenshot:")) {
+                        apiMessages[i] = buildJsonObject {
+                            put("role", JsonPrimitive("user"))
+                            put("content", JsonPrimitive("[Screenshot omitted because the selected model is text-only]"))
+                        }
+                    }
+                }
+            }
+        }
     }
 }

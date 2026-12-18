@@ -85,7 +85,7 @@ data class GenerationSettings(
     val topP: Double = 0.95,
     val maxTokens: Int? = null,
     val timeoutSeconds: Double = 120.0,
-    val maxToolIterations: Int = 15,
+    val maxToolIterations: Int = 40,
     val maxDocumentCharacters: Int = 60_000,
     val enableImageOCR: Boolean = false,
     val enableScannedPDFOCR: Boolean = true,

@@ -217,7 +217,13 @@ class PhoneUseToolExecutor(
             val screen = lastScreen
                 ?: return PhoneUseToolResult("No screen snapshot yet. Call get_screen first.", isError = true)
             val node = screen.elements[idx]
-                ?: return PhoneUseToolResult("Element [$idx] not found on the current screen.", isError = true)
+                ?: run {
+                    val fresh = captureAndFormatScreen(controller, withScreenshot = withShot)
+                    return fresh.copy(
+                        output = "Element [$idx] not found on the current screen. Check the fresh screen below and retry with the updated index.\n\n${fresh.output}",
+                        isError = true
+                    )
+                }
             val (tx, ty) = screen.tapPoint(idx)
             if (long) {
                 controller.click(node, long = true) || controller.longPress(tx, ty)
@@ -252,12 +258,22 @@ class PhoneUseToolExecutor(
         val screen = lastScreen
             ?: return PhoneUseToolResult("No screen snapshot yet. Call get_screen first.", isError = true)
         val node = screen.elements[idx]
-            ?: return PhoneUseToolResult("Element [$idx] not found.", isError = true)
+            ?: run {
+                val fresh = captureAndFormatScreen(controller, withScreenshot = withShot)
+                return fresh.copy(
+                    output = "Element [$idx] not found. Check the fresh screen below and retry.\n\n${fresh.output}",
+                    isError = true
+                )
+            }
 
         val baseline = screen.text
         val ok = controller.setText(node, text)
         if (!ok) {
-            return PhoneUseToolResult("Failed to enter text into element [$idx].", isError = true)
+            val fresh = captureAndFormatScreen(controller, withScreenshot = withShot)
+            return fresh.copy(
+                output = "Failed to enter text into element [$idx]. Try tapping the field first or using the updated screen below.\n\n${fresh.output}",
+                isError = true
+            )
         }
         if (submit) {
             delay(120)
@@ -280,7 +296,11 @@ class PhoneUseToolExecutor(
 
         val ok = controller.scroll(node, direction)
         if (!ok) {
-            return PhoneUseToolResult("Scroll $direction failed.", isError = true)
+            val fresh = captureAndFormatScreen(controller, withScreenshot = withShot)
+            return fresh.copy(
+                output = "Scroll $direction failed. Review the current screen below.\n\n${fresh.output}",
+                isError = true
+            )
         }
         controller.settleAfterAction(baseline, SettleKind.ACTION)
         return captureAndFormatScreen(controller, withScreenshot = withShot)
@@ -301,7 +321,10 @@ class PhoneUseToolExecutor(
         }
         val baseline = lastScreen?.text
         val ok = controller.swipe(x1, y1, x2, y2, durationMs)
-        if (!ok) return PhoneUseToolResult("Swipe failed.", isError = true)
+        if (!ok) {
+            val fresh = captureAndFormatScreen(controller, withScreenshot = withShot)
+            return fresh.copy(output = "Swipe failed.\n\n${fresh.output}", isError = true)
+        }
         controller.settleAfterAction(baseline, SettleKind.ACTION)
         return captureAndFormatScreen(controller, withScreenshot = withShot)
     }
