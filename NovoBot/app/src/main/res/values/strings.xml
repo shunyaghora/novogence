@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">NovoBot</string>
+    <string name="accessibility_service_description">Allows NovoBot to read on-screen UI elements and perform automated phone-use actions when requested by you. All data stays strictly local between your device and your configured local LLM or MCP servers.</string>
+</resources>

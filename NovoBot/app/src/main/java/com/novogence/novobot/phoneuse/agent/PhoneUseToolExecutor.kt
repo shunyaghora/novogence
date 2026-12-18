@@ -1,0 +1,834 @@
+package com.novogence.novobot.phoneuse.agent
+
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.media.AudioManager
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import android.os.BatteryManager
+import android.os.Build
+import android.util.Base64
+import com.novogence.novobot.phoneuse.risk.RiskCategory
+import com.novogence.novobot.phoneuse.risk.RiskGuard
+import com.novogence.novobot.phoneuse.screen.CompressedScreen
+import com.novogence.novobot.phoneuse.screen.TreeCompressor
+import com.novogence.novobot.phoneuse.screen.UiNode
+import com.novogence.novobot.phoneuse.service.DeviceController
+import com.novogence.novobot.phoneuse.service.GlobalAction
+import com.novogence.novobot.phoneuse.service.NovoBotAccessibilityService
+import com.novogence.novobot.phoneuse.service.ScreenMark
+import com.novogence.novobot.phoneuse.service.ServiceUnavailableException
+import com.novogence.novobot.phoneuse.service.SettleKind
+import com.novogence.novobot.services.OpenAIToolSchema
+import kotlinx.coroutines.delay
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.longOrNull
+import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonArray
+import kotlinx.serialization.json.putJsonObject
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+data class PhoneUseToolResult(
+    val output: String,
+    val isError: Boolean = false,
+    val screenshotBase64: String? = null
+)
+
+/**
+ * Executes all automated Android phone-use tools adapted from OpenPhoneUse:
+ * screen inspection, Set-of-Mark screenshots, gestures (tap, long press, swipe, pinch, rotate,
+ * two-finger swipe), typing, scrolling, system keys, app/URI launching, batched multi-step flows,
+ * and device state queries.
+ */
+class PhoneUseToolExecutor(
+    private val appContext: Context,
+    private val controllerProvider: () -> DeviceController? = { NovoBotAccessibilityService.instance?.controller }
+) {
+    private val json = Json { ignoreUnknownKeys = true }
+    private val journal = ScreenJournal()
+
+    @Volatile
+    private var lastScreen: CompressedScreen? = null
+
+    fun resetSession() {
+        lastScreen = null
+        journal.reset()
+    }
+
+    fun isPhoneUseTool(name: String): Boolean = name in TOOL_NAMES
+
+    fun displayNameFor(name: String): String = when (name) {
+        "get_screen" -> "Inspect Screen"
+        "tap" -> "Tap Element"
+        "long_press" -> "Long Press"
+        "type_text" -> "Type Text"
+        "scroll" -> "Scroll Screen"
+        "swipe" -> "Swipe Gesture"
+        "pinch" -> "Pinch Zoom"
+        "rotate" -> "Two-Finger Rotate"
+        "two_finger_swipe" -> "Two-Finger Swipe"
+        "press_key" -> "System Key"
+        "open_app" -> "Open App"
+        "open_uri" -> "Open URI"
+        "list_apps" -> "List Apps"
+        "screenshot" -> "Capture Screenshot"
+        "wait" -> "Wait"
+        "batch" -> "Batch Actions"
+        "device_info" -> "Device Info"
+        else -> name
+    }
+
+    /**
+     * Checks whether a phone-use tool call requires explicit user confirmation via RiskGuard.
+     * Returns a human-readable risk reason if confirmation is required, or null if safe.
+     */
+    fun checkRisk(name: String, argumentsJSON: String): String? {
+        val args = parseArgs(argumentsJSON)
+        val declaredRisk = args["risk"]?.jsonPrimitive?.contentOrNull?.uppercase()
+        val declaredEffect = args["effect"]?.jsonPrimitive?.contentOrNull
+
+        if (declaredRisk in setOf("MONEY", "SECURITY", "DELETE", "SEND")) {
+            val detail = declaredEffect?.takeIf { it.isNotBlank() } ?: "Action flagged as $declaredRisk"
+            return "[$declaredRisk] $detail"
+        }
+
+        val screen = lastScreen ?: return null
+        val pkg = screen.packageName
+
+        when (name) {
+            "tap", "long_press" -> {
+                val idx = args["index"]?.jsonPrimitive?.intOrNull
+                val node = idx?.let { screen.elements[it] }
+                val label = idx?.let { screen.fullLabels[it] }.orEmpty()
+                val match = RiskGuard.classify(label, pkg, isPassword = node?.password == true)
+                if (match != null) {
+                    return "[${match.category.name}] $name on \"$label\" in ${pkg ?: "current app"}"
+                }
+            }
+            "type_text" -> {
+                val idx = args["index"]?.jsonPrimitive?.intOrNull
+                val node = idx?.let { screen.elements[it] }
+                val label = idx?.let { screen.fullLabels[it] }.orEmpty()
+                if (node?.password == true) {
+                    return "[SECURITY] Typing into password field \"$label\""
+                }
+                val match = RiskGuard.classify(label, pkg, isPassword = false)
+                if (match != null && (match.category == RiskCategory.MONEY || match.category == RiskCategory.SECURITY)) {
+                    return "[${match.category.name}] Typing into \"$label\""
+                }
+            }
+            "batch" -> {
+                val actions = args["actions"] as? JsonArray ?: return null
+                for (el in actions) {
+                    val obj = el as? JsonObject ?: continue
+                    val subTool = obj["tool"]?.jsonPrimitive?.contentOrNull ?: continue
+                    val subArgs = obj["args"]?.toString() ?: "{}"
+                    val subRisk = checkRisk(subTool, subArgs)
+                    if (subRisk != null) return "Batch step ($subTool): $subRisk"
+                }
+            }
+        }
+        return null
+    }
+
+    suspend fun execute(
+        name: String,
+        argumentsJSON: String,
+        includeVisionScreenshots: Boolean = true,
+        onStatusUpdate: ((String) -> Unit)? = null
+    ): PhoneUseToolResult {
+        if (name == "device_info") {
+            return PhoneUseToolResult(output = collectDeviceInfo(), isError = false)
+        }
+
+        val controller = controllerProvider()
+            ?: return PhoneUseToolResult(
+                output = ServiceUnavailableException().message ?: "Accessibility service is not enabled.",
+                isError = true
+            )
+
+        // Respect pause state from the floating HUD overlay
+        val overlay = NovoBotAccessibilityService.instance?.overlay
+        while (overlay?.paused?.value == true) {
+            onStatusUpdate?.invoke("Paused")
+            delay(250)
+        }
+
+        val args = parseArgs(argumentsJSON)
+        onStatusUpdate?.invoke(displayNameFor(name))
+
+        return try {
+            when (name) {
+                "get_screen" -> {
+                    val wantShot = args["screenshot"]?.jsonPrimitive?.booleanOrNull ?: includeVisionScreenshots
+                    captureAndFormatScreen(controller, withScreenshot = wantShot)
+                }
+                "screenshot" -> {
+                    captureAndFormatScreen(controller, withScreenshot = true)
+                }
+                "tap" -> executeTap(controller, args, long = false, includeVisionScreenshots)
+                "long_press" -> executeTap(controller, args, long = true, includeVisionScreenshots)
+                "type_text" -> executeTypeText(controller, args, includeVisionScreenshots)
+                "scroll" -> executeScroll(controller, args, includeVisionScreenshots)
+                "swipe" -> executeSwipe(controller, args, includeVisionScreenshots)
+                "pinch" -> executePinch(controller, args, includeVisionScreenshots)
+                "rotate" -> executeRotate(controller, args, includeVisionScreenshots)
+                "two_finger_swipe" -> executeTwoFingerSwipe(controller, args, includeVisionScreenshots)
+                "press_key" -> executePressKey(controller, args, includeVisionScreenshots)
+                "open_app" -> executeOpenApp(controller, args, includeVisionScreenshots)
+                "open_uri" -> executeOpenUri(controller, args, includeVisionScreenshots)
+                "list_apps" -> executeListApps(controller, args)
+                "wait" -> executeWait(controller, args, includeVisionScreenshots)
+                "batch" -> executeBatch(controller, args, includeVisionScreenshots, onStatusUpdate)
+                else -> PhoneUseToolResult("Unknown phone-use tool: $name", isError = true)
+            }
+        } catch (e: ServiceUnavailableException) {
+            PhoneUseToolResult(e.message ?: "Accessibility service unavailable.", isError = true)
+        } catch (e: Exception) {
+            PhoneUseToolResult("Phone-use error ($name): ${e.localizedMessage ?: e.message}", isError = true)
+        }
+    }
+
+    private suspend fun executeTap(
+        controller: DeviceController,
+        args: JsonObject,
+        long: Boolean,
+        withShot: Boolean
+    ): PhoneUseToolResult {
+        val baseline = lastScreen?.text
+        val idx = args["index"]?.jsonPrimitive?.intOrNull
+        val x = args["x"]?.jsonPrimitive?.intOrNull
+        val y = args["y"]?.jsonPrimitive?.intOrNull
+
+        val ok = if (idx != null) {
+            val screen = lastScreen
+                ?: return PhoneUseToolResult("No screen snapshot yet. Call get_screen first.", isError = true)
+            val node = screen.elements[idx]
+                ?: return PhoneUseToolResult("Element [$idx] not found on the current screen.", isError = true)
+            val (tx, ty) = screen.tapPoint(idx)
+            if (long) {
+                controller.click(node, long = true) || controller.longPress(tx, ty)
+            } else {
+                controller.click(node, long = false) || controller.tap(tx, ty)
+            }
+        } else if (x != null && y != null) {
+            if (long) controller.longPress(x, y) else controller.tap(x, y)
+        } else {
+            return PhoneUseToolResult("Provide either 'index' or both 'x' and 'y'.", isError = true)
+        }
+
+        if (!ok) {
+            val fresh = captureAndFormatScreen(controller, withScreenshot = withShot)
+            return fresh.copy(output = "Action failed to dispatch.\n\n${fresh.output}", isError = true)
+        }
+        controller.settleAfterAction(baseline, SettleKind.ACTION)
+        return captureAndFormatScreen(controller, withScreenshot = withShot)
+    }
+
+    private suspend fun executeTypeText(
+        controller: DeviceController,
+        args: JsonObject,
+        withShot: Boolean
+    ): PhoneUseToolResult {
+        val idx = args["index"]?.jsonPrimitive?.intOrNull
+            ?: return PhoneUseToolResult("Missing required 'index'.", isError = true)
+        val text = args["text"]?.jsonPrimitive?.contentOrNull
+            ?: return PhoneUseToolResult("Missing required 'text'.", isError = true)
+        val submit = args["submit"]?.jsonPrimitive?.booleanOrNull ?: false
+
+        val screen = lastScreen
+            ?: return PhoneUseToolResult("No screen snapshot yet. Call get_screen first.", isError = true)
+        val node = screen.elements[idx]
+            ?: return PhoneUseToolResult("Element [$idx] not found.", isError = true)
+
+        val baseline = screen.text
+        val ok = controller.setText(node, text)
+        if (!ok) {
+            return PhoneUseToolResult("Failed to enter text into element [$idx].", isError = true)
+        }
+        if (submit) {
+            delay(120)
+            controller.imeEnter(node)
+        }
+        controller.settleAfterAction(baseline, SettleKind.ACTION)
+        return captureAndFormatScreen(controller, withScreenshot = withShot)
+    }
+
+    private suspend fun executeScroll(
+        controller: DeviceController,
+        args: JsonObject,
+        withShot: Boolean
+    ): PhoneUseToolResult {
+        val direction = args["direction"]?.jsonPrimitive?.contentOrNull?.lowercase()
+            ?: return PhoneUseToolResult("Missing required 'direction' (up, down, left, right).", isError = true)
+        val idx = args["index"]?.jsonPrimitive?.intOrNull
+        val node = idx?.let { lastScreen?.elements?.get(it) }
+        val baseline = lastScreen?.text
+
+        val ok = controller.scroll(node, direction)
+        if (!ok) {
+            return PhoneUseToolResult("Scroll $direction failed.", isError = true)
+        }
+        controller.settleAfterAction(baseline, SettleKind.ACTION)
+        return captureAndFormatScreen(controller, withScreenshot = withShot)
+    }
+
+    private suspend fun executeSwipe(
+        controller: DeviceController,
+        args: JsonObject,
+        withShot: Boolean
+    ): PhoneUseToolResult {
+        val x1 = args["x1"]?.jsonPrimitive?.intOrNull
+        val y1 = args["y1"]?.jsonPrimitive?.intOrNull
+        val x2 = args["x2"]?.jsonPrimitive?.intOrNull
+        val y2 = args["y2"]?.jsonPrimitive?.intOrNull
+        val durationMs = args["duration_ms"]?.jsonPrimitive?.longOrNull ?: 300L
+        if (x1 == null || y1 == null || x2 == null || y2 == null) {
+            return PhoneUseToolResult("Missing swipe coordinates (x1, y1, x2, y2).", isError = true)
+        }
+        val baseline = lastScreen?.text
+        val ok = controller.swipe(x1, y1, x2, y2, durationMs)
+        if (!ok) return PhoneUseToolResult("Swipe failed.", isError = true)
+        controller.settleAfterAction(baseline, SettleKind.ACTION)
+        return captureAndFormatScreen(controller, withScreenshot = withShot)
+    }
+
+    private suspend fun executePinch(
+        controller: DeviceController,
+        args: JsonObject,
+        withShot: Boolean
+    ): PhoneUseToolResult {
+        val x = args["x"]?.jsonPrimitive?.intOrNull
+        val y = args["y"]?.jsonPrimitive?.intOrNull
+        val zoom = args["zoom"]?.jsonPrimitive?.contentOrNull?.lowercase()
+        if (x == null || y == null || (zoom != "in" && zoom != "out")) {
+            return PhoneUseToolResult("Provide x, y, and zoom ('in' or 'out').", isError = true)
+        }
+        val baseline = lastScreen?.text
+        val ok = controller.pinch(x, y, zoomIn = zoom == "in")
+        if (!ok) return PhoneUseToolResult("Pinch gesture failed.", isError = true)
+        controller.settleAfterAction(baseline, SettleKind.ACTION)
+        return captureAndFormatScreen(controller, withScreenshot = withShot)
+    }
+
+    private suspend fun executeRotate(
+        controller: DeviceController,
+        args: JsonObject,
+        withShot: Boolean
+    ): PhoneUseToolResult {
+        val x = args["x"]?.jsonPrimitive?.intOrNull
+        val y = args["y"]?.jsonPrimitive?.intOrNull
+        val dir = args["direction"]?.jsonPrimitive?.contentOrNull?.lowercase()
+        val deg = args["degrees"]?.jsonPrimitive?.intOrNull
+        val spreadPx = args["spread_px"]?.jsonPrimitive?.intOrNull
+        if (x == null || y == null || deg == null || (dir != "clockwise" && dir != "counterclockwise")) {
+            return PhoneUseToolResult("Provide x, y, direction ('clockwise'/'counterclockwise'), and degrees (1..180).", isError = true)
+        }
+        val signedDeg = if (dir == "counterclockwise") -deg else deg
+        val plan = controller.planRotate(x, y, signedDeg, spreadPx)
+            ?: return PhoneUseToolResult("Cannot fit rotation gesture at ($x, $y).", isError = true)
+        val baseline = lastScreen?.text
+        val ok = controller.executeTwoFinger(plan)
+        if (!ok) return PhoneUseToolResult("Rotation gesture failed.", isError = true)
+        controller.settleAfterAction(baseline, SettleKind.ACTION)
+        val res = captureAndFormatScreen(controller, withScreenshot = withShot)
+        return res.copy(output = "Rotated ${plan.degrees} deg around (${plan.cx},${plan.cy}).\n\n${res.output}")
+    }
+
+    private suspend fun executeTwoFingerSwipe(
+        controller: DeviceController,
+        args: JsonObject,
+        withShot: Boolean
+    ): PhoneUseToolResult {
+        val x1 = args["x1"]?.jsonPrimitive?.intOrNull
+        val y1 = args["y1"]?.jsonPrimitive?.intOrNull
+        val x2 = args["x2"]?.jsonPrimitive?.intOrNull
+        val y2 = args["y2"]?.jsonPrimitive?.intOrNull
+        val durationMs = args["duration_ms"]?.jsonPrimitive?.longOrNull ?: 300L
+        if (x1 == null || y1 == null || x2 == null || y2 == null) {
+            return PhoneUseToolResult("Provide x1, y1, x2, y2.", isError = true)
+        }
+        val plan = controller.planTwoFingerSwipe(x1, y1, x2, y2)
+            ?: return PhoneUseToolResult("Cannot fit two-finger swipe.", isError = true)
+        val baseline = lastScreen?.text
+        val ok = controller.executeTwoFinger(plan, durationMs)
+        if (!ok) return PhoneUseToolResult("Two-finger swipe failed.", isError = true)
+        controller.settleAfterAction(baseline, SettleKind.ACTION)
+        return captureAndFormatScreen(controller, withScreenshot = withShot)
+    }
+
+    private suspend fun executePressKey(
+        controller: DeviceController,
+        args: JsonObject,
+        withShot: Boolean
+    ): PhoneUseToolResult {
+        val key = args["key"]?.jsonPrimitive?.contentOrNull?.lowercase()
+        val action = when (key) {
+            "back" -> GlobalAction.BACK
+            "home" -> GlobalAction.HOME
+            "recents" -> GlobalAction.RECENTS
+            "notifications" -> GlobalAction.NOTIFICATIONS
+            "quick_settings" -> GlobalAction.QUICK_SETTINGS
+            else -> return PhoneUseToolResult("Unsupported key: $key", isError = true)
+        }
+        val baseline = lastScreen?.text
+        val ok = controller.globalAction(action)
+        if (!ok) return PhoneUseToolResult("Failed to press key '$key'.", isError = true)
+        controller.settleAfterAction(baseline, SettleKind.ACTION)
+        return captureAndFormatScreen(controller, withScreenshot = withShot)
+    }
+
+    private suspend fun executeOpenApp(
+        controller: DeviceController,
+        args: JsonObject,
+        withShot: Boolean
+    ): PhoneUseToolResult {
+        val pkgArg = args["package"]?.jsonPrimitive?.contentOrNull?.trim()
+        val nameArg = args["name"]?.jsonPrimitive?.contentOrNull?.trim()
+        val fresh = args["fresh"]?.jsonPrimitive?.booleanOrNull ?: false
+
+        val targetPkg = if (!pkgArg.isNullOrEmpty()) {
+            pkgArg
+        } else if (!nameArg.isNullOrEmpty()) {
+            val apps = controller.installedApps()
+            apps.firstOrNull { it.label.equals(nameArg, ignoreCase = true) }?.packageName
+                ?: apps.firstOrNull { it.label.contains(nameArg, ignoreCase = true) }?.packageName
+                ?: apps.firstOrNull { it.packageName.contains(nameArg, ignoreCase = true) }?.packageName
+                ?: return PhoneUseToolResult("No installed app found matching \"$nameArg\".", isError = true)
+        } else {
+            return PhoneUseToolResult("Provide 'package' or 'name'.", isError = true)
+        }
+
+        val baseline = lastScreen?.text
+        val ok = controller.launchApp(targetPkg, fresh = fresh)
+        if (!ok) return PhoneUseToolResult("Could not launch app '$targetPkg'.", isError = true)
+        controller.settleAfterAction(baseline, SettleKind.APP)
+        return captureAndFormatScreen(controller, withScreenshot = withShot)
+    }
+
+    private suspend fun executeOpenUri(
+        controller: DeviceController,
+        args: JsonObject,
+        withShot: Boolean
+    ): PhoneUseToolResult {
+        val uri = args["uri"]?.jsonPrimitive?.contentOrNull?.trim()
+            ?: return PhoneUseToolResult("Missing 'uri'.", isError = true)
+        val baseline = lastScreen?.text
+        val ok = controller.openUri(uri)
+        if (!ok) return PhoneUseToolResult("Could not open URI: $uri", isError = true)
+        controller.settleAfterAction(baseline, SettleKind.LINK)
+        return captureAndFormatScreen(controller, withScreenshot = withShot)
+    }
+
+    private suspend fun executeListApps(controller: DeviceController, args: JsonObject): PhoneUseToolResult {
+        val query = args["query"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+        val apps = controller.installedApps()
+            .filter {
+                query.isEmpty() ||
+                    it.label.contains(query, ignoreCase = true) ||
+                    it.packageName.contains(query, ignoreCase = true)
+            }
+            .sortedBy { it.label.lowercase() }
+            .take(80)
+        if (apps.isEmpty()) {
+            return PhoneUseToolResult("No installed apps matched \"$query\".")
+        }
+        val lines = apps.joinToString("\n") { "${it.label} (${it.packageName})" }
+        return PhoneUseToolResult("Installed apps (${apps.size}):\n$lines")
+    }
+
+    private suspend fun executeWait(
+        controller: DeviceController,
+        args: JsonObject,
+        withShot: Boolean
+    ): PhoneUseToolResult {
+        val ms = (args["ms"]?.jsonPrimitive?.longOrNull ?: 1000L).coerceIn(100L, 5000L)
+        delay(ms)
+        controller.waitForIdle(1000L)
+        return captureAndFormatScreen(controller, withScreenshot = withShot)
+    }
+
+    private suspend fun executeBatch(
+        controller: DeviceController,
+        args: JsonObject,
+        withShot: Boolean,
+        onStatusUpdate: ((String) -> Unit)?
+    ): PhoneUseToolResult {
+        val actions = args["actions"] as? JsonArray
+            ?: return PhoneUseToolResult("Missing 'actions' array.", isError = true)
+        val log = StringBuilder()
+        for ((idx, element) in actions.withIndex()) {
+            val stepObj = element as? JsonObject ?: continue
+            val tool = stepObj["tool"]?.jsonPrimitive?.contentOrNull ?: continue
+            var stepArgs = (stepObj["args"] as? JsonObject) ?: buildJsonObject { }
+            val targetLabel = stepArgs["target"]?.jsonPrimitive?.contentOrNull
+
+            // If target label is specified, wait up to 3s for an element matching the label to appear
+            if (!targetLabel.isNullOrBlank()) {
+                val foundIdx = waitForTargetLabel(controller, targetLabel)
+                if (foundIdx == null) {
+                    val fresh = captureAndFormatScreen(controller, withScreenshot = withShot)
+                    return fresh.copy(
+                        output = "${log}STOPPED at batch step ${idx + 1}: target \"$targetLabel\" did not appear.\n\n${fresh.output}",
+                        isError = true
+                    )
+                }
+                stepArgs = buildJsonObject {
+                    stepArgs.forEach { (k, v) -> if (k != "target") put(k, v) }
+                    put("index", JsonPrimitive(foundIdx))
+                }
+            }
+
+            onStatusUpdate?.invoke("Step ${idx + 1}/${actions.size}: ${displayNameFor(tool)}")
+            val isLast = idx == actions.lastIndex
+            val res = execute(
+                name = tool,
+                argumentsJSON = stepArgs.toString(),
+                includeVisionScreenshots = isLast && withShot,
+                onStatusUpdate = onStatusUpdate
+            )
+            log.append("Step ${idx + 1} ($tool): ${if (res.isError) "FAILED" else "OK"}\n")
+            if (res.isError) {
+                return res.copy(output = "${log}STOPPED at step ${idx + 1}.\n\n${res.output}")
+            }
+            if (isLast) {
+                return res.copy(output = "${log}\n${res.output}")
+            }
+        }
+        return captureAndFormatScreen(controller, withScreenshot = withShot)
+    }
+
+    private suspend fun waitForTargetLabel(controller: DeviceController, target: String): Int? {
+        val deadline = System.currentTimeMillis() + 3000L
+        while (System.currentTimeMillis() <= deadline) {
+            val snap = controller.snapshot()
+            val compressed = TreeCompressor.compress(snap)
+            lastScreen = compressed
+            val exact = compressed.fullLabels.entries.firstOrNull {
+                it.value.equals(target, ignoreCase = true)
+            }?.key
+            if (exact != null) return exact
+            val partial = compressed.fullLabels.entries.firstOrNull {
+                it.value.contains(target, ignoreCase = true)
+            }?.key
+            if (partial != null) return partial
+            delay(150)
+        }
+        return null
+    }
+
+    private suspend fun captureAndFormatScreen(
+        controller: DeviceController,
+        withScreenshot: Boolean
+    ): PhoneUseToolResult {
+        val snap = controller.snapshot()
+        val compressed = TreeCompressor.compress(snap)
+        lastScreen = compressed
+
+        var shotBase64: String? = null
+        if (withScreenshot && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val marks = compressed.elements.entries
+                .filter { (_, node) -> node.isActionable }
+                .take(MAX_MARKS)
+                .map { (i, node) -> ScreenMark(i, (node.uncovered ?: node.bounds)) }
+            val bytes = runCatching { controller.markedScreenshot(marks) }.getOrNull()
+            if (bytes != null) {
+                shotBase64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
+            }
+        }
+
+        val revisitNote = journal.record(compressed)
+        val output = buildString {
+            append(compressed.text)
+            if (revisitNote != null) {
+                append("\n").append(revisitNote)
+            }
+            if (shotBase64 != null) {
+                append("\n[Set-of-Mark annotated screenshot attached]")
+            }
+        }
+        return PhoneUseToolResult(output = output, isError = false, screenshotBase64 = shotBase64)
+    }
+
+    private fun collectDeviceInfo(): String {
+        val batteryIntent = appContext.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+        val level = batteryIntent?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
+        val scale = batteryIntent?.getIntExtra(BatteryManager.EXTRA_SCALE, 100) ?: 100
+        val batteryPct = if (level >= 0 && scale > 0) (level * 100) / scale else -1
+        val status = batteryIntent?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ?: -1
+        val charging = status == BatteryManager.BATTERY_STATUS_CHARGING || status == BatteryManager.BATTERY_STATUS_FULL
+
+        val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+        val caps = cm?.getNetworkCapabilities(cm.activeNetwork)
+        val network = when {
+            caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true -> "Wi-Fi"
+            caps?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) == true -> "Cellular"
+            caps?.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) == true -> "Ethernet"
+            else -> "Offline"
+        }
+
+        val am = appContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+        val ringer = when (am?.ringerMode) {
+            AudioManager.RINGER_MODE_SILENT -> "Silent"
+            AudioManager.RINGER_MODE_VIBRATE -> "Vibrate"
+            else -> "Normal"
+        }
+
+        val dm = appContext.resources.displayMetrics
+        val now = SimpleDateFormat("yyyy-MM-dd HH:mm:ss z", Locale.US).format(Date())
+
+        return buildString {
+            appendLine("Time: $now")
+            appendLine("Device: ${Build.MANUFACTURER} ${Build.MODEL} (Android ${Build.VERSION.RELEASE})")
+            appendLine("Screen: ${dm.widthPixels}x${dm.heightPixels} (density ${dm.density})")
+            appendLine("Battery: ${if (batteryPct >= 0) "$batteryPct%" else "unknown"} (${if (charging) "charging" else "on battery"})")
+            appendLine("Network: $network")
+            appendLine("Ringer: $ringer")
+            append("Accessibility Service: ${if (NovoBotAccessibilityService.connected.value) "Connected" else "Disconnected"}")
+        }
+    }
+
+    private fun parseArgs(argumentsJSON: String): JsonObject = try {
+        json.parseToJsonElement(argumentsJSON).jsonObject
+    } catch (_: Exception) {
+        buildJsonObject { }
+    }
+
+    companion object {
+        private const val MAX_MARKS = 120
+
+        val TOOL_NAMES: Set<String> = setOf(
+            "get_screen", "tap", "long_press", "type_text", "scroll", "swipe",
+            "pinch", "rotate", "two_finger_swipe", "press_key", "open_app",
+            "open_uri", "list_apps", "screenshot", "wait", "batch", "device_info"
+        )
+
+        private fun prop(type: String, description: String): JsonObject = buildJsonObject {
+            put("type", type)
+            put("description", description)
+        }
+
+        private fun enumProp(description: String, values: List<String>): JsonObject = buildJsonObject {
+            put("type", "string")
+            put("description", description)
+            putJsonArray("enum") { values.forEach { add(JsonPrimitive(it)) } }
+        }
+
+        private fun schema(
+            required: List<String> = emptyList(),
+            props: Map<String, JsonElement> = emptyMap()
+        ): JsonObject = buildJsonObject {
+            put("type", "object")
+            putJsonObject("properties") {
+                props.forEach { (k, v) -> put(k, v) }
+            }
+            if (required.isNotEmpty()) {
+                putJsonArray("required") { required.forEach { add(JsonPrimitive(it)) } }
+            }
+        }
+
+        private val riskProps: Map<String, JsonElement> = mapOf(
+            "risk" to enumProp(
+                "Declare risk category if this action spends money, changes security/passwords, deletes data, or sends a message.",
+                listOf("MONEY", "SECURITY", "DELETE", "SEND", "CHANGE")
+            ),
+            "effect" to prop("string", "Short plain-English summary of the risky effect if risk is set.")
+        )
+
+        val toolSchemas: List<OpenAIToolSchema> = listOf(
+            OpenAIToolSchema(
+                name = "get_screen",
+                description = "Inspect the current Android screen element tree and optionally capture a Set-of-Mark screenshot.",
+                parameters = schema(props = mapOf("screenshot" to prop("boolean", "Also capture an annotated screenshot.")))
+            ),
+            OpenAIToolSchema(
+                name = "tap",
+                description = "Tap an element by [index] from the latest screen tree, or tap coordinates (x, y).",
+                parameters = schema(
+                    props = mapOf(
+                        "index" to prop("integer", "Element number shown as [n] on the screen."),
+                        "x" to prop("integer", "X pixel coordinate."),
+                        "y" to prop("integer", "Y pixel coordinate.")
+                    ) + riskProps
+                )
+            ),
+            OpenAIToolSchema(
+                name = "long_press",
+                description = "Long-press an element by [index] or at coordinates (x, y).",
+                parameters = schema(
+                    props = mapOf(
+                        "index" to prop("integer", "Element number shown as [n]."),
+                        "x" to prop("integer", "X pixel coordinate."),
+                        "y" to prop("integer", "Y pixel coordinate.")
+                    ) + riskProps
+                )
+            ),
+            OpenAIToolSchema(
+                name = "type_text",
+                description = "Enter text into an editable element by [index]. Set submit=true to press Enter/Search afterwards.",
+                parameters = schema(
+                    required = listOf("index", "text"),
+                    props = mapOf(
+                        "index" to prop("integer", "Editable element index [n]."),
+                        "text" to prop("string", "Text to enter."),
+                        "submit" to prop("boolean", "Press Enter/Search after typing.")
+                    ) + riskProps
+                )
+            ),
+            OpenAIToolSchema(
+                name = "scroll",
+                description = "Scroll a scrollable container by [index], or scroll the screen center if index is omitted.",
+                parameters = schema(
+                    required = listOf("direction"),
+                    props = mapOf(
+                        "index" to prop("integer", "Optional scrollable element index."),
+                        "direction" to enumProp("Scroll direction.", listOf("up", "down", "left", "right"))
+                    )
+                )
+            ),
+            OpenAIToolSchema(
+                name = "swipe",
+                description = "Swipe from (x1, y1) to (x2, y2). Prefer scroll for lists.",
+                parameters = schema(
+                    required = listOf("x1", "y1", "x2", "y2"),
+                    props = mapOf(
+                        "x1" to prop("integer", "Start X."),
+                        "y1" to prop("integer", "Start Y."),
+                        "x2" to prop("integer", "End X."),
+                        "y2" to prop("integer", "End Y."),
+                        "duration_ms" to prop("integer", "Duration in milliseconds (default 300).")
+                    ) + riskProps
+                )
+            ),
+            OpenAIToolSchema(
+                name = "pinch",
+                description = "Two-finger pinch zoom in or out centered at (x, y).",
+                parameters = schema(
+                    required = listOf("x", "y", "zoom"),
+                    props = mapOf(
+                        "x" to prop("integer", "Center X."),
+                        "y" to prop("integer", "Center Y."),
+                        "zoom" to enumProp("Zoom direction.", listOf("in", "out"))
+                    )
+                )
+            ),
+            OpenAIToolSchema(
+                name = "rotate",
+                description = "Two-finger rotation gesture around (x, y).",
+                parameters = schema(
+                    required = listOf("x", "y", "direction", "degrees"),
+                    props = mapOf(
+                        "x" to prop("integer", "Pivot X."),
+                        "y" to prop("integer", "Pivot Y."),
+                        "direction" to enumProp("Rotation direction.", listOf("clockwise", "counterclockwise")),
+                        "degrees" to prop("integer", "Degrees from 1 to 180."),
+                        "spread_px" to prop("integer", "Optional finger spacing in pixels.")
+                    ) + riskProps
+                )
+            ),
+            OpenAIToolSchema(
+                name = "two_finger_swipe",
+                description = "Move two fingers side-by-side from (x1, y1) to (x2, y2) to pan or tilt.",
+                parameters = schema(
+                    required = listOf("x1", "y1", "x2", "y2"),
+                    props = mapOf(
+                        "x1" to prop("integer", "Start midpoint X."),
+                        "y1" to prop("integer", "Start midpoint Y."),
+                        "x2" to prop("integer", "End midpoint X."),
+                        "y2" to prop("integer", "End midpoint Y."),
+                        "duration_ms" to prop("integer", "Duration in milliseconds (default 300).")
+                    ) + riskProps
+                )
+            ),
+            OpenAIToolSchema(
+                name = "press_key",
+                description = "Press an Android system navigation or panel key.",
+                parameters = schema(
+                    required = listOf("key"),
+                    props = mapOf(
+                        "key" to enumProp("System key.", listOf("back", "home", "recents", "notifications", "quick_settings"))
+                    )
+                )
+            ),
+            OpenAIToolSchema(
+                name = "open_app",
+                description = "Launch an installed Android app by package name or app display name.",
+                parameters = schema(
+                    props = mapOf(
+                        "package" to prop("string", "Exact Android package name."),
+                        "name" to prop("string", "App display name or partial match."),
+                        "fresh" to prop("boolean", "Clear task stack and start app fresh.")
+                    )
+                )
+            ),
+            OpenAIToolSchema(
+                name = "open_uri",
+                description = "Open a URI (https:, tel:, geo:, intent:) or Android Settings action (e.g. android.settings.WIFI_SETTINGS).",
+                parameters = schema(
+                    required = listOf("uri"),
+                    props = mapOf("uri" to prop("string", "URI or android.settings.* action."))
+                )
+            ),
+            OpenAIToolSchema(
+                name = "list_apps",
+                description = "List installed launcher apps, optionally filtered by query.",
+                parameters = schema(props = mapOf("query" to prop("string", "Optional case-insensitive filter.")))
+            ),
+            OpenAIToolSchema(
+                name = "screenshot",
+                description = "Capture a fresh Set-of-Mark annotated screenshot along with the current screen element tree.",
+                parameters = schema()
+            ),
+            OpenAIToolSchema(
+                name = "wait",
+                description = "Wait for up to 5000 ms before inspecting the screen again.",
+                parameters = schema(
+                    required = listOf("ms"),
+                    props = mapOf("ms" to prop("integer", "Milliseconds to wait (100 to 5000)."))
+                )
+            ),
+            OpenAIToolSchema(
+                name = "batch",
+                description = "Execute multiple phone-use steps sequentially in one call. Steps can use args.index or args.target (visible label to wait for up to 3s).",
+                parameters = schema(
+                    required = listOf("actions"),
+                    props = mapOf(
+                        "actions" to buildJsonObject {
+                            put("type", "array")
+                            put("description", "Ordered list of {tool, args} steps.")
+                            putJsonObject("items") {
+                                put("type", "object")
+                                putJsonObject("properties") {
+                                    putJsonObject("tool") { put("type", "string") }
+                                    putJsonObject("args") { put("type", "object") }
+                                }
+                                putJsonArray("required") {
+                                    add(JsonPrimitive("tool"))
+                                    add(JsonPrimitive("args"))
+                                }
+                            }
+                        }
+                    )
+                )
+            ),
+            OpenAIToolSchema(
+                name = "device_info",
+                description = "Read current local device info: time, model, screen size, battery, network type, ringer mode, and Accessibility status.",
+                parameters = schema()
+            )
+        )
+    }
+}
