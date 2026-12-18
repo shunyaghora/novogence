@@ -572,7 +572,7 @@ class ChatOrchestrator(
         private const val COMPACT_THRESHOLD_CHARS = 300
 
         internal val SCREEN_RETURNING_TOOLS = setOf(
-            "get_screen", "screenshot", "tap", "long_press", "type_text", "scroll",
+            "get_screen", "screenshot", "tap", "long_press", "type_text", "scroll", "read_full_page",
             "swipe", "pinch", "rotate", "two_finger_swipe", "press_key",
             "open_app", "open_uri", "wait", "batch", "request_user_login"
         )
