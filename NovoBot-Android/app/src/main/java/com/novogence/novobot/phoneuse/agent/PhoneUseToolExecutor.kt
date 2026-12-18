@@ -80,7 +80,6 @@ class PhoneUseToolExecutor(
         "long_press" -> "Long Press"
         "type_text" -> "Type Text"
         "scroll" -> "Scroll Screen"
-        "read_full_page" -> "Read Full Page"
         "swipe" -> "Swipe Gesture"
         "pinch" -> "Pinch Zoom"
         "rotate" -> "Two-Finger Rotate"
@@ -189,7 +188,6 @@ class PhoneUseToolExecutor(
                 "long_press" -> executeTap(controller, args, long = true, includeVisionScreenshots)
                 "type_text" -> executeTypeText(controller, args, includeVisionScreenshots)
                 "scroll" -> executeScroll(controller, args, includeVisionScreenshots)
-                "read_full_page" -> executeReadFullPage(controller, args, includeVisionScreenshots, onStatusUpdate)
                 "swipe" -> executeSwipe(controller, args, includeVisionScreenshots)
                 "pinch" -> executePinch(controller, args, includeVisionScreenshots)
                 "rotate" -> executeRotate(controller, args, includeVisionScreenshots)
@@ -316,76 +314,6 @@ class PhoneUseToolExecutor(
         }
         controller.settleAfterAction(baseline, SettleKind.ACTION)
         return captureAndFormatScreen(controller, withScreenshot = withShot)
-    }
-
-    /**
-     * Automatically scrolls through the current scrollable screen/page from its current position
-     * to the bottom, collecting all unique element labels so nothing below the fold is missed.
-     */
-    private suspend fun executeReadFullPage(
-        controller: DeviceController,
-        args: JsonObject,
-        withShot: Boolean,
-        onStatusUpdate: ((String) -> Unit)?
-    ): PhoneUseToolResult {
-        val maxScrolls = (args["max_scrolls"]?.jsonPrimitive?.intOrNull ?: 8).coerceIn(1, 15)
-        val collectedLines = LinkedHashSet<String>()
-        var scrollCount = 0
-        var lastHash = 0
-
-        val initialSnap = controller.snapshot()
-        var currentScreen = TreeCompressor.compress(initialSnap)
-        lastScreen = currentScreen
-        collectUniquePageLines(currentScreen, collectedLines)
-        lastHash = TreeCompressor.stabilityHash(initialSnap)
-
-        while (scrollCount < maxScrolls && currentScreen.listContinues) {
-            scrollCount += 1
-            onStatusUpdate?.invoke("Reading page ($scrollCount/$maxScrolls)...")
-            val baseline = currentScreen.text
-            val scrolled = controller.scroll(null, "down")
-            if (!scrolled) break
-
-            controller.settleAfterAction(baseline, SettleKind.ACTION)
-            val nextSnap = controller.snapshot()
-            val nextHash = TreeCompressor.stabilityHash(nextSnap)
-            val nextScreen = TreeCompressor.compress(nextSnap)
-            val beforeSize = collectedLines.size
-            collectUniquePageLines(nextScreen, collectedLines)
-            currentScreen = nextScreen
-            lastScreen = nextScreen
-
-            if (nextHash == lastHash && collectedLines.size == beforeSize) {
-                break
-            }
-            lastHash = nextHash
-        }
-
-        var shotBase64: String? = null
-        if (withShot && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            val marks = currentScreen.elements.entries
-                .filter { (_, node) -> node.isActionable }
-                .take(MAX_MARKS)
-                .map { (i, node) -> ScreenMark(i, (node.uncovered ?: node.bounds)) }
-            val bytes = runCatching { controller.markedScreenshot(marks) }.getOrNull()
-            if (bytes != null) {
-                shotBase64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
-            }
-        }
-
-        val reachedEnd = !currentScreen.listContinues || scrollCount < maxScrolls
-        val fullText = buildString {
-            appendLine("Full page scan complete (${scrollCount} scroll${if (scrollCount == 1) "" else "s"}, ${collectedLines.size} unique items, reached_end=$reachedEnd)")
-            appendLine("app: ${currentScreen.packageName ?: "unknown"}")
-            appendLine("--- ALL COLLECTED CONTENT ---")
-            collectedLines.forEach { appendLine(it) }
-            appendLine("--- CURRENT VISIBLE SCREEN (indices valid for actions) ---")
-            append(currentScreen.text)
-            if (shotBase64 != null) {
-                append("\n[Set-of-Mark annotated screenshot attached]")
-            }
-        }
-        return PhoneUseToolResult(output = fullText, isError = false, screenshotBase64 = shotBase64)
     }
 
     private suspend fun executeSwipe(
@@ -767,20 +695,11 @@ class PhoneUseToolExecutor(
         private const val MAX_MARKS = 120
 
         val TOOL_NAMES: Set<String> = setOf(
-            "get_screen", "tap", "long_press", "type_text", "scroll", "read_full_page", "swipe",
+            "get_screen", "tap", "long_press", "type_text", "scroll", "swipe",
             "pinch", "rotate", "two_finger_swipe", "press_key", "open_app",
             "open_uri", "list_apps", "screenshot", "wait", "batch",
             "request_user_login", "device_info"
         )
-
-        internal fun collectUniquePageLines(screen: CompressedScreen, out: LinkedHashSet<String>) {
-            for ((idx, label) in screen.fullLabels) {
-                val cleaned = label.trim()
-                if (cleaned.isEmpty()) continue
-                val cls = screen.elements[idx]?.className?.substringAfterLast('.')?.ifEmpty { null } ?: "View"
-                out.add("$cls: $cleaned")
-            }
-        }
 
         private val LOGIN_PHRASES = listOf(
             "sign in", "log in", "login", "enter your password", "forgot password",
@@ -886,15 +805,6 @@ class PhoneUseToolExecutor(
                     props = mapOf(
                         "index" to prop("integer", "Optional scrollable element index."),
                         "direction" to enumProp("Scroll direction.", listOf("up", "down", "left", "right"))
-                    )
-                )
-            ),
-            OpenAIToolSchema(
-                name = "read_full_page",
-                description = "Automatically scroll through the entire scrollable screen/page to the bottom and collect every unique visible element and text so nothing below the fold is ignored.",
-                parameters = schema(
-                    props = mapOf(
-                        "max_scrolls" to prop("integer", "Maximum downward scrolls to perform (default 8, max 15).")
                     )
                 )
             ),
