@@ -1,0 +1,556 @@
+package com.novogence.novobot.phoneuse.overlay
+
+import android.content.Context
+import android.content.res.Configuration
+import android.graphics.Color
+import android.graphics.PixelFormat
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.os.Handler
+import android.os.Looper
+import android.text.TextUtils
+import android.util.TypedValue
+import android.view.Gravity
+import android.view.View
+import android.view.WindowManager
+import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
+import com.novogence.novobot.phoneuse.service.NovoBotAccessibilityService
+import com.novogence.novobot.phoneuse.service.OverlayHooks
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.withContext
+import java.util.concurrent.atomic.AtomicBoolean
+
+/**
+ * Floating UI overlays managed by the Accessibility Service (`TYPE_ACCESSIBILITY_OVERLAY`):
+ * 1. An unobtrusive top-centered status HUD pill with Pause/Resume and Stop controls.
+ * 2. A true modal approval/denial dialog displayed over whichever app is currently in focus.
+ *
+ * Uses TYPE_ACCESSIBILITY_OVERLAY so it renders reliably over any app without requiring
+ * extra overlay permissions or background activity launches.
+ */
+class TaskOverlayManager(private val service: NovoBotAccessibilityService) : OverlayHooks {
+
+    private val wm = service.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    private var hudView: View? = null
+    private var statusDot: View? = null
+    private var statusText: TextView? = null
+    private var pauseButton: TextView? = null
+    private var isShowing = false
+
+    private var approvalView: View? = null
+    private var isApprovalShowing = false
+
+    private val _paused = MutableStateFlow(false)
+    val paused: StateFlow<Boolean> = _paused.asStateFlow()
+
+    @Volatile
+    var onStopRequested: (() -> Unit)? = null
+
+    private fun dp(value: Int): Int =
+        TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, value.toFloat(), service.resources.displayMetrics).toInt()
+
+    private fun isDarkMode(): Boolean {
+        val uiMode = service.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK
+        return uiMode == Configuration.UI_MODE_NIGHT_YES
+    }
+
+    fun show(status: String = "NovoBot active") {
+        mainHandler.post {
+            if (!service.isConnectionLive()) return@post
+            if (hudView == null) {
+                hudView = buildHudView()
+            }
+            statusText?.text = status
+            updatePauseAppearance()
+            if (!isShowing) {
+                val params = WindowManager.LayoutParams(
+                    WindowManager.LayoutParams.WRAP_CONTENT,
+                    WindowManager.LayoutParams.WRAP_CONTENT,
+                    WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                        WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                    PixelFormat.TRANSLUCENT,
+                ).apply {
+                    gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+                    y = dp(42)
+                }
+                try {
+                    service.idleWaiter.ownWindowsChanged()
+                    wm.addView(hudView, params)
+                    isShowing = true
+                } catch (_: Exception) {
+                    isShowing = false
+                }
+            }
+        }
+    }
+
+    fun updateStatus(status: String) {
+        mainHandler.post {
+            statusText?.text = status
+            if (!isShowing) show(status)
+        }
+    }
+
+    fun setPaused(paused: Boolean) {
+        _paused.value = paused
+        mainHandler.post { updatePauseAppearance() }
+    }
+
+    fun hide() {
+        _paused.value = false
+        mainHandler.post {
+            val v = hudView ?: return@post
+            if (isShowing) {
+                try {
+                    service.idleWaiter.ownWindowsChanged()
+                    wm.removeView(v)
+                } catch (_: Exception) {
+                    // Ignore already removed view
+                }
+                isShowing = false
+            }
+        }
+    }
+
+    /**
+     * Shows a blocking, centered modal approval/denial dialog over the currently focused app.
+     * Calls [onDisplayFailed] if the accessibility window cannot be attached so the caller can
+     * fall back to an in-app modal dialog.
+     */
+    fun showApprovalModal(
+        title: String,
+        subtitle: String,
+        riskSummary: String?,
+        argumentsJSON: String,
+        onResult: (Boolean) -> Unit,
+        onDisplayFailed: () -> Unit = {}
+    ) {
+        val responded = AtomicBoolean(false)
+        fun complete(approved: Boolean) {
+            if (responded.compareAndSet(false, true)) {
+                hideApprovalModal()
+                onResult(approved)
+            }
+        }
+
+        mainHandler.post {
+            if (!service.isConnectionLive()) {
+                onDisplayFailed()
+                return@post
+            }
+            removeApprovalViewImmediate()
+
+            val modal = buildApprovalModalView(
+                title = title,
+                subtitle = subtitle,
+                riskSummary = riskSummary,
+                argumentsJSON = argumentsJSON,
+                onApprove = { complete(true) },
+                onDecline = { complete(false) }
+            )
+            val params = WindowManager.LayoutParams(
+                WindowManager.LayoutParams.MATCH_PARENT,
+                WindowManager.LayoutParams.MATCH_PARENT,
+                WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                    WindowManager.LayoutParams.FLAG_DIM_BEHIND,
+                PixelFormat.TRANSLUCENT,
+            ).apply {
+                gravity = Gravity.CENTER
+                dimAmount = 0.55f
+            }
+            try {
+                service.idleWaiter.ownWindowsChanged()
+                wm.addView(modal, params)
+                approvalView = modal
+                isApprovalShowing = true
+            } catch (_: Exception) {
+                approvalView = null
+                isApprovalShowing = false
+                onDisplayFailed()
+            }
+        }
+    }
+
+    fun hideApprovalModal() {
+        mainHandler.post {
+            removeApprovalViewImmediate()
+        }
+    }
+
+    private fun removeApprovalViewImmediate() {
+        val v = approvalView ?: return
+        if (isApprovalShowing) {
+            try {
+                service.idleWaiter.ownWindowsChanged()
+                wm.removeView(v)
+            } catch (_: Exception) {
+                // Ignore already removed view
+            }
+        }
+        approvalView = null
+        isApprovalShowing = false
+    }
+
+    fun destroy() {
+        hideApprovalModal()
+        hide()
+        mainHandler.post {
+            hudView = null
+            statusDot = null
+            statusText = null
+            pauseButton = null
+        }
+    }
+
+    private fun updatePauseAppearance() {
+        val isPaused = _paused.value
+        pauseButton?.text = if (isPaused) "Resume" else "Pause"
+        (statusDot?.background as? GradientDrawable)?.setColor(
+            if (isPaused) Color.parseColor("#F59E0B") else Color.parseColor("#10B981")
+        )
+    }
+
+    private fun buildApprovalModalView(
+        title: String,
+        subtitle: String,
+        riskSummary: String?,
+        argumentsJSON: String,
+        onApprove: () -> Unit,
+        onDecline: () -> Unit
+    ): View {
+        val dark = isDarkMode()
+        val cardBg = if (dark) Color.parseColor("#FF18181B") else Color.parseColor("#FFFFFFFF")
+        val cardStroke = if (dark) Color.parseColor("#33FFFFFF") else Color.parseColor("#1F000000")
+        val textPrimary = if (dark) Color.parseColor("#FFF8FAFC") else Color.parseColor("#FF0F172A")
+        val textSecondary = if (dark) Color.parseColor("#FFCBD5E1") else Color.parseColor("#FF475569")
+        val codeBg = if (dark) Color.parseColor("#FF0F172A") else Color.parseColor("#FFF1F5F9")
+        val riskBg = if (dark) Color.parseColor("#33F59E0B") else Color.parseColor("#1FF59E0B")
+        val riskText = if (dark) Color.parseColor("#FFFCD34D") else Color.parseColor("#FFB45309")
+        val declineBg = if (dark) Color.parseColor("#FF27272A") else Color.parseColor("#FFF1F5F9")
+        val declineText = if (dark) Color.parseColor("#FFE2E8F0") else Color.parseColor("#FF334155")
+
+        val backdrop = FrameLayout(service).apply {
+            setBackgroundColor(Color.parseColor("#88000000"))
+            isClickable = true
+            isFocusable = true
+            isFocusableInTouchMode = true
+            setPadding(dp(20), dp(24), dp(20), dp(24))
+        }
+
+        val card = LinearLayout(service).apply {
+            orientation = LinearLayout.VERTICAL
+            isClickable = true
+            isFocusable = true
+            setPadding(dp(20), dp(20), dp(20), dp(18))
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(20).toFloat()
+                setColor(cardBg)
+                setStroke(dp(1), cardStroke)
+            }
+            elevation = dp(12).toFloat()
+        }
+
+        // Header badge + title
+        val headerRow = LinearLayout(service).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                bottomMargin = dp(12)
+            }
+        }
+
+        val badge = TextView(service).apply {
+            text = "!"
+            gravity = Gravity.CENTER
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+            typeface = Typeface.DEFAULT_BOLD
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.parseColor("#FFD97706"))
+            }
+            layoutParams = LinearLayout.LayoutParams(dp(30), dp(30)).apply {
+                marginEnd = dp(12)
+            }
+        }
+        headerRow.addView(badge)
+
+        val titleCol = LinearLayout(service).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        titleCol.addView(TextView(service).apply {
+            text = title
+            setTextColor(textPrimary)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f)
+            typeface = Typeface.DEFAULT_BOLD
+        })
+        titleCol.addView(TextView(service).apply {
+            text = subtitle
+            setTextColor(textSecondary)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            typeface = Typeface.MONOSPACE
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
+            setPadding(0, dp(2), 0, 0)
+        })
+        headerRow.addView(titleCol)
+        card.addView(headerRow)
+
+        // Risk summary banner
+        if (!riskSummary.isNullOrBlank()) {
+            val riskBox = TextView(service).apply {
+                text = riskSummary
+                setTextColor(riskText)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                setPadding(dp(12), dp(9), dp(12), dp(9))
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.RECTANGLE
+                    cornerRadius = dp(10).toFloat()
+                    setColor(riskBg)
+                    setStroke(dp(1), Color.parseColor("#66F59E0B"))
+                }
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    bottomMargin = dp(12)
+                }
+            }
+            card.addView(riskBox)
+        }
+
+        // Arguments JSON (scrollable)
+        val argsLabel = TextView(service).apply {
+            text = "Action Details"
+            setTextColor(textSecondary)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            typeface = Typeface.DEFAULT_BOLD
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                bottomMargin = dp(6)
+            }
+        }
+        card.addView(argsLabel)
+
+        val scrollContainer = ScrollView(service).apply {
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(10).toFloat()
+                setColor(codeBg)
+            }
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                bottomMargin = dp(16)
+            }
+        }
+        val argsView = TextView(service).apply {
+            text = argumentsJSON.ifBlank { "{}" }
+            setTextColor(textPrimary)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            typeface = Typeface.MONOSPACE
+            maxLines = 8
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        scrollContainer.addView(argsView)
+        card.addView(scrollContainer)
+
+        // Action buttons
+        val buttonRow = LinearLayout(service).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.END
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+
+        val declineBtn = TextView(service).apply {
+            text = "Decline"
+            gravity = Gravity.CENTER
+            setTextColor(declineText)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(dp(18), dp(11), dp(18), dp(11))
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(12).toFloat()
+                setColor(declineBg)
+                setStroke(dp(1), cardStroke)
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                marginEnd = dp(10)
+            }
+            setOnClickListener { onDecline() }
+        }
+        buttonRow.addView(declineBtn)
+
+        val approveBtn = TextView(service).apply {
+            text = "Approve & Run"
+            gravity = Gravity.CENTER
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(dp(18), dp(11), dp(18), dp(11))
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(12).toFloat()
+                setColor(Color.parseColor("#FF2563EB"))
+            }
+            setOnClickListener { onApprove() }
+        }
+        buttonRow.addView(approveBtn)
+        card.addView(buttonRow)
+
+        val maxCardWidth = minOf(service.resources.displayMetrics.widthPixels - dp(40), dp(420))
+        val cardParams = FrameLayout.LayoutParams(
+            maxCardWidth,
+            FrameLayout.LayoutParams.WRAP_CONTENT,
+            Gravity.CENTER
+        )
+        backdrop.addView(card, cardParams)
+        return backdrop
+    }
+
+    private fun buildHudView(): View {
+        val container = LinearLayout(service).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(12), dp(8), dp(10), dp(8))
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(24).toFloat()
+                setColor(Color.parseColor("#E6111827"))
+                setStroke(dp(1), Color.parseColor("#33FFFFFF"))
+            }
+            elevation = dp(6).toFloat()
+        }
+
+        val dot = View(service).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(8), dp(8)).apply {
+                marginEnd = dp(8)
+            }
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.parseColor("#10B981"))
+            }
+        }
+        statusDot = dot
+        container.addView(dot)
+
+        val label = TextView(service).apply {
+            text = "NovoBot active"
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            maxLines = 1
+            maxWidth = dp(180)
+            ellipsize = TextUtils.TruncateAt.END
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                marginEnd = dp(10)
+            }
+        }
+        statusText = label
+        container.addView(label)
+
+        val pauseBtn = TextView(service).apply {
+            text = "Pause"
+            setTextColor(Color.parseColor("#E2E8F0"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            setPadding(dp(8), dp(4), dp(8), dp(4))
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(12).toFloat()
+                setColor(Color.parseColor("#334155"))
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                marginEnd = dp(6)
+            }
+            setOnClickListener {
+                setPaused(!_paused.value)
+            }
+        }
+        pauseButton = pauseBtn
+        container.addView(pauseBtn)
+
+        val stopBtn = TextView(service).apply {
+            text = "Stop"
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            setPadding(dp(9), dp(4), dp(9), dp(4))
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(12).toFloat()
+                setColor(Color.parseColor("#DC2626"))
+            }
+            setOnClickListener {
+                _paused.value = false
+                onStopRequested?.invoke()
+                hideApprovalModal()
+                hide()
+            }
+        }
+        container.addView(stopBtn)
+
+        return container
+    }
+
+    override suspend fun <T> passThrough(starts: List<Pair<Int, Int>>, block: suspend () -> T): T {
+        return block()
+    }
+
+    override suspend fun <T> hiddenForCapture(block: suspend () -> T): T {
+        val wasShowing = isShowing
+        val wasApproval = isApprovalShowing
+        if (wasShowing || wasApproval) {
+            withContext(Dispatchers.Main) {
+                if (wasShowing) hudView?.visibility = View.INVISIBLE
+                if (wasApproval) approvalView?.visibility = View.INVISIBLE
+            }
+            delay(50)
+        }
+        return try {
+            block()
+        } finally {
+            if (wasShowing || wasApproval) {
+                withContext(Dispatchers.Main) {
+                    if (wasShowing) hudView?.visibility = View.VISIBLE
+                    if (wasApproval) approvalView?.visibility = View.VISIBLE
+                }
+            }
+        }
+    }
+
+    override fun showTouch(x: Int, y: Int, x2: Int?, y2: Int?, long: Boolean) {
+        // Keep HUD minimal and non-blocking; no intrusive touch overlay needed.
+    }
+}

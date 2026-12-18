@@ -66,7 +66,8 @@ enum class HandsFreePhase {
 
 data class PendingApprovalPrompt(
     val request: ToolApprovalRequest,
-    val deferred: CompletableDeferred<Boolean>
+    val deferred: CompletableDeferred<Boolean>,
+    val showingInOverlay: Boolean = false
 )
 
 data class AppUiState(
@@ -787,6 +788,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun stopGeneration() {
+        NovoBotAccessibilityService.instance?.overlay?.hideApprovalModal()
         _uiState.value.pendingApproval?.deferred?.complete(false)
         generationJob?.cancel()
         generationJob = null
@@ -803,6 +805,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun resolveToolApproval(approved: Boolean) {
+        NovoBotAccessibilityService.instance?.overlay?.hideApprovalModal()
         val pending = _uiState.value.pendingApproval ?: return
         _uiState.update { it.copy(pendingApproval = null) }
         pending.deferred.complete(approved)
@@ -873,10 +876,53 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     },
                     onRequestApproval = { request ->
                         val deferred = CompletableDeferred<Boolean>()
+                        val overlay = NovoBotAccessibilityService.instance?.overlay
+                        val useOverlay = overlay != null && NovoBotAccessibilityService.instance?.isConnectionLive() == true
                         _uiState.update {
-                            it.copy(pendingApproval = PendingApprovalPrompt(request, deferred))
+                            it.copy(
+                                pendingApproval = PendingApprovalPrompt(
+                                    request = request,
+                                    deferred = deferred,
+                                    showingInOverlay = useOverlay
+                                )
+                            )
                         }
-                        deferred.await()
+                        if (useOverlay && overlay != null) {
+                            val title = if (request.serverName == "Phone-Use") {
+                                "Confirm Sensitive Phone Action?"
+                            } else {
+                                "Approve Tool Execution?"
+                            }
+                            overlay.showApprovalModal(
+                                title = title,
+                                subtitle = "${request.serverName} -> ${request.toolDisplayName}",
+                                riskSummary = request.riskSummary,
+                                argumentsJSON = request.argumentsJSON,
+                                onResult = { approved ->
+                                    _uiState.update { cur ->
+                                        if (cur.pendingApproval?.request?.toolCallID == request.toolCallID) {
+                                            cur.copy(pendingApproval = null)
+                                        } else cur
+                                    }
+                                    deferred.complete(approved)
+                                },
+                                onDisplayFailed = {
+                                    _uiState.update { cur ->
+                                        val pending = cur.pendingApproval
+                                        if (pending?.request?.toolCallID == request.toolCallID) {
+                                            cur.copy(pendingApproval = pending.copy(showingInOverlay = false))
+                                        } else cur
+                                    }
+                                }
+                            )
+                        }
+                        try {
+                            deferred.await()
+                        } finally {
+                            if (useOverlay) {
+                                overlay?.hideApprovalModal()
+                            }
+                        }
                     },
                     onStopRequestedFromOverlay = {
                         stopGeneration()

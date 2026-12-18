@@ -42,6 +42,7 @@ import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material.icons.filled.VolumeUp
 import androidx.compose.material.icons.filled.Warning
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.HorizontalDivider
@@ -54,6 +55,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -199,13 +201,6 @@ fun ChatScreen(
             },
             bottomBar = {
                 Column {
-                    state.pendingApproval?.let { approval ->
-                        ApprovalBanner(
-                            approval = approval,
-                            onApprove = { viewModel.resolveToolApproval(true) },
-                            onDecline = { viewModel.resolveToolApproval(false) }
-                        )
-                    }
                     if (state.handsFreePhase != HandsFreePhase.OFF) {
                         HandsFreeVoiceBar(
                             phase = state.handsFreePhase,
@@ -359,6 +354,14 @@ fun ChatScreen(
             viewModel = viewModel,
             state = state,
             onDismiss = { showSkillsSheet = false }
+        )
+    }
+
+    state.pendingApproval?.takeIf { !it.showingInOverlay }?.let { approval ->
+        ApprovalModalDialog(
+            approval = approval,
+            onApprove = { viewModel.resolveToolApproval(true) },
+            onDecline = { viewModel.resolveToolApproval(false) }
         )
     }
 
@@ -541,73 +544,79 @@ private fun FeatureCard(
 }
 
 @Composable
-private fun ApprovalBanner(
+private fun ApprovalModalDialog(
     approval: PendingApprovalPrompt,
     onApprove: () -> Unit,
     onDecline: () -> Unit
 ) {
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 12.dp, vertical = 4.dp)
-            .clip(RoundedCornerShape(12.dp))
-            .background(Color(0xFFF59E0B).copy(alpha = 0.14f))
-            .border(1.dp, Color(0xFFF59E0B).copy(alpha = 0.4f), RoundedCornerShape(12.dp))
-            .padding(12.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp)
-    ) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            Icon(Icons.Default.PanTool, contentDescription = null, tint = Color(0xFFD97706))
-            Column(modifier = Modifier.weight(1f)) {
+    AlertDialog(
+        onDismissRequest = onDecline,
+        icon = {
+            Icon(
+                imageVector = Icons.Default.PanTool,
+                contentDescription = null,
+                tint = Color(0xFFD97706)
+            )
+        },
+        title = {
+            Text(
+                text = if (approval.request.serverName == "Phone-Use") {
+                    "Confirm Sensitive Phone Action?"
+                } else {
+                    "Approve Tool Execution?"
+                },
+                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold)
+            )
+        },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
                 Text(
-                    text = if (approval.request.serverName == "Phone-Use") {
-                        "Confirm Sensitive Phone Action?"
-                    } else {
-                        "Approve MCP Tool Execution?"
-                    },
-                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold)
-                )
-                Text(
-                    text = "${approval.request.serverName} → ${approval.request.toolDisplayName}",
+                    text = "${approval.request.serverName} -> ${approval.request.toolDisplayName}",
                     style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
+                approval.request.riskSummary?.let { risk ->
+                    Text(
+                        text = risk,
+                        style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold),
+                        color = Color(0xFFB45309),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(Color(0xFFF59E0B).copy(alpha = 0.14f))
+                            .border(1.dp, Color(0xFFF59E0B).copy(alpha = 0.4f), RoundedCornerShape(8.dp))
+                            .padding(10.dp)
+                    )
+                }
+                Text(
+                    text = approval.request.argumentsJSON.ifBlank { "{}" },
+                    style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                    maxLines = 8,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(MaterialTheme.colorScheme.surfaceVariant)
+                        .padding(10.dp)
+                )
             }
-        }
-        approval.request.riskSummary?.let { risk ->
-            Text(
-                text = risk,
-                style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium),
-                color = Color(0xFFB45309)
-            )
-        }
-        Text(
-            text = approval.request.argumentsJSON,
-            style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
-            maxLines = 4,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(6.dp))
-                .background(MaterialTheme.colorScheme.surface)
-                .padding(8.dp)
-        )
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.End
-        ) {
-            OutlinedButton(onClick = onDecline) {
+        },
+        dismissButton = {
+            TextButton(onClick = onDecline) {
                 Text("Decline")
             }
-            Spacer(modifier = Modifier.width(8.dp))
+        },
+        confirmButton = {
             Button(onClick = onApprove) {
                 Text("Approve & Run")
             }
         }
-    }
+    )
 }
 
 @Composable
