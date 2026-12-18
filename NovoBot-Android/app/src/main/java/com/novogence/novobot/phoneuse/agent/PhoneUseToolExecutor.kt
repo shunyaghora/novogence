@@ -21,6 +21,7 @@ import com.novogence.novobot.phoneuse.service.ScreenMark
 import com.novogence.novobot.phoneuse.service.ServiceUnavailableException
 import com.novogence.novobot.phoneuse.service.SettleKind
 import com.novogence.novobot.services.OpenAIToolSchema
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.delay
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -63,8 +64,11 @@ class PhoneUseToolExecutor(
     @Volatile
     private var lastScreen: CompressedScreen? = null
 
+    private val loginHandledPackages = mutableSetOf<String>()
+
     fun resetSession() {
         lastScreen = null
+        loginHandledPackages.clear()
         journal.reset()
     }
 
@@ -87,6 +91,7 @@ class PhoneUseToolExecutor(
         "screenshot" -> "Capture Screenshot"
         "wait" -> "Wait"
         "batch" -> "Batch Actions"
+        "request_user_login" -> "Login Required"
         "device_info" -> "Device Info"
         else -> name
     }
@@ -193,6 +198,11 @@ class PhoneUseToolExecutor(
                 "list_apps" -> executeListApps(controller, args)
                 "wait" -> executeWait(controller, args, includeVisionScreenshots)
                 "batch" -> executeBatch(controller, args, includeVisionScreenshots, onStatusUpdate)
+                "request_user_login" -> {
+                    val reason = args["reason"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+                        ?: "Please complete login in the app, then tap Resume."
+                    executeLoginHandoff(controller, reason, includeVisionScreenshots)
+                }
                 else -> PhoneUseToolResult("Unknown phone-use tool: $name", isError = true)
             }
         } catch (e: ServiceUnavailableException) {
@@ -553,13 +563,64 @@ class PhoneUseToolExecutor(
         return null
     }
 
+    private suspend fun executeLoginHandoff(
+        controller: DeviceController,
+        reason: String,
+        withShot: Boolean
+    ): PhoneUseToolResult {
+        val overlay = NovoBotAccessibilityService.instance?.overlay
+        val pkg = lastScreen?.packageName
+        if (!pkg.isNullOrBlank()) {
+            loginHandledPackages.add(pkg)
+        }
+        if (overlay == null) {
+            return PhoneUseToolResult(
+                output = "Login required: $reason. Please complete login in the app manually, then tell me to continue.",
+                isError = false
+            )
+        }
+
+        val resumedDeferred = CompletableDeferred<Boolean>()
+        overlay.showLoginHandoffPrompt(
+            message = reason,
+            onResume = { resumedDeferred.complete(true) },
+            onStop = {
+                overlay.onStopRequested?.invoke()
+                resumedDeferred.complete(false)
+            }
+        )
+        val shouldResume = try {
+            resumedDeferred.await()
+        } finally {
+            overlay.hideLoginHandoffPrompt()
+        }
+        if (!shouldResume) {
+            return PhoneUseToolResult("Automation stopped by user during login.", isError = true)
+        }
+        delay(300)
+        val fresh = captureAndFormatScreen(controller, withScreenshot = withShot, checkLogin = false)
+        return fresh.copy(
+            output = "User completed login and tapped Resume. Continue executing the remaining steps on the fresh screen below.\n\n${fresh.output}"
+        )
+    }
+
     private suspend fun captureAndFormatScreen(
         controller: DeviceController,
-        withScreenshot: Boolean
+        withScreenshot: Boolean,
+        checkLogin: Boolean = true
     ): PhoneUseToolResult {
         val snap = controller.snapshot()
         val compressed = TreeCompressor.compress(snap)
         lastScreen = compressed
+
+        // Automatically pause and ask the user to log in if a login/password screen is detected.
+        val pkg = compressed.packageName
+        if (checkLogin && !pkg.isNullOrBlank() && pkg != appContext.packageName && pkg !in loginHandledPackages) {
+            val loginReason = detectLoginRequired(compressed)
+            if (loginReason != null) {
+                return executeLoginHandoff(controller, loginReason, withScreenshot)
+            }
+        }
 
         var shotBase64: String? = null
         if (withScreenshot && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -636,8 +697,33 @@ class PhoneUseToolExecutor(
         val TOOL_NAMES: Set<String> = setOf(
             "get_screen", "tap", "long_press", "type_text", "scroll", "swipe",
             "pinch", "rotate", "two_finger_swipe", "press_key", "open_app",
-            "open_uri", "list_apps", "screenshot", "wait", "batch", "device_info"
+            "open_uri", "list_apps", "screenshot", "wait", "batch",
+            "request_user_login", "device_info"
         )
+
+        private val LOGIN_PHRASES = listOf(
+            "sign in", "log in", "login", "enter your password", "forgot password",
+            "continue with google", "continue with apple", "two-factor", "verification code",
+            "2-step verification", "enter passcode"
+        )
+
+        internal fun detectLoginRequired(screen: CompressedScreen): String? {
+            val hasPasswordField = screen.elements.values.any { it.password && it.editable }
+            if (hasPasswordField) {
+                return "Password entry detected. Please complete login in the app, then tap Resume."
+            }
+            val labels = screen.fullLabels.values.map { it.lowercase() }
+            val hasEditable = screen.elements.values.any { it.editable }
+            val hasLoginPhrase = labels.any { label -> LOGIN_PHRASES.any { phrase -> label.contains(phrase) } }
+            val hasSignInButton = screen.elements.entries.any { (idx, node) ->
+                val lbl = screen.fullLabels[idx].orEmpty().lowercase()
+                node.clickable && (lbl == "sign in" || lbl == "log in" || lbl == "login" || lbl.contains("continue with google"))
+            }
+            if (hasLoginPhrase && (hasEditable || hasSignInButton)) {
+                return "App login appears required. Please sign in, then tap Resume."
+            }
+            return null
+        }
 
         private fun prop(type: String, description: String): JsonObject = buildJsonObject {
             put("type", type)
@@ -845,6 +931,13 @@ class PhoneUseToolExecutor(
                             }
                         }
                     )
+                )
+            ),
+            OpenAIToolSchema(
+                name = "request_user_login",
+                description = "Pause automation and ask the user to complete login, password entry, 2FA, biometric auth, or CAPTCHA in the current app. Resumes automatically with a fresh screen after the user taps Resume.",
+                parameters = schema(
+                    props = mapOf("reason" to prop("string", "Short instruction telling the user what to complete before tapping Resume."))
                 )
             ),
             OpenAIToolSchema(

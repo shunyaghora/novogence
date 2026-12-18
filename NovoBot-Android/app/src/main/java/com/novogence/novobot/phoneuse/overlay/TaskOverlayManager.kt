@@ -54,6 +54,9 @@ class TaskOverlayManager(private val service: NovoBotAccessibilityService) : Ove
     private var approvalView: View? = null
     private var isApprovalShowing = false
 
+    private var loginHandoffView: View? = null
+    private var isLoginHandoffShowing = false
+
     private val _paused = MutableStateFlow(false)
     val paused: StateFlow<Boolean> = _paused.asStateFlow()
 
@@ -235,7 +238,97 @@ class TaskOverlayManager(private val service: NovoBotAccessibilityService) : Ove
         isApprovalShowing = false
     }
 
+    fun showLoginHandoffPrompt(
+        message: String = "Please complete login in the app, then tap Resume.",
+        onResume: () -> Unit,
+        onStop: () -> Unit
+    ) {
+        val responded = AtomicBoolean(false)
+        fun complete(resume: Boolean) {
+            if (responded.compareAndSet(false, true)) {
+                hideLoginHandoffPrompt()
+                if (resume) {
+                    show("Resuming...")
+                    onResume()
+                } else {
+                    hide()
+                    onStop()
+                }
+            }
+        }
+
+        mainHandler.post {
+            if (!service.isConnectionLive()) {
+                onResume()
+                return@post
+            }
+            // Hide the small status HUD so the Login Handoff card takes its place cleanly.
+            hudView?.let { v ->
+                if (isShowing) {
+                    try {
+                        wm.removeView(v)
+                    } catch (_: Exception) {
+                        // Ignore
+                    }
+                    isShowing = false
+                }
+            }
+            removeLoginHandoffImmediate()
+
+            val banner = buildLoginHandoffView(
+                message = message,
+                onResume = { complete(true) },
+                onStop = { complete(false) }
+            )
+            val params = WindowManager.LayoutParams(
+                minOf(service.resources.displayMetrics.widthPixels - dp(28), dp(420)),
+                WindowManager.LayoutParams.WRAP_CONTENT,
+                WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                // Keep FLAG_NOT_FOCUSABLE so the user can tap fields & type into the login screen underneath!
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                    WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON,
+                PixelFormat.TRANSLUCENT,
+            ).apply {
+                gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+                y = dp(42)
+            }
+            try {
+                service.idleWaiter.ownWindowsChanged()
+                wm.addView(banner, params)
+                loginHandoffView = banner
+                isLoginHandoffShowing = true
+                acquireWakeLock()
+            } catch (_: Exception) {
+                loginHandoffView = null
+                isLoginHandoffShowing = false
+                onResume()
+            }
+        }
+    }
+
+    fun hideLoginHandoffPrompt() {
+        mainHandler.post {
+            removeLoginHandoffImmediate()
+        }
+    }
+
+    private fun removeLoginHandoffImmediate() {
+        val v = loginHandoffView ?: return
+        if (isLoginHandoffShowing) {
+            try {
+                service.idleWaiter.ownWindowsChanged()
+                wm.removeView(v)
+            } catch (_: Exception) {
+                // Ignore
+            }
+        }
+        loginHandoffView = null
+        isLoginHandoffShowing = false
+    }
+
     fun destroy() {
+        hideLoginHandoffPrompt()
         hideApprovalModal()
         hide()
         mainHandler.post {
@@ -484,6 +577,115 @@ class TaskOverlayManager(private val service: NovoBotAccessibilityService) : Ove
         )
         backdrop.addView(card, cardParams)
         return backdrop
+    }
+
+    private fun buildLoginHandoffView(
+        message: String,
+        onResume: () -> Unit,
+        onStop: () -> Unit
+    ): View {
+        val card = LinearLayout(service).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(12), dp(14), dp(12))
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(18).toFloat()
+                setColor(Color.parseColor("#E6111827"))
+                setStroke(dp(1), Color.parseColor("#99F59E0B"))
+            }
+            elevation = dp(10).toFloat()
+        }
+
+        val header = LinearLayout(service).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                bottomMargin = dp(4)
+            }
+        }
+
+        val dot = View(service).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(9), dp(9)).apply {
+                marginEnd = dp(8)
+            }
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.parseColor("#FFF59E0B"))
+            }
+        }
+        header.addView(dot)
+
+        header.addView(TextView(service).apply {
+            text = "Login Required — Automation Paused"
+            setTextColor(Color.parseColor("#FFFCD34D"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            typeface = Typeface.DEFAULT_BOLD
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        card.addView(header)
+
+        card.addView(TextView(service).apply {
+            text = message
+            setTextColor(Color.parseColor("#FFE2E8F0"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            maxLines = 3
+            ellipsize = TextUtils.TruncateAt.END
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                bottomMargin = dp(10)
+            }
+        })
+
+        val buttons = LinearLayout(service).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.END
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+
+        buttons.addView(TextView(service).apply {
+            text = "Stop"
+            setTextColor(Color.parseColor("#FFFCA5A5"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(dp(14), dp(7), dp(14), dp(7))
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(10).toFloat()
+                setColor(Color.parseColor("#4DDC2626"))
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                marginEnd = dp(8)
+            }
+            setOnClickListener { onStop() }
+        })
+
+        buttons.addView(TextView(service).apply {
+            text = "Resume"
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(dp(16), dp(7), dp(16), dp(7))
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(10).toFloat()
+                setColor(Color.parseColor("#FF16A34A"))
+            }
+            setOnClickListener { onResume() }
+        })
+
+        card.addView(buttons)
+        return card
     }
 
     private fun buildHudView(): View {

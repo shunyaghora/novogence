@@ -71,6 +71,8 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -99,6 +101,8 @@ fun ChatScreen(
     assistLaunchTrigger: Int = 0
 ) {
     val context = LocalContext.current
+    val keyboardController = LocalSoftwareKeyboardController.current
+    val windowInfo = LocalWindowInfo.current
     val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
     val listState = rememberLazyListState()
     val composerFocusRequester = remember { FocusRequester() }
@@ -111,6 +115,8 @@ fun ChatScreen(
     var showSkillsSheet by remember { mutableStateOf(false) }
     var previewAttachment by remember { mutableStateOf<ChatAttachment?>(null) }
     var pendingVoiceAction by remember { mutableStateOf<(() -> Unit)?>(null) }
+    var wasGenerating by remember { mutableStateOf(state.isGenerating) }
+    var pendingScrollAndFocus by remember { mutableStateOf(false) }
 
     val micPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
@@ -141,14 +147,33 @@ fun ChatScreen(
         }
     }
 
+    // Detect when streaming finishes (normal chat or phone-use) or returning from automation.
+    LaunchedEffect(state.isGenerating) {
+        if (wasGenerating && !state.isGenerating) {
+            pendingScrollAndFocus = true
+        }
+        wasGenerating = state.isGenerating
+    }
+
     LaunchedEffect(state.returnToChatEventCount) {
         if (state.returnToChatEventCount > 0) {
-            delay(180)
-            val messages = state.currentConversation.messages
-            if (messages.isNotEmpty()) {
-                listState.animateScrollToItem(messages.lastIndex)
+            pendingScrollAndFocus = true
+        }
+    }
+
+    // Wait until the NovoBot window actually has focus so cursor focus & IME show reliably.
+    LaunchedEffect(pendingScrollAndFocus, windowInfo.isWindowFocused, state.currentConversation.messages.size) {
+        if (pendingScrollAndFocus && windowInfo.isWindowFocused) {
+            delay(120)
+            val msgCount = state.currentConversation.messages.size
+            if (msgCount > 0) {
+                // Index `msgCount` is the bottom anchor item, ensuring the very end of a tall message is visible.
+                listState.animateScrollToItem(msgCount)
             }
+            delay(60)
             runCatching { composerFocusRequester.requestFocus() }
+            runCatching { keyboardController?.show() }
+            pendingScrollAndFocus = false
         }
     }
 
@@ -309,7 +334,7 @@ fun ChatScreen(
 
                     LaunchedEffect(messages.size, messages.lastOrNull()?.content?.length, messages.lastOrNull()?.isStreaming) {
                         if (messages.isNotEmpty()) {
-                            listState.animateScrollToItem(messages.lastIndex)
+                            listState.animateScrollToItem(messages.size)
                         }
                     }
 
@@ -333,6 +358,9 @@ fun ChatScreen(
                                 onRegenerate = { viewModel.regenerateLastResponse() },
                                 onPreviewAttachment = { previewAttachment = it }
                             )
+                        }
+                        item(key = "chat_bottom_anchor") {
+                            Spacer(modifier = Modifier.height(1.dp))
                         }
                     }
                 }

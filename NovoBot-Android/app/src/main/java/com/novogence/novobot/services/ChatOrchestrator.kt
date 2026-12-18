@@ -488,7 +488,7 @@ class ChatOrchestrator(
         internal val SCREEN_RETURNING_TOOLS = setOf(
             "get_screen", "screenshot", "tap", "long_press", "type_text", "scroll",
             "swipe", "pinch", "rotate", "two_finger_swipe", "press_key",
-            "open_app", "open_uri", "wait", "batch"
+            "open_app", "open_uri", "wait", "batch", "request_user_login"
         )
 
         /**
