@@ -4,6 +4,7 @@ import android.graphics.BitmapFactory
 import android.util.Base64
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -552,21 +553,42 @@ fun SkillsQuickBottomSheet(
                 .padding(horizontal = 18.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    text = "Markdown Skills (.md)",
-                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
-                    modifier = Modifier.weight(1f)
-                )
-                TextButton(
-                    onClick = {
-                        onDismiss()
-                        viewModel.openSettings(SettingsTab.SKILLS)
-                    }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    Text("Manage")
+                    Text(
+                        text = "Markdown Skills (.md)",
+                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                        modifier = Modifier.weight(1f)
+                    )
+                    if (state.availableSkills.isNotEmpty()) {
+                        val allSelected = state.availableSkills.all { it.id in state.activeSkillIDs }
+                        TextButton(
+                            onClick = {
+                                if (allSelected) {
+                                    state.availableSkills.forEach {
+                                        if (it.id in state.activeSkillIDs) viewModel.toggleSkillForCurrentChat(it.id)
+                                    }
+                                } else {
+                                    state.availableSkills.forEach {
+                                        if (it.id !in state.activeSkillIDs) viewModel.toggleSkillForCurrentChat(it.id)
+                                    }
+                                }
+                            }
+                        ) {
+                            Text(if (allSelected) "Clear All" else "Select All")
+                        }
+                    }
+                    TextButton(
+                        onClick = {
+                            onDismiss()
+                            viewModel.openSettings(SettingsTab.SKILLS)
+                        }
+                    ) {
+                        Text("Manage")
+                    }
                 }
-            }
 
             if (state.availableSkills.isEmpty()) {
                 Column(
@@ -597,10 +619,32 @@ fun SkillsQuickBottomSheet(
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     items(state.availableSkills, key = { it.id }) { skill ->
+                        val isSelected = skill.id in state.activeSkillIDs
                         Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(
+                                    if (isSelected) MaterialTheme.colorScheme.secondary.copy(alpha = 0.14f)
+                                    else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f)
+                                )
+                                .border(
+                                    width = 1.dp,
+                                    color = if (isSelected) MaterialTheme.colorScheme.secondary.copy(alpha = 0.55f)
+                                    else Color.Transparent,
+                                    shape = RoundedCornerShape(12.dp)
+                                )
+                                .clickable { viewModel.toggleSkillForCurrentChat(skill.id) }
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
+                            Icon(
+                                imageVector = if (isSelected) Icons.Default.CheckCircle else Icons.Default.RadioButtonUnchecked,
+                                contentDescription = if (isSelected) "Selected" else "Not selected",
+                                tint = if (isSelected) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(20.dp)
+                            )
                             Column(modifier = Modifier.weight(1f)) {
                                 Row(
                                     verticalAlignment = Alignment.CenterVertically,
@@ -608,7 +652,7 @@ fun SkillsQuickBottomSheet(
                                 ) {
                                     Text(
                                         skill.name,
-                                        style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium)
+                                        style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold)
                                     )
                                     Text(
                                         "/${skill.slug}",
@@ -626,12 +670,15 @@ fun SkillsQuickBottomSheet(
                                     )
                                 }
                             }
-                            Switch(
-                                checked = skill.id in state.activeSkillIDs,
-                                onCheckedChange = { viewModel.toggleSkillForCurrentChat(skill.id) }
-                            )
                         }
                     }
+                }
+                Button(
+                    onClick = onDismiss,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    val count = state.activeSkills.size
+                    Text(if (count > 0) "Done ($count selected)" else "Done")
                 }
             }
 
@@ -813,6 +860,14 @@ fun AutomationsBottomSheet(
                     style = MaterialTheme.typography.labelMedium.copy(fontFamily = FontFamily.Monospace),
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
+                TextButton(
+                    onClick = {
+                        onDismiss()
+                        viewModel.openSettings(SettingsTab.AUTOMATIONS)
+                    }
+                ) {
+                    Text("Manage")
+                }
             }
 
             if (state.savedAutomations.isEmpty()) {
@@ -951,7 +1006,7 @@ fun AutomationsBottomSheet(
 }
 
 @Composable
-private fun ScheduleAutomationDialog(
+fun ScheduleAutomationDialog(
     automation: SavedAutomation,
     onSave: (enabled: Boolean, hour: Int, minute: Int, repeatDaily: Boolean) -> Unit,
     onDismiss: () -> Unit

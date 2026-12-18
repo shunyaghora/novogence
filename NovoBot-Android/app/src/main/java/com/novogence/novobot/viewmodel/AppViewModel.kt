@@ -57,6 +57,7 @@ import kotlinx.coroutines.withContext
 enum class SettingsTab(val label: String) {
     CONNECTIONS("Connections"),
     PHONE_USE("Phone-Use & Voice"),
+    AUTOMATIONS("Automations"),
     SKILLS("Skills"),
     MCP("MCP"),
     TOOLS("Tools & Parsing"),

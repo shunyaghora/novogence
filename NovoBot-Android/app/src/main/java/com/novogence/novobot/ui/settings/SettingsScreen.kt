@@ -73,6 +73,7 @@ fun SettingsScreen(
             when (state.settingsSelectedTab) {
                 SettingsTab.CONNECTIONS -> ProvidersSettingsTab(viewModel = viewModel, state = state)
                 SettingsTab.PHONE_USE -> PhoneUseSettingsTab(viewModel = viewModel, state = state)
+                SettingsTab.AUTOMATIONS -> AutomationsSettingsTab(viewModel = viewModel, state = state)
                 SettingsTab.SKILLS -> SkillsSettingsTab(viewModel = viewModel, state = state)
                 SettingsTab.MCP -> MCPSettingsTab(viewModel = viewModel, state = state)
                 SettingsTab.TOOLS -> ToolsAndParsingSettingsTab(viewModel = viewModel, state = state)
