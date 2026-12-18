@@ -101,6 +101,7 @@ data class AppConfig(
     val mcpServers: List<MCPServerConfig> = emptyList(),
     val phoneUseEnabledByDefault: Boolean = true,
     val phoneUseVisionScreenshots: Boolean = true,
+    val scrollDistanceFraction: Float = 0.6f,
     val useKeystoreForSecrets: Boolean = true,
     val additionalSkillTreeUris: List<String> = emptyList(),
     val defaultEnabledSkillIDs: Set<String> = emptySet()

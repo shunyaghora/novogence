@@ -10,9 +10,12 @@ import com.novogence.novobot.data.models.MessageRole
 import com.novogence.novobot.data.models.SkillDefinition
 import com.novogence.novobot.data.models.GenerationSettings
 import com.novogence.novobot.data.models.ReasoningLevel
+import com.novogence.novobot.data.models.SavedAutomation
+import com.novogence.novobot.data.models.SavedAutomationStep
 import com.novogence.novobot.phoneuse.risk.RiskCategory
 import com.novogence.novobot.phoneuse.risk.RiskGuard
 import com.novogence.novobot.phoneuse.service.OpenUriPolicy
+import com.novogence.novobot.phoneuse.service.ScrollConfig
 import com.novogence.novobot.services.ApiErrorFormatter
 import com.novogence.novobot.services.ChatOrchestrator
 import com.novogence.novobot.services.OpenAIClient
@@ -147,6 +150,26 @@ class NovoBotUnitTests {
         val compacted = apiMsgs[0]["content"]!!.jsonPrimitive.content
         assertTrue(compacted.contains("Earlier screen tree omitted"))
         assertTrue(compacted.length < verboseTree.length)
+
+        // Scroll distance clamping
+        ScrollConfig.setFraction(0.05f)
+        assertEquals(ScrollConfig.MIN_FRACTION, ScrollConfig.distanceFraction, 0.001f)
+        ScrollConfig.setFraction(1.5f)
+        assertEquals(ScrollConfig.MAX_FRACTION, ScrollConfig.distanceFraction, 0.001f)
+        ScrollConfig.setFraction(ScrollConfig.DEFAULT_FRACTION)
+
+        // SavedAutomation serialization
+        val auto = SavedAutomation(
+            name = "Open Settings",
+            prompt = "Open settings",
+            steps = listOf(SavedAutomationStep("open_uri", "Open URI", """{"uri":"android.settings.SETTINGS"}"""))
+        )
+        val jsonCodec = kotlinx.serialization.json.Json { encodeDefaults = true }
+        val encoded = jsonCodec.encodeToString(SavedAutomation.serializer(), auto)
+        val decoded = jsonCodec.decodeFromString(SavedAutomation.serializer(), encoded)
+        assertEquals("Open Settings", decoded.name)
+        assertEquals(1, decoded.steps.size)
+        assertEquals("open_uri", decoded.steps[0].toolName)
     }
 
     @Test

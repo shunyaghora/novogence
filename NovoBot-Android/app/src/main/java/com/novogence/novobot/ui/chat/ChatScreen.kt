@@ -83,6 +83,7 @@ import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import com.novogence.novobot.data.models.ChatAttachment
+import com.novogence.novobot.data.models.ChatMessage
 import com.novogence.novobot.ui.components.AppBrandIcon
 import com.novogence.novobot.ui.components.BottomAlertDialog
 import com.novogence.novobot.viewmodel.AppUiState
@@ -113,6 +114,8 @@ fun ChatScreen(
     var showSaveDialog by remember { mutableStateOf(false) }
     var showToolsSheet by remember { mutableStateOf(false) }
     var showSkillsSheet by remember { mutableStateOf(false) }
+    var showAutomationsSheet by remember { mutableStateOf(false) }
+    var saveAutomationMessage by remember { mutableStateOf<ChatMessage?>(null) }
     var previewAttachment by remember { mutableStateOf<ChatAttachment?>(null) }
     var pendingVoiceAction by remember { mutableStateOf<(() -> Unit)?>(null) }
     var wasGenerating by remember { mutableStateOf(state.isGenerating) }
@@ -260,6 +263,7 @@ fun ChatScreen(
                             )
                         },
                         onOpenSkillsSheet = { showSkillsSheet = true },
+                        onOpenAutomationsSheet = { showAutomationsSheet = true },
                         onVoiceInputClick = {
                             runWithMicPermission { viewModel.startSingleVoiceInput() }
                         },
@@ -349,12 +353,15 @@ fun ChatScreen(
                         itemsIndexed(messages, key = { _, msg -> msg.id }) { index, message ->
                             val isLastAssistant = message.role == com.novogence.novobot.data.models.MessageRole.assistant &&
                                 index == messages.lastIndex
+                            val hasPhoneSteps = message.toolCalls.any { viewModel.isPhoneUseToolName(it.toolName) }
                             MessageBubble(
                                 message = message,
                                 isLastAssistant = isLastAssistant,
                                 isSpeaking = state.isSpeakingTTS,
                                 onSpeak = { text -> viewModel.speakMessage(text) },
                                 onStopSpeaking = { viewModel.stopSpeaking() },
+                                canSaveAutomation = hasPhoneSteps && !message.isStreaming,
+                                onSaveAutomation = { saveAutomationMessage = message },
                                 onRegenerate = { viewModel.regenerateLastResponse() },
                                 onPreviewAttachment = { previewAttachment = it }
                             )
@@ -397,6 +404,24 @@ fun ChatScreen(
             viewModel = viewModel,
             state = state,
             onDismiss = { showSkillsSheet = false }
+        )
+    }
+
+    if (showAutomationsSheet) {
+        AutomationsBottomSheet(
+            viewModel = viewModel,
+            state = state,
+            onDismiss = { showAutomationsSheet = false }
+        )
+    }
+
+    saveAutomationMessage?.let { msg ->
+        val stepCount = msg.toolCalls.count { viewModel.isPhoneUseToolName(it.toolName) }
+        SaveAutomationDialog(
+            suggestedName = viewModel.suggestedAutomationName(msg),
+            stepCount = stepCount,
+            onSave = { name -> viewModel.saveAutomationFromMessage(name, msg) },
+            onDismiss = { saveAutomationMessage = null }
         )
     }
 

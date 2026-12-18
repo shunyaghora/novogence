@@ -23,6 +23,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Description
@@ -70,6 +71,8 @@ fun MessageBubble(
     isSpeaking: Boolean = false,
     onSpeak: (String) -> Unit = {},
     onStopSpeaking: () -> Unit = {},
+    canSaveAutomation: Boolean = false,
+    onSaveAutomation: () -> Unit = {},
     onRegenerate: () -> Unit,
     onPreviewAttachment: (ChatAttachment) -> Unit
 ) {
@@ -81,6 +84,8 @@ fun MessageBubble(
             isSpeaking = isSpeaking,
             onSpeak = onSpeak,
             onStopSpeaking = onStopSpeaking,
+            canSaveAutomation = canSaveAutomation,
+            onSaveAutomation = onSaveAutomation,
             onRegenerate = onRegenerate
         )
         else -> Unit
@@ -140,6 +145,8 @@ private fun AssistantMessageRow(
     isSpeaking: Boolean,
     onSpeak: (String) -> Unit,
     onStopSpeaking: () -> Unit,
+    canSaveAutomation: Boolean,
+    onSaveAutomation: () -> Unit,
     onRegenerate: () -> Unit
 ) {
     var showReasoning by remember(message.id) { mutableStateOf(false) }
@@ -304,6 +311,22 @@ private fun AssistantMessageRow(
                                 if (isSpeaking) "Stop" else "Speak",
                                 style = MaterialTheme.typography.labelSmall
                             )
+                        }
+                    }
+
+                    if (canSaveAutomation) {
+                        TextButton(
+                            onClick = onSaveAutomation,
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                            modifier = Modifier.height(30.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Bolt,
+                                contentDescription = "Save Automation",
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("Save Auto", style = MaterialTheme.typography.labelSmall)
                         }
                     }
 

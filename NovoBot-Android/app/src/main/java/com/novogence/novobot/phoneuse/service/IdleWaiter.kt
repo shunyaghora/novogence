@@ -41,6 +41,23 @@ object SettleSpeed {
     var scale: Double = 1.0
 }
 
+/**
+ * Configurable scroll gesture distance as a fraction of the screen/container dimension (0.2f to 0.9f).
+ * Updated from AppConfig.scrollDistanceFraction on startup and whenever changed in Settings.
+ */
+object ScrollConfig {
+    const val DEFAULT_FRACTION = 0.6f
+    const val MIN_FRACTION = 0.2f
+    const val MAX_FRACTION = 0.9f
+
+    @Volatile
+    var distanceFraction: Float = DEFAULT_FRACTION
+
+    fun setFraction(value: Float) {
+        distanceFraction = value.coerceIn(MIN_FRACTION, MAX_FRACTION)
+    }
+}
+
 data class ScreenSample(val hash: Int, val busy: Boolean, val truncated: Boolean = false)
 
 /**

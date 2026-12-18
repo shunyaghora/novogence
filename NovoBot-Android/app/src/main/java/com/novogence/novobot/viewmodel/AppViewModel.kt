@@ -16,12 +16,18 @@ import com.novogence.novobot.data.models.MCPServerSnapshot
 import com.novogence.novobot.data.models.MessageRole
 import com.novogence.novobot.data.models.ModelInfo
 import com.novogence.novobot.data.models.ReasoningLevel
+import com.novogence.novobot.data.models.SavedAutomation
+import com.novogence.novobot.data.models.SavedAutomationStep
 import com.novogence.novobot.data.models.SkillDefinition
+import com.novogence.novobot.data.models.ToolCallRecord
+import com.novogence.novobot.data.models.ToolCallStatus
+import com.novogence.novobot.data.storage.AutomationStore
 import com.novogence.novobot.data.storage.ConfigStore
 import com.novogence.novobot.data.storage.DatabaseManager
 import com.novogence.novobot.data.storage.SecretStore
 import com.novogence.novobot.phoneuse.agent.PhoneUseToolExecutor
 import com.novogence.novobot.phoneuse.service.NovoBotAccessibilityService
+import com.novogence.novobot.phoneuse.service.ScrollConfig
 import com.novogence.novobot.services.ApiErrorFormatter
 import com.novogence.novobot.services.ChatOrchestrator
 import com.novogence.novobot.services.ChatRunConfiguration
@@ -94,6 +100,7 @@ data class AppUiState(
     val mcpSnapshots: Map<String, MCPServerSnapshot> = emptyMap(),
     val availableSkills: List<SkillDefinition> = emptyList(),
     val activeSkillIDs: Set<String> = emptySet(),
+    val savedAutomations: List<SavedAutomation> = emptyList(),
     val isGenerating: Boolean = false,
     val returnToChatEventCount: Int = 0,
     val pendingApproval: PendingApprovalPrompt? = null,
@@ -139,6 +146,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     private val appContext = application.applicationContext
     private val configStore = ConfigStore(appContext)
     private val secretStore = SecretStore(appContext)
+    private val automationStore = AutomationStore(appContext)
     private val openAIClient = OpenAIClient()
     val mcpManager = MCPManager()
     private val phoneUseExecutor = PhoneUseToolExecutor(appContext)
@@ -200,6 +208,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     private suspend fun bootstrap() {
         val loaded = configStore.load()
         secretStore.setUseKeystore(loaded.useKeystoreForSecrets)
+        ScrollConfig.setFraction(loaded.scrollDistanceFraction)
 
         val keys = mutableMapOf<String, String>()
         for (provider in loaded.providers) {
@@ -222,6 +231,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         reloadSkills()
+        reloadAutomations()
         startNewTemporaryChat()
         reloadSidebar()
 
@@ -248,6 +258,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     fun updateConfig(transform: (AppConfig) -> AppConfig) {
         val updated = transform(_uiState.value.config).normalized()
+        ScrollConfig.setFraction(updated.scrollDistanceFraction)
         _uiState.update { it.copy(config = updated) }
         viewModelScope.launch {
             try {
@@ -1163,5 +1174,288 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     fun removeSkillTreeUri(uriStr: String) {
         updateConfig { it.copy(additionalSkillTreeUris = it.additionalSkillTreeUris - uriStr) }
         reloadSkills()
+    }
+
+    // MARK: - Saved Automations (Direct Replay & Management)
+
+    fun reloadAutomations() {
+        viewModelScope.launch {
+            val loaded = automationStore.loadAll()
+            _uiState.update { it.copy(savedAutomations = loaded) }
+        }
+    }
+
+    fun isPhoneUseToolName(toolName: String): Boolean = phoneUseExecutor.isPhoneUseTool(toolName)
+
+    fun suggestedAutomationName(message: ChatMessage): String {
+        val msgs = _uiState.value.currentConversation.messages
+        val idx = msgs.indexOfFirst { it.id == message.id }
+        val precedingUser = if (idx > 0) {
+            msgs.take(idx).lastOrNull { it.role == MessageRole.user }?.content?.trim().orEmpty()
+        } else {
+            msgs.lastOrNull { it.role == MessageRole.user }?.content?.trim().orEmpty()
+        }
+        return if (precedingUser.isNotBlank()) {
+            precedingUser.replace("\n", " ").take(42).trim()
+        } else {
+            "Saved Automation"
+        }
+    }
+
+    fun saveAutomationFromMessage(name: String, message: ChatMessage) {
+        val cleaned = name.trim()
+        if (cleaned.isEmpty()) return
+        val phoneSteps = message.toolCalls
+            .filter { phoneUseExecutor.isPhoneUseTool(it.toolName) }
+            .map {
+                SavedAutomationStep(
+                    toolName = it.toolName,
+                    displayName = it.displayName.ifBlank { phoneUseExecutor.displayNameFor(it.toolName) },
+                    argumentsJSON = it.argumentsJSON
+                )
+            }
+        if (phoneSteps.isEmpty()) {
+            showToast("No phone-use steps found to save")
+            return
+        }
+        val prompt = suggestedAutomationName(message)
+        val item = SavedAutomation(
+            name = cleaned,
+            prompt = prompt,
+            steps = phoneSteps
+        )
+        viewModelScope.launch {
+            val updated = listOf(item) + _uiState.value.savedAutomations
+            _uiState.update { it.copy(savedAutomations = updated) }
+            runCatching { automationStore.saveAll(updated) }
+                .onSuccess { showToast("Saved automation \"$cleaned\" (${phoneSteps.size} steps)") }
+                .onFailure { setError("Failed to save automation: ${it.localizedMessage ?: it.message}") }
+        }
+    }
+
+    fun renameAutomation(id: String, newName: String) {
+        val cleaned = newName.trim()
+        if (cleaned.isEmpty()) return
+        viewModelScope.launch {
+            val now = System.currentTimeMillis()
+            val updated = _uiState.value.savedAutomations.map {
+                if (it.id == id) it.copy(name = cleaned, updatedAtEpochMs = now) else it
+            }.sortedByDescending { it.updatedAtEpochMs }
+            _uiState.update { it.copy(savedAutomations = updated) }
+            runCatching { automationStore.saveAll(updated) }
+                .onSuccess { showToast("Renamed automation to \"$cleaned\"") }
+                .onFailure { setError("Rename failed: ${it.localizedMessage ?: it.message}") }
+        }
+    }
+
+    fun deleteAutomation(id: String) {
+        viewModelScope.launch {
+            val updated = _uiState.value.savedAutomations.filterNot { it.id == id }
+            _uiState.update { it.copy(savedAutomations = updated) }
+            runCatching { automationStore.saveAll(updated) }
+                .onSuccess { showToast("Deleted automation") }
+                .onFailure { setError("Delete failed: ${it.localizedMessage ?: it.message}") }
+        }
+    }
+
+    fun runSavedAutomation(automation: SavedAutomation) {
+        if (_uiState.value.isGenerating) {
+            showToast("Another task is currently running")
+            return
+        }
+        if (automation.steps.isEmpty()) {
+            if (automation.prompt.isNotBlank()) {
+                _uiState.update { it.copy(composerText = automation.prompt, showingSettings = false) }
+                sendMessage()
+            }
+            return
+        }
+
+        val userMsg = ChatMessage(
+            role = MessageRole.user,
+            content = "Run automation: ${automation.name}"
+        )
+        var assistantMsg = ChatMessage(
+            role = MessageRole.assistant,
+            content = "Running saved automation **${automation.name}** (${automation.steps.size} steps)...",
+            toolCalls = emptyList(),
+            isStreaming = true
+        )
+
+        _uiState.update { cur ->
+            cur.copy(
+                showingSettings = false,
+                isGenerating = true,
+                errorBanner = null,
+                currentConversation = cur.currentConversation.copy(
+                    messages = cur.currentConversation.messages + userMsg + assistantMsg,
+                    updatedAtEpochMs = System.currentTimeMillis()
+                )
+            )
+        }
+
+        generationJob = viewModelScope.launch {
+            phoneUseExecutor.resetSession()
+            val overlay = NovoBotAccessibilityService.instance?.overlay
+            if (overlay != null) {
+                overlay.onStopRequested = { stopGeneration() }
+                overlay.show("Automation: ${automation.name}")
+            }
+            var completedCount = 0
+            var failedStepNote: String? = null
+            var wasCancelled = false
+
+            try {
+                for ((idx, step) in automation.steps.withIndex()) {
+                    val callID = "auto_${automation.id.take(6)}_$idx"
+                    val riskReason = phoneUseExecutor.checkRisk(step.toolName, step.argumentsJSON)
+                    var record = ToolCallRecord(
+                        id = callID,
+                        toolName = step.toolName,
+                        displayName = step.displayName,
+                        source = "Automation",
+                        argumentsJSON = step.argumentsJSON,
+                        status = if (riskReason != null) ToolCallStatus.pendingApproval else ToolCallStatus.running
+                    )
+                    assistantMsg = assistantMsg.copy(toolCalls = assistantMsg.toolCalls + record)
+                    updateAssistantMessageInState(assistantMsg)
+
+                    if (riskReason != null) {
+                        val deferred = CompletableDeferred<Boolean>()
+                        val useOverlay = overlay != null && NovoBotAccessibilityService.instance?.isConnectionLive() == true
+                        _uiState.update {
+                            it.copy(
+                                pendingApproval = PendingApprovalPrompt(
+                                    request = ToolApprovalRequest(
+                                        toolCallID = callID,
+                                        toolDisplayName = step.displayName,
+                                        serverName = "Automation",
+                                        argumentsJSON = step.argumentsJSON,
+                                        riskSummary = riskReason
+                                    ),
+                                    deferred = deferred,
+                                    showingInOverlay = useOverlay
+                                )
+                            )
+                        }
+                        if (useOverlay) {
+                            overlay.showApprovalModal(
+                                title = "Confirm Sensitive Automation Step?",
+                                subtitle = "${automation.name} -> ${step.displayName}",
+                                riskSummary = riskReason,
+                                argumentsJSON = step.argumentsJSON,
+                                onResult = { approved ->
+                                    _uiState.update { cur ->
+                                        if (cur.pendingApproval?.request?.toolCallID == callID) {
+                                            cur.copy(pendingApproval = null)
+                                        } else cur
+                                    }
+                                    deferred.complete(approved)
+                                },
+                                onDisplayFailed = {
+                                    _uiState.update { cur ->
+                                        val pending = cur.pendingApproval
+                                        if (pending?.request?.toolCallID == callID) {
+                                            cur.copy(pendingApproval = pending.copy(showingInOverlay = false))
+                                        } else cur
+                                    }
+                                }
+                            )
+                        }
+                        val approved = try {
+                            deferred.await()
+                        } finally {
+                            if (useOverlay) overlay.hideApprovalModal()
+                        }
+                        if (!approved) {
+                            record = record.copy(
+                                status = ToolCallStatus.rejected,
+                                isError = true,
+                                output = "Step declined by user."
+                            )
+                            assistantMsg = assistantMsg.copy(
+                                toolCalls = assistantMsg.toolCalls.map { if (it.id == callID) record else it }
+                            )
+                            updateAssistantMessageInState(assistantMsg)
+                            failedStepNote = "Stopped at step ${idx + 1} (${step.displayName}): declined by user."
+                            break
+                        }
+                        record = record.copy(status = ToolCallStatus.running)
+                        assistantMsg = assistantMsg.copy(
+                            toolCalls = assistantMsg.toolCalls.map { if (it.id == callID) record else it }
+                        )
+                        updateAssistantMessageInState(assistantMsg)
+                    }
+
+                    val start = System.currentTimeMillis()
+                    overlay?.updateStatus("Step ${idx + 1}/${automation.steps.size}: ${step.displayName}")
+                    val res = phoneUseExecutor.execute(
+                        name = step.toolName,
+                        argumentsJSON = step.argumentsJSON,
+                        includeVisionScreenshots = false,
+                        onStatusUpdate = { s -> overlay?.updateStatus("Step ${idx + 1}/${automation.steps.size}: $s") }
+                    )
+                    record = record.copy(
+                        output = res.output,
+                        isError = res.isError,
+                        status = if (res.isError) ToolCallStatus.failed else ToolCallStatus.completed,
+                        durationMs = (System.currentTimeMillis() - start).toInt()
+                    )
+                    assistantMsg = assistantMsg.copy(
+                        toolCalls = assistantMsg.toolCalls.map { if (it.id == callID) record else it }
+                    )
+                    updateAssistantMessageInState(assistantMsg)
+
+                    if (res.isError) {
+                        failedStepNote = "Stopped at step ${idx + 1} (${step.displayName}): ${res.output.lineSequence().firstOrNull().orEmpty()}"
+                        break
+                    }
+                    completedCount += 1
+                }
+            } catch (e: CancellationException) {
+                wasCancelled = true
+                throw e
+            } catch (e: Exception) {
+                failedStepNote = "Error running automation: ${e.localizedMessage ?: e.message}"
+            } finally {
+                overlay?.hide()
+                val summary = if (failedStepNote != null) {
+                    "Automation **${automation.name}** completed $completedCount/${automation.steps.size} steps.\n\n_$failedStepNote"
+                } else {
+                    "Automation **${automation.name}** finished ($completedCount/${automation.steps.size} steps completed)."
+                }
+                assistantMsg = assistantMsg.copy(
+                    content = if (failedStepNote != null) summary + "_" else summary,
+                    isStreaming = false
+                )
+                updateAssistantMessageInState(assistantMsg)
+                if (!wasCancelled) {
+                    overlay?.bringNovoBotToFront()
+                }
+                _uiState.update { cur ->
+                    cur.copy(
+                        isGenerating = false,
+                        pendingApproval = null,
+                        returnToChatEventCount = if (!wasCancelled) cur.returnToChatEventCount + 1 else cur.returnToChatEventCount
+                    )
+                }
+                generationJob = null
+                persistCurrentIfSaved()
+            }
+        }
+    }
+
+    private fun updateAssistantMessageInState(updated: ChatMessage) {
+        _uiState.update { cur ->
+            val newMsgs = cur.currentConversation.messages.map {
+                if (it.id == updated.id) updated else it
+            }
+            cur.copy(
+                currentConversation = cur.currentConversation.copy(
+                    messages = newMsgs,
+                    updatedAtEpochMs = System.currentTimeMillis()
+                )
+            )
+        }
     }
 }

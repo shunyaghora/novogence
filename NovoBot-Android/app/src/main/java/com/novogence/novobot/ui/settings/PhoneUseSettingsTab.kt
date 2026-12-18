@@ -34,6 +34,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -46,6 +47,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
@@ -263,6 +265,38 @@ fun PhoneUseSettingsTab(
                     onCheckedChange = { checked ->
                         viewModel.updateConfig { it.copy(phoneUseVisionScreenshots = checked) }
                     }
+                )
+            }
+
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Scroll Distance",
+                        style = MaterialTheme.typography.bodyMedium,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Text(
+                        text = "${(state.config.scrollDistanceFraction * 100).toInt()}% of screen",
+                        style = MaterialTheme.typography.labelMedium.copy(fontFamily = FontFamily.Monospace),
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
+                Text(
+                    text = "Controls how far each automated scroll gesture travels (default 60%).",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Slider(
+                    value = state.config.scrollDistanceFraction.coerceIn(0.2f, 0.9f),
+                    onValueChange = { fraction ->
+                        val rounded = Math.round(fraction * 20f) / 20f
+                        viewModel.updateConfig { it.copy(scrollDistanceFraction = rounded) }
+                    },
+                    valueRange = 0.2f..0.9f,
+                    steps = 13
                 )
             }
         }

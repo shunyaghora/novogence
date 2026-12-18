@@ -23,6 +23,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.AttachFile
 import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.Cancel
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Extension
@@ -61,6 +62,7 @@ fun ComposerBar(
     onPickFiles: () -> Unit,
     onPickPhotos: () -> Unit,
     onOpenSkillsSheet: () -> Unit,
+    onOpenAutomationsSheet: () -> Unit = {},
     onVoiceInputClick: () -> Unit,
     onHandsFreeClick: () -> Unit,
     onPreviewAttachment: (ChatAttachment) -> Unit,
@@ -317,6 +319,16 @@ fun ComposerBar(
                         active = handsFreeOn,
                         activeColor = Color(0xFF0D9488),
                         onClick = onHandsFreeClick
+                    )
+
+                    // Saved Automations Sheet Pill
+                    val autoCount = state.savedAutomations.size
+                    ComposerPill(
+                        icon = Icons.Default.Bolt,
+                        label = if (autoCount > 0) "Auto ($autoCount)" else "Auto",
+                        active = autoCount > 0,
+                        activeColor = Color(0xFFD97706),
+                        onClick = onOpenAutomationsSheet
                     )
 
                     // Skills (.md) Sheet Pill
