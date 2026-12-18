@@ -31,7 +31,6 @@ import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.PushPin
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
@@ -58,6 +57,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.novogence.novobot.data.models.ConversationSummary
 import com.novogence.novobot.ui.components.AppBrandIcon
+import com.novogence.novobot.ui.components.BottomAlertDialog
 import com.novogence.novobot.viewmodel.AppUiState
 import com.novogence.novobot.viewmodel.AppViewModel
 import com.novogence.novobot.viewmodel.SettingsTab
@@ -310,7 +310,7 @@ fun SidebarDrawer(
     }
 
     renamingSummary?.let { target ->
-        AlertDialog(
+        BottomAlertDialog(
             onDismissRequest = { renamingSummary = null },
             title = { Text("Rename Chat") },
             text = {

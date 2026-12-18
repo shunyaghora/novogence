@@ -34,7 +34,6 @@ import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Smartphone
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.outlined.StarOutline
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -68,6 +67,7 @@ import androidx.compose.ui.unit.dp
 import com.novogence.novobot.data.models.AttachmentKind
 import com.novogence.novobot.data.models.ChatAttachment
 import com.novogence.novobot.data.models.ReasoningLevel
+import com.novogence.novobot.ui.components.BottomAlertDialog
 import com.novogence.novobot.viewmodel.AppUiState
 import com.novogence.novobot.viewmodel.AppViewModel
 import com.novogence.novobot.viewmodel.SettingsTab
@@ -264,7 +264,7 @@ fun SaveChatDialog(
     var isGeneratingTitle by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
 
-    AlertDialog(
+    BottomAlertDialog(
         onDismissRequest = onDismiss,
         icon = { Icon(Icons.Default.Bookmark, contentDescription = null, tint = MaterialTheme.colorScheme.primary) },
         title = { Text("Save Conversation") },
@@ -618,7 +618,7 @@ fun AttachmentPreviewDialog(
         }
     }
 
-    AlertDialog(
+    BottomAlertDialog(
         onDismissRequest = onDismiss,
         title = {
             Column {

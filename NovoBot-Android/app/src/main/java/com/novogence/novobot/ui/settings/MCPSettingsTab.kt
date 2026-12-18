@@ -27,7 +27,6 @@ import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.RemoveCircleOutline
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.FilterChip
@@ -57,6 +56,7 @@ import com.novogence.novobot.data.models.KeyValuePair
 import com.novogence.novobot.data.models.MCPServerConfig
 import com.novogence.novobot.data.models.MCPServerConnectionState
 import com.novogence.novobot.data.models.MCPTransportType
+import com.novogence.novobot.ui.components.BottomAlertDialog
 import com.novogence.novobot.viewmodel.AppUiState
 import com.novogence.novobot.viewmodel.AppViewModel
 
@@ -434,7 +434,7 @@ fun MCPSettingsTab(
     }
 
     if (showJsonSheet) {
-        AlertDialog(
+        BottomAlertDialog(
             onDismissRequest = { showJsonSheet = false },
             title = { Text("Import / Export mcpServers JSON") },
             text = {

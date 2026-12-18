@@ -290,8 +290,8 @@ class TaskOverlayManager(private val service: NovoBotAccessibilityService) : Ove
                     WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON,
                 PixelFormat.TRANSLUCENT,
             ).apply {
-                gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-                y = dp(42)
+                gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+                y = dp(36)
             }
             try {
                 service.idleWaiter.ownWindowsChanged()
@@ -569,12 +569,14 @@ class TaskOverlayManager(private val service: NovoBotAccessibilityService) : Ove
         buttonRow.addView(approveBtn)
         card.addView(buttonRow)
 
-        val maxCardWidth = minOf(service.resources.displayMetrics.widthPixels - dp(40), dp(420))
+        val maxCardWidth = minOf(service.resources.displayMetrics.widthPixels - dp(32), dp(420))
         val cardParams = FrameLayout.LayoutParams(
             maxCardWidth,
             FrameLayout.LayoutParams.WRAP_CONTENT,
-            Gravity.CENTER
-        )
+            Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+        ).apply {
+            bottomMargin = dp(24)
+        }
         backdrop.addView(card, cardParams)
         return backdrop
     }

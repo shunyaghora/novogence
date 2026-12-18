@@ -42,7 +42,6 @@ import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material.icons.filled.VolumeUp
 import androidx.compose.material.icons.filled.Warning
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.HorizontalDivider
@@ -85,6 +84,7 @@ import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import com.novogence.novobot.data.models.ChatAttachment
 import com.novogence.novobot.ui.components.AppBrandIcon
+import com.novogence.novobot.ui.components.BottomAlertDialog
 import com.novogence.novobot.viewmodel.AppUiState
 import com.novogence.novobot.viewmodel.AppViewModel
 import com.novogence.novobot.viewmodel.HandsFreePhase
@@ -592,7 +592,7 @@ private fun ApprovalModalDialog(
     onApprove: () -> Unit,
     onDecline: () -> Unit
 ) {
-    AlertDialog(
+    BottomAlertDialog(
         onDismissRequest = onDecline,
         icon = {
             Icon(
