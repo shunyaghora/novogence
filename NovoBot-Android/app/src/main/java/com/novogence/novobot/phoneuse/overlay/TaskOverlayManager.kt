@@ -494,10 +494,10 @@ class TaskOverlayManager(private val service: NovoBotAccessibilityService) : Ove
             background = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
                 cornerRadius = dp(24).toFloat()
-                setColor(Color.parseColor("#E6111827"))
-                setStroke(dp(1), Color.parseColor("#33FFFFFF"))
+                setColor(Color.parseColor("#73111827"))
+                setStroke(dp(1), Color.parseColor("#29FFFFFF"))
             }
-            elevation = dp(6).toFloat()
+            elevation = dp(4).toFloat()
         }
 
         val dot = View(service).apply {
@@ -537,7 +537,7 @@ class TaskOverlayManager(private val service: NovoBotAccessibilityService) : Ove
             background = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
                 cornerRadius = dp(12).toFloat()
-                setColor(Color.parseColor("#334155"))
+                setColor(Color.parseColor("#4D334155"))
             }
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
@@ -560,7 +560,7 @@ class TaskOverlayManager(private val service: NovoBotAccessibilityService) : Ove
             background = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
                 cornerRadius = dp(12).toFloat()
-                setColor(Color.parseColor("#DC2626"))
+                setColor(Color.parseColor("#B3DC2626"))
             }
             setOnClickListener {
                 _paused.value = false

@@ -67,6 +67,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
@@ -87,6 +88,7 @@ import com.novogence.novobot.viewmodel.AppViewModel
 import com.novogence.novobot.viewmodel.HandsFreePhase
 import com.novogence.novobot.viewmodel.PendingApprovalPrompt
 import com.novogence.novobot.viewmodel.SettingsTab
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.io.File
 
@@ -98,6 +100,8 @@ fun ChatScreen(
 ) {
     val context = LocalContext.current
     val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
+    val listState = rememberLazyListState()
+    val composerFocusRequester = remember { FocusRequester() }
     val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
 
@@ -134,6 +138,17 @@ fun ChatScreen(
     LaunchedEffect(assistLaunchTrigger) {
         if (assistLaunchTrigger > 0) {
             runWithMicPermission { viewModel.startHandsFreeMode() }
+        }
+    }
+
+    LaunchedEffect(state.returnToChatEventCount) {
+        if (state.returnToChatEventCount > 0) {
+            delay(180)
+            val messages = state.currentConversation.messages
+            if (messages.isNotEmpty()) {
+                listState.animateScrollToItem(messages.lastIndex)
+            }
+            runCatching { composerFocusRequester.requestFocus() }
         }
     }
 
@@ -230,7 +245,8 @@ fun ChatScreen(
                                 runWithMicPermission { viewModel.startHandsFreeMode() }
                             }
                         },
-                        onPreviewAttachment = { previewAttachment = it }
+                        onPreviewAttachment = { previewAttachment = it },
+                        focusRequester = composerFocusRequester
                     )
                 }
             }
@@ -289,10 +305,9 @@ fun ChatScreen(
                             .fillMaxWidth()
                     )
                 } else {
-                    val listState = rememberLazyListState()
                     val messages = state.currentConversation.messages
 
-                    LaunchedEffect(messages.size, messages.lastOrNull()?.content?.length) {
+                    LaunchedEffect(messages.size, messages.lastOrNull()?.content?.length, messages.lastOrNull()?.isStreaming) {
                         if (messages.isNotEmpty()) {
                             listState.animateScrollToItem(messages.lastIndex)
                         }

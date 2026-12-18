@@ -40,6 +40,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.text.font.FontFamily
@@ -61,7 +63,8 @@ fun ComposerBar(
     onOpenSkillsSheet: () -> Unit,
     onVoiceInputClick: () -> Unit,
     onHandsFreeClick: () -> Unit,
-    onPreviewAttachment: (ChatAttachment) -> Unit
+    onPreviewAttachment: (ChatAttachment) -> Unit,
+    focusRequester: FocusRequester = remember { FocusRequester() }
 ) {
     val slashMatchingSkills = remember(state.composerText, state.availableSkills) {
         val trimmed = state.composerText.trim()
@@ -261,7 +264,9 @@ fun ComposerBar(
                     ),
                     cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
                     maxLines = 6,
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .focusRequester(focusRequester)
                 )
             }
 

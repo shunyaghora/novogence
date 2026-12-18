@@ -425,10 +425,9 @@ class ChatOrchestrator(
             if (showedOverlay) {
                 overlay?.hide()
             }
-        }
-
-        if (ranPhoneToolThisRun && currentCoroutineContext().isActive) {
-            overlay?.bringNovoBotToFront()
+            if (ranPhoneToolThisRun && currentCoroutineContext().isActive) {
+                overlay?.bringNovoBotToFront()
+            }
         }
 
         assistantMessage = assistantMessage.copy(isStreaming = false)

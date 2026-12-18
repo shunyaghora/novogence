@@ -95,6 +95,7 @@ data class AppUiState(
     val availableSkills: List<SkillDefinition> = emptyList(),
     val activeSkillIDs: Set<String> = emptySet(),
     val isGenerating: Boolean = false,
+    val returnToChatEventCount: Int = 0,
     val pendingApproval: PendingApprovalPrompt? = null,
     val showingSettings: Boolean = false,
     val settingsSelectedTab: SettingsTab = SettingsTab.CONNECTIONS,
@@ -848,6 +849,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             persistCurrentIfSaved()
             var assistantMessageID: String? = null
             var finalAssistantReply = ""
+            var ranPhoneTool = false
+            var wasCancelled = false
 
             try {
                 val finalMsg = orchestrator.runAssistantTurn(
@@ -857,6 +860,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                         val updated = when (event) {
                             is OrchestratorEvent.UpdateAssistantMessage -> event.message
                             is OrchestratorEvent.FinishedAssistantMessage -> event.message
+                        }
+                        if (!ranPhoneTool && updated.toolCalls.any { phoneUseExecutor.isPhoneUseTool(it.toolName) }) {
+                            ranPhoneTool = true
                         }
                         _uiState.update { cur ->
                             val existingId = assistantMessageID
@@ -887,7 +893,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                                 )
                             )
                         }
-                        if (useOverlay && overlay != null) {
+                        if (useOverlay) {
                             val title = if (request.serverName == "Phone-Use") {
                                 "Confirm Sensitive Phone Action?"
                             } else {
@@ -930,6 +936,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 )
                 finalAssistantReply = finalMsg.content.trim()
             } catch (e: CancellationException) {
+                wasCancelled = true
                 throw e
             } catch (e: Exception) {
                 val errText = ApiErrorFormatter.formatThrowable(e)
@@ -951,7 +958,17 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     )
                 }
             } finally {
-                _uiState.update { it.copy(isGenerating = false, pendingApproval = null) }
+                _uiState.update { cur ->
+                    cur.copy(
+                        isGenerating = false,
+                        pendingApproval = null,
+                        returnToChatEventCount = if (ranPhoneTool && !wasCancelled) {
+                            cur.returnToChatEventCount + 1
+                        } else {
+                            cur.returnToChatEventCount
+                        }
+                    )
+                }
                 generationJob = null
                 persistCurrentIfSaved()
                 if (!_uiState.value.currentConversation.isTemporary) {
