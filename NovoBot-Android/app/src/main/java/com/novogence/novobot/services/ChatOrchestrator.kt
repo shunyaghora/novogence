@@ -21,6 +21,7 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonPrimitive
 import java.util.UUID
 
@@ -44,6 +45,7 @@ data class ChatRunConfiguration(
     val generation: GenerationSettings,
     val phoneUseEnabled: Boolean,
     val phoneUseVisionScreenshots: Boolean = true,
+    val webSearchEnabled: Boolean = false,
     val mcpServerConfigs: List<MCPServerConfig>,
     val activeMCPServerIDs: Set<String>,
     val activeSkills: List<SkillDefinition> = emptyList()
@@ -58,8 +60,10 @@ private data class PartialToolCall(
 class ChatOrchestrator(
     private val openAIClient: OpenAIClient = OpenAIClient(),
     private val mcpManager: MCPManager = MCPManager(),
-    private val phoneUseExecutor: PhoneUseToolExecutor? = null
+    private val phoneUseExecutor: PhoneUseToolExecutor? = null,
+    private val searchService: DuckDuckGoSearchService = DuckDuckGoSearchService()
 ) {
+    private val json = kotlinx.serialization.json.Json { ignoreUnknownKeys = true }
     suspend fun runAssistantTurn(
         history: List<ChatMessage>,
         config: ChatRunConfiguration,
@@ -78,6 +82,9 @@ class ChatOrchestrator(
         onEvent(OrchestratorEvent.UpdateAssistantMessage(assistantMessage))
 
         val tools = mutableListOf<OpenAIToolSchema>()
+        if (config.webSearchEnabled) {
+            tools.addAll(DuckDuckGoSearchService.toolSchemas)
+        }
         val phoneUseActive = config.phoneUseEnabled && phoneUseExecutor != null
         if (phoneUseActive) {
             phoneUseExecutor?.resetSession()
@@ -211,6 +218,54 @@ class ChatOrchestrator(
                         retryBudget -= 1
                         useTools = false
                         shouldRetry = true
+                        if (config.webSearchEnabled && config.generation.preFetchWebSearchFallback) {
+                            val latestPrompt = history.lastOrNull { it.role == MessageRole.user }?.content?.trim().orEmpty()
+                            if (latestPrompt.isNotEmpty()) {
+                                val callID = "fallback_web_search_${UUID.randomUUID().toString().take(8)}"
+                                val query = latestPrompt.take(240)
+                                val argsJSON = buildJsonObject { put("query", JsonPrimitive(query)) }.toString()
+                                var record = ToolCallRecord(
+                                    id = callID,
+                                    toolName = DuckDuckGoSearchService.SEARCH_TOOL_NAME,
+                                    displayName = "web_search (auto-fallback)",
+                                    source = "DuckDuckGo",
+                                    argumentsJSON = argsJSON,
+                                    status = ToolCallStatus.running
+                                )
+                                assistantMessage = assistantMessage.copy(toolCalls = assistantMessage.toolCalls + record)
+                                onEvent(OrchestratorEvent.UpdateAssistantMessage(assistantMessage))
+                                val start = System.currentTimeMillis()
+                                try {
+                                    val results = searchService.search(query, maxResults = 5)
+                                    val formatted = searchService.formatSearchResults(results, query)
+                                    record = record.copy(
+                                        output = formatted,
+                                        status = ToolCallStatus.completed,
+                                        durationMs = (System.currentTimeMillis() - start).toInt()
+                                    )
+                                    val webContext = "Use the following up-to-date DuckDuckGo web search results to answer accurately and cite URLs when helpful:\n\n$formatted"
+                                    val mergedExtra = listOfNotNull(combinedExtra, webContext).joinToString("\n\n")
+                                    val rebuilt = OpenAIClient.buildAPIMessages(
+                                        messages = history,
+                                        systemPrompt = config.generation.systemPrompt,
+                                        extraSystemContext = mergedExtra
+                                    )
+                                    apiMessages.clear()
+                                    apiMessages.addAll(rebuilt)
+                                } catch (searchErr: Exception) {
+                                    record = record.copy(
+                                        output = "Web search failed: ${searchErr.localizedMessage ?: searchErr.message}",
+                                        isError = true,
+                                        status = ToolCallStatus.failed,
+                                        durationMs = (System.currentTimeMillis() - start).toInt()
+                                    )
+                                }
+                                assistantMessage = assistantMessage.copy(
+                                    toolCalls = assistantMessage.toolCalls.map { if (it.id == callID) record else it }
+                                )
+                                onEvent(OrchestratorEvent.UpdateAssistantMessage(assistantMessage))
+                            }
+                        }
                     } else {
                         throw err
                     }
@@ -443,6 +498,12 @@ class ChatOrchestrator(
     )
 
     private suspend fun describeTool(name: String, argsJSON: String, mcpConfigs: List<MCPServerConfig>): ToolMeta {
+        if (name == DuckDuckGoSearchService.SEARCH_TOOL_NAME) {
+            return ToolMeta("Web Search", "DuckDuckGo", false)
+        }
+        if (name == DuckDuckGoSearchService.FETCH_TOOL_NAME) {
+            return ToolMeta("Fetch Webpage", "DuckDuckGo", false)
+        }
         if (phoneUseExecutor?.isPhoneUseTool(name) == true) {
             val riskReason = phoneUseExecutor.checkRisk(name, argsJSON)
             return ToolMeta(
@@ -466,6 +527,31 @@ class ChatOrchestrator(
         withVision: Boolean,
         onOverlayStatus: (String) -> Unit
     ): Triple<String, Boolean, String?> {
+        if (name == DuckDuckGoSearchService.SEARCH_TOOL_NAME || name == DuckDuckGoSearchService.FETCH_TOOL_NAME) {
+            val parsed = try {
+                json.parseToJsonElement(argumentsJSON) as? JsonObject
+            } catch (_: Exception) {
+                null
+            } ?: buildJsonObject { }
+            return if (name == DuckDuckGoSearchService.SEARCH_TOOL_NAME) {
+                val query = parsed["query"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                val maxResults = parsed["max_results"]?.jsonPrimitive?.intOrNull ?: 5
+                try {
+                    val results = searchService.search(query, maxResults)
+                    Triple(searchService.formatSearchResults(results, query), false, null)
+                } catch (e: Exception) {
+                    Triple("DuckDuckGo search error: ${e.localizedMessage ?: e.message}", true, null)
+                }
+            } else {
+                val url = parsed["url"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                val maxChars = parsed["max_chars"]?.jsonPrimitive?.intOrNull ?: 8000
+                try {
+                    Triple(searchService.fetchWebpage(url, maxChars), false, null)
+                } catch (e: Exception) {
+                    Triple("Webpage fetch error: ${e.localizedMessage ?: e.message}", true, null)
+                }
+            }
+        }
         if (phoneUseExecutor?.isPhoneUseTool(name) == true) {
             val res = phoneUseExecutor.execute(
                 name = name,

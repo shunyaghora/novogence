@@ -134,7 +134,8 @@ fun ChatTopBar(
             },
             actions = {
                 // Active tools button with badge
-                val activeCount = (if (state.phoneUseEnabled) 1 else 0) +
+                val activeCount = (if (state.webSearchEnabled) 1 else 0) +
+                    (if (state.phoneUseEnabled) 1 else 0) +
                     state.activeMCPToolCount + state.activeSkills.size
                 Box {
                     IconButton(onClick = onOpenTools) {

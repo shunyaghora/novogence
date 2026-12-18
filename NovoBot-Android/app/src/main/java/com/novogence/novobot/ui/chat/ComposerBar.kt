@@ -30,6 +30,7 @@ import androidx.compose.material.icons.filled.Extension
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.PhotoLibrary
+import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.Smartphone
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material3.CircularProgressIndicator
@@ -300,6 +301,15 @@ fun ComposerBar(
                         active = false,
                         activeColor = MaterialTheme.colorScheme.primary,
                         onClick = onPickPhotos
+                    )
+
+                    // DuckDuckGo Web Search Toggle
+                    ComposerPill(
+                        icon = Icons.Default.Public,
+                        label = "Web",
+                        active = state.webSearchEnabled,
+                        activeColor = MaterialTheme.colorScheme.primary,
+                        onClick = { viewModel.toggleWebSearch() }
                     )
 
                     // Automated Phone-Use Toggle

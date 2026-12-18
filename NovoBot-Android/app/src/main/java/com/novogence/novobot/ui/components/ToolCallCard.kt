@@ -25,6 +25,7 @@ import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Extension
 import androidx.compose.material.icons.filled.PanTool
+import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.Smartphone
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
@@ -106,9 +107,17 @@ fun ToolCallCard(
             }
 
             Icon(
-                imageVector = if (record.source == "Phone-Use") Icons.Default.Smartphone else Icons.Default.Extension,
+                imageVector = when (record.source) {
+                    "DuckDuckGo" -> Icons.Default.Public
+                    "Phone-Use", "Automation" -> Icons.Default.Smartphone
+                    else -> Icons.Default.Extension
+                },
                 contentDescription = null,
-                tint = if (record.source == "Phone-Use") MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.tertiary,
+                tint = when (record.source) {
+                    "DuckDuckGo", "Phone-Use" -> MaterialTheme.colorScheme.primary
+                    "Automation" -> Color(0xFFD97706)
+                    else -> MaterialTheme.colorScheme.tertiary
+                },
                 modifier = Modifier.size(15.dp)
             )
 

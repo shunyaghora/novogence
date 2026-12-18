@@ -25,6 +25,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.Bookmark
@@ -33,6 +34,9 @@ import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Public
+import androidx.compose.material.icons.filled.Remove
+import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.RadioButtonUnchecked
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
@@ -352,6 +356,29 @@ fun ToolsQuickBottomSheet(
                 text = "Tools for This Chat",
                 style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold)
             )
+
+            // DuckDuckGo Web Search Toggle
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Icon(Icons.Default.Public, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("DuckDuckGo Web Search", style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium))
+                    Text(
+                        "Local search + webpage reader (no API key)",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Switch(
+                    checked = state.webSearchEnabled,
+                    onCheckedChange = { viewModel.setWebSearchEnabled(it) }
+                )
+            }
+
+            HorizontalDivider()
 
             // Automated Phone-Use Toggle
             Row(
@@ -761,6 +788,7 @@ fun AutomationsBottomSheet(
 ) {
     var renamingItem by remember { mutableStateOf<SavedAutomation?>(null) }
     var renameDraft by remember { mutableStateOf("") }
+    var schedulingItem by remember { mutableStateOf<SavedAutomation?>(null) }
 
     ModalBottomSheet(onDismissRequest = onDismiss) {
         Column(
@@ -813,10 +841,14 @@ fun AutomationsBottomSheet(
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
+                            val schedLabel = auto.scheduleLabel
                             Text(
-                                text = "${auto.steps.size} step${if (auto.steps.size == 1) "" else "s"}",
+                                text = buildString {
+                                    append("${auto.steps.size} step${if (auto.steps.size == 1) "" else "s"}")
+                                    if (schedLabel != null) append(" · $schedLabel")
+                                },
                                 style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                color = if (schedLabel != null) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
                         Button(
@@ -840,6 +872,14 @@ fun AutomationsBottomSheet(
                                 expanded = menuOpen,
                                 onDismissRequest = { menuOpen = false }
                             ) {
+                                DropdownMenuItem(
+                                    text = { Text("Schedule") },
+                                    leadingIcon = { Icon(Icons.Default.Schedule, contentDescription = null) },
+                                    onClick = {
+                                        menuOpen = false
+                                        schedulingItem = auto
+                                    }
+                                )
                                 DropdownMenuItem(
                                     text = { Text("Rename") },
                                     leadingIcon = { Icon(Icons.Default.Edit, contentDescription = null) },
@@ -897,4 +937,120 @@ fun AutomationsBottomSheet(
             }
         )
     }
+
+    schedulingItem?.let { target ->
+        ScheduleAutomationDialog(
+            automation = target,
+            onSave = { enabled, hour, minute, repeatDaily ->
+                viewModel.scheduleAutomation(target.id, enabled, hour, minute, repeatDaily)
+                schedulingItem = null
+            },
+            onDismiss = { schedulingItem = null }
+        )
+    }
+}
+
+@Composable
+private fun ScheduleAutomationDialog(
+    automation: SavedAutomation,
+    onSave: (enabled: Boolean, hour: Int, minute: Int, repeatDaily: Boolean) -> Unit,
+    onDismiss: () -> Unit
+) {
+    var enabled by remember(automation.id) { mutableStateOf(true) }
+    var hour by remember(automation.id) { mutableStateOf(automation.scheduleHour.coerceIn(0, 23)) }
+    var minute by remember(automation.id) { mutableStateOf(automation.scheduleMinute.coerceIn(0, 59)) }
+    var repeatDaily by remember(automation.id) { mutableStateOf(automation.scheduleRepeatDaily) }
+
+    BottomAlertDialog(
+        onDismissRequest = onDismiss,
+        icon = { Icon(Icons.Default.Schedule, contentDescription = null, tint = MaterialTheme.colorScheme.primary) },
+        title = { Text("Schedule Automation") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text(
+                    text = automation.name,
+                    style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("Enable Schedule", style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
+                    Switch(checked = enabled, onCheckedChange = { enabled = it })
+                }
+
+                if (enabled) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            horizontalAlignment = Alignment.CenterHorizontally
+                        ) {
+                            Text("Hour (0–23)", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                IconButton(onClick = { hour = (hour + 23) % 24 }) {
+                                    Icon(Icons.Default.Remove, contentDescription = "Decrease hour")
+                                }
+                                Text(
+                                    text = String.format("%02d", hour),
+                                    style = MaterialTheme.typography.titleLarge.copy(fontFamily = FontFamily.Monospace)
+                                )
+                                IconButton(onClick = { hour = (hour + 1) % 24 }) {
+                                    Icon(Icons.Default.Add, contentDescription = "Increase hour")
+                                }
+                            }
+                        }
+
+                        Text(":", style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold))
+
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            horizontalAlignment = Alignment.CenterHorizontally
+                        ) {
+                            Text("Minute", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                IconButton(onClick = { minute = (minute + 55) % 60 }) {
+                                    Icon(Icons.Default.Remove, contentDescription = "Decrease minute")
+                                }
+                                Text(
+                                    text = String.format("%02d", minute),
+                                    style = MaterialTheme.typography.titleLarge.copy(fontFamily = FontFamily.Monospace)
+                                )
+                                IconButton(onClick = { minute = (minute + 5) % 60 }) {
+                                    Icon(Icons.Default.Add, contentDescription = "Increase minute")
+                                }
+                            }
+                        }
+                    }
+
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FilterChip(
+                            selected = repeatDaily,
+                            onClick = { repeatDaily = true },
+                            label = { Text("Daily") }
+                        )
+                        FilterChip(
+                            selected = !repeatDaily,
+                            onClick = { repeatDaily = false },
+                            label = { Text("One-time") }
+                        )
+                    }
+                }
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Cancel") }
+        },
+        confirmButton = {
+            Button(onClick = { onSave(enabled, hour, minute, repeatDaily) }) {
+                Text(if (enabled) "Save Schedule" else "Clear Schedule")
+            }
+        }
+    )
 }

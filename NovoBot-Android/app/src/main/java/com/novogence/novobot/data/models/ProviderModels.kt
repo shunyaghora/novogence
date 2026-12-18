@@ -89,6 +89,7 @@ data class GenerationSettings(
     val maxDocumentCharacters: Int = 60_000,
     val enableImageOCR: Boolean = false,
     val enableScannedPDFOCR: Boolean = true,
+    val preFetchWebSearchFallback: Boolean = true,
     val reasoningLevel: ReasoningLevel = ReasoningLevel.AUTO
 )
 
@@ -102,6 +103,7 @@ data class AppConfig(
     val phoneUseEnabledByDefault: Boolean = true,
     val phoneUseVisionScreenshots: Boolean = true,
     val scrollDistanceFraction: Float = 0.6f,
+    val webSearchEnabledByDefault: Boolean = false,
     val useKeystoreForSecrets: Boolean = true,
     val additionalSkillTreeUris: List<String> = emptyList(),
     val defaultEnabledSkillIDs: Set<String> = emptySet()

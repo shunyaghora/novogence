@@ -99,7 +99,8 @@ import java.io.File
 fun ChatScreen(
     viewModel: AppViewModel,
     state: AppUiState,
-    assistLaunchTrigger: Int = 0
+    assistLaunchTrigger: Int = 0,
+    scheduledAutomationTrigger: Pair<Long, String>? = null
 ) {
     val context = LocalContext.current
     val keyboardController = LocalSoftwareKeyboardController.current
@@ -148,6 +149,11 @@ fun ChatScreen(
         if (assistLaunchTrigger > 0) {
             runWithMicPermission { viewModel.startHandsFreeMode() }
         }
+    }
+
+    LaunchedEffect(scheduledAutomationTrigger?.first) {
+        val autoId = scheduledAutomationTrigger?.second ?: return@LaunchedEffect
+        viewModel.runSavedAutomationById(autoId)
     }
 
     // Detect when streaming finishes (normal chat or phone-use) or returning from automation.

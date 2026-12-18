@@ -8,6 +8,7 @@ import com.novogence.novobot.data.models.MCPServerConfig
 import com.novogence.novobot.data.models.MCPTransportType
 import com.novogence.novobot.data.models.MessageRole
 import com.novogence.novobot.data.models.SkillDefinition
+import com.novogence.novobot.automation.AutomationScheduler
 import com.novogence.novobot.data.models.GenerationSettings
 import com.novogence.novobot.data.models.ReasoningLevel
 import com.novogence.novobot.data.models.SavedAutomation
@@ -18,6 +19,7 @@ import com.novogence.novobot.phoneuse.service.OpenUriPolicy
 import com.novogence.novobot.phoneuse.service.ScrollConfig
 import com.novogence.novobot.services.ApiErrorFormatter
 import com.novogence.novobot.services.ChatOrchestrator
+import com.novogence.novobot.services.DuckDuckGoSearchService
 import com.novogence.novobot.services.OpenAIClient
 import com.novogence.novobot.services.OpenAISSEParser
 import com.novogence.novobot.services.SkillManager
@@ -170,6 +172,15 @@ class NovoBotUnitTests {
         assertEquals("Open Settings", decoded.name)
         assertEquals(1, decoded.steps.size)
         assertEquals("open_uri", decoded.steps[0].toolName)
+
+        // AutomationScheduler next trigger is always strictly in the future
+        val now = System.currentTimeMillis()
+        val nextTrigger = AutomationScheduler.computeNextTriggerEpochMs(hour = 9, minute = 30, nowEpochMs = now)
+        assertTrue(nextTrigger > now)
+
+        // DuckDuckGo URL unwrap
+        val unwrapped = DuckDuckGoSearchService.unwrapDuckDuckGoURL("//duckduckgo.com/l/?uddg=https%3A%2F%2Fnovogence.com&rut=abc")
+        assertEquals("https://novogence.com", unwrapped)
     }
 
     @Test

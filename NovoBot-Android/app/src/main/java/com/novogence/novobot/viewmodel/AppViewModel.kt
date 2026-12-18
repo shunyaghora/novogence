@@ -5,6 +5,7 @@ import android.content.Intent
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.novogence.novobot.automation.AutomationScheduler
 import com.novogence.novobot.data.models.APIProviderConfig
 import com.novogence.novobot.data.models.AppConfig
 import com.novogence.novobot.data.models.ChatAttachment
@@ -90,6 +91,7 @@ data class AppUiState(
     val composerText: String = "",
     val pendingAttachments: List<ChatAttachment> = emptyList(),
     val isProcessingAttachment: Boolean = false,
+    val webSearchEnabled: Boolean = false,
     val phoneUseEnabled: Boolean = true,
     val accessibilityConnected: Boolean = false,
     val handsFreePhase: HandsFreePhase = HandsFreePhase.OFF,
@@ -225,6 +227,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 apiKeys = keys,
                 selectedProviderID = defaultProviderID,
                 selectedModelID = defaultModelID,
+                webSearchEnabled = loaded.webSearchEnabledByDefault,
                 phoneUseEnabled = loaded.phoneUseEnabledByDefault,
                 activeMCPServerIDs = enabledMCP
             )
@@ -586,6 +589,14 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { it.copy(composerText = text) }
     }
 
+    fun toggleWebSearch() {
+        _uiState.update { it.copy(webSearchEnabled = !it.webSearchEnabled) }
+    }
+
+    fun setWebSearchEnabled(enabled: Boolean) {
+        _uiState.update { it.copy(webSearchEnabled = enabled) }
+    }
+
     fun togglePhoneUse() {
         _uiState.update { it.copy(phoneUseEnabled = !it.phoneUseEnabled) }
     }
@@ -846,6 +857,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             generation = state.config.generation,
             phoneUseEnabled = state.phoneUseEnabled,
             phoneUseVisionScreenshots = state.config.phoneUseVisionScreenshots,
+            webSearchEnabled = state.webSearchEnabled,
             mcpServerConfigs = state.config.mcpServers,
             activeMCPServerIDs = state.activeMCPServerIDs,
             activeSkills = skillsForTurn
@@ -1249,12 +1261,67 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun deleteAutomation(id: String) {
+        AutomationScheduler.cancel(appContext, id)
         viewModelScope.launch {
             val updated = _uiState.value.savedAutomations.filterNot { it.id == id }
             _uiState.update { it.copy(savedAutomations = updated) }
             runCatching { automationStore.saveAll(updated) }
                 .onSuccess { showToast("Deleted automation") }
                 .onFailure { setError("Delete failed: ${it.localizedMessage ?: it.message}") }
+        }
+    }
+
+    fun scheduleAutomation(
+        id: String,
+        enabled: Boolean,
+        hour: Int,
+        minute: Int,
+        repeatDaily: Boolean
+    ) {
+        viewModelScope.launch {
+            val now = System.currentTimeMillis()
+            val updated = _uiState.value.savedAutomations.map { item ->
+                if (item.id != id) {
+                    item
+                } else {
+                    val draft = item.copy(
+                        scheduleEnabled = enabled,
+                        scheduleHour = hour.coerceIn(0, 23),
+                        scheduleMinute = minute.coerceIn(0, 59),
+                        scheduleRepeatDaily = repeatDaily,
+                        updatedAtEpochMs = now
+                    )
+                    val nextRun = if (enabled) {
+                        AutomationScheduler.schedule(appContext, draft)
+                    } else {
+                        AutomationScheduler.cancel(appContext, draft.id)
+                        null
+                    }
+                    draft.copy(nextRunEpochMs = nextRun)
+                }
+            }.sortedByDescending { it.updatedAtEpochMs }
+            _uiState.update { it.copy(savedAutomations = updated) }
+            runCatching { automationStore.saveAll(updated) }
+                .onSuccess {
+                    val target = updated.firstOrNull { it.id == id }
+                    val msg = target?.scheduleLabel?.let { "Scheduled: $it" } ?: "Schedule cleared"
+                    showToast(msg)
+                }
+                .onFailure { setError("Failed to save schedule: ${it.localizedMessage ?: it.message}") }
+        }
+    }
+
+    fun runSavedAutomationById(id: String) {
+        viewModelScope.launch {
+            val existing = _uiState.value.savedAutomations.firstOrNull { it.id == id }
+                ?: automationStore.loadAll().also { list ->
+                    _uiState.update { it.copy(savedAutomations = list) }
+                }.firstOrNull { it.id == id }
+            if (existing != null) {
+                runSavedAutomation(existing)
+            } else {
+                showToast("Scheduled automation not found")
+            }
         }
     }
 

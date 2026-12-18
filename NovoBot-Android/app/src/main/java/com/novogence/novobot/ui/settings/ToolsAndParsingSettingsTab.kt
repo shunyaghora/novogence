@@ -14,6 +14,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Description
+import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.Remove
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material3.HorizontalDivider
@@ -49,6 +50,40 @@ fun ToolsAndParsingSettingsTab(
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
+        // DuckDuckGo Local Web Search
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Icon(Icons.Default.Public, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                Text(
+                    text = "DuckDuckGo Local Web Search",
+                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold)
+                )
+            }
+
+            SettingSwitchRow(
+                title = "Enable DuckDuckGo Web Search by default on new chats",
+                checked = state.config.webSearchEnabledByDefault,
+                onCheckedChange = { checked ->
+                    viewModel.setWebSearchEnabled(checked)
+                    viewModel.updateConfig { it.copy(webSearchEnabledByDefault = checked) }
+                }
+            )
+
+            SettingSwitchRow(
+                title = "Auto-fallback for models without native tool calling",
+                subtitle = "If a model rejects OpenAI function-calling tools, NovoBot searches DuckDuckGo locally and injects results into the prompt context.",
+                checked = gen.preFetchWebSearchFallback,
+                onCheckedChange = { checked ->
+                    viewModel.updateConfig { it.copy(generation = it.generation.copy(preFetchWebSearchFallback = checked)) }
+                }
+            )
+        }
+
+        HorizontalDivider()
+
         // Local Document & Image Parsing
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Row(
