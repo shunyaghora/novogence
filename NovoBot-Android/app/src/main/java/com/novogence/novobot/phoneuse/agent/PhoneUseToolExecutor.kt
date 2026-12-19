@@ -78,6 +78,10 @@ class PhoneUseToolExecutor(
     private var triedIndexTapOnScreen = false
     private var triedCoordTapOnScreen = false
     private var lastAttemptedTargetDesc: String? = null
+    private var lastAttemptedPoint: Pair<Int, Int>? = null
+    private var lastAttemptedNode: UiNode? = null
+    private var lastAttemptedSelectorArgs: JsonObject? = null
+    private var lastAttemptedLong: Boolean = false
     private var consecutiveTapNoOps = 0
 
     fun resetSession() {
@@ -96,6 +100,10 @@ class PhoneUseToolExecutor(
         triedIndexTapOnScreen = false
         triedCoordTapOnScreen = false
         lastAttemptedTargetDesc = null
+        lastAttemptedPoint = null
+        lastAttemptedNode = null
+        lastAttemptedSelectorArgs = null
+        lastAttemptedLong = false
         consecutiveTapNoOps = 0
     }
 
@@ -482,8 +490,12 @@ class PhoneUseToolExecutor(
 
             targetDesc = describeElement(node, currentLive.fullLabels[liveIdx])
             lastAttemptedTargetDesc = targetDesc
+            lastAttemptedNode = node
+            lastAttemptedSelectorArgs = if (hasSelector) args else null
+            lastAttemptedLong = long
             val (tx, ty) = currentLive.tapPoint(liveIdx)
             attemptedPoint = tx to ty
+            lastAttemptedPoint = attemptedPoint
 
             if (!triedIndexTapOnScreen) {
                 // OpenPhoneUse pattern: click element via accessibility first; if it returns true,
@@ -513,6 +525,10 @@ class PhoneUseToolExecutor(
                 x!! to y!!
             }
             attemptedPoint = tx to ty
+            lastAttemptedPoint = attemptedPoint
+            lastAttemptedNode = null
+            lastAttemptedSelectorArgs = null
+            lastAttemptedLong = long
             if (triedCoordTapOnScreen) {
                 return executeManualFocusHandoff(
                     controller = controller,
@@ -1542,9 +1558,74 @@ class PhoneUseToolExecutor(
         withShot: Boolean,
         reasonPrefix: String? = null
     ): PhoneUseToolResult {
-        resetTapAttemptState()
+        val baselineScreen = lastScreen
+        val baselinePkg = baselineScreen?.packageName
+        val baselineLabels = normalizedLabelSet(baselineScreen)
+        val retryPoint = lastAttemptedPoint
+        val retrySelector = lastAttemptedSelectorArgs
+        val retryNode = lastAttemptedNode
+        val retryLong = lastAttemptedLong
         val overlay = NovoBotAccessibilityService.instance?.overlay
-        val promptMessage = "Could not activate $targetDescription automatically. Please tap or focus $targetDescription manually, then tap Resume."
+
+        // Retry up to 3 times automatically before interrupting the user with the manual focus dialog.
+        for (attempt in 1..MANUAL_FOCUS_RETRY_LIMIT) {
+            overlay?.updateStatus("Retrying $targetDescription ($attempt/$MANUAL_FOCUS_RETRY_LIMIT)...")
+            delay(400L * attempt)
+
+            val liveSnap = controller.snapshot()
+            val now = TreeCompressor.compress(liveSnap)
+            lastScreen = now
+            if (baselineScreen != null && !isSameScreenState(baselinePkg, baselineLabels, now.packageName, normalizedLabelSet(now))) {
+                resetTapAttemptState()
+                val fresh = captureAndFormatScreen(controller, withScreenshot = withShot, checkLogin = false)
+                return fresh.copy(
+                    output = "[Auto-retry $attempt/$MANUAL_FOCUS_RETRY_LIMIT: screen updated automatically for $targetDescription.]\n\n${fresh.output}"
+                )
+            }
+
+            val selectorIdx = retrySelector?.let { sel ->
+                findElementIndexBySelector(
+                    now,
+                    sel["target"]?.jsonPrimitive?.contentOrNull,
+                    sel["target_id"]?.jsonPrimitive?.contentOrNull,
+                    sel["target_class"]?.jsonPrimitive?.contentOrNull
+                )
+            }
+            val liveNode = selectorIdx?.let { now.elements[it] } ?: retryNode
+            val point = selectorIdx?.let { now.tapPoint(it) } ?: retryPoint
+
+            val dispatched = when {
+                attempt == 1 && liveNode != null -> {
+                    val clicked = runCatching { controller.click(liveNode, long = retryLong) }.getOrDefault(false)
+                    if (clicked) {
+                        true
+                    } else if (point != null) {
+                        if (retryLong) controller.longPress(point.first, point.second) else controller.tap(point.first, point.second)
+                    } else false
+                }
+                point != null -> {
+                    if (retryLong) controller.longPress(point.first, point.second) else controller.tap(point.first, point.second)
+                }
+                liveNode != null -> runCatching { controller.click(liveNode, long = retryLong) }.getOrDefault(false)
+                else -> false
+            }
+
+            if (dispatched) {
+                controller.settleAfterAction(now.text, SettleKind.ACTION)
+                val after = TreeCompressor.compress(controller.snapshot())
+                lastScreen = after
+                if (baselineScreen != null && !isSameScreenState(baselinePkg, baselineLabels, after.packageName, normalizedLabelSet(after))) {
+                    resetTapAttemptState()
+                    val fresh = captureAndFormatScreen(controller, withScreenshot = withShot, checkLogin = false)
+                    return fresh.copy(
+                        output = "[Auto-retry $attempt/$MANUAL_FOCUS_RETRY_LIMIT succeeded for $targetDescription.]\n\n${fresh.output}"
+                    )
+                }
+            }
+        }
+
+        resetTapAttemptState()
+        val promptMessage = "Could not activate $targetDescription automatically after $MANUAL_FOCUS_RETRY_LIMIT retries. Please tap or focus $targetDescription manually, then tap Resume."
         if (overlay == null) {
             return PhoneUseToolResult(
                 output = "${reasonPrefix?.let { "$it " }.orEmpty()}$promptMessage",
@@ -1552,33 +1633,43 @@ class PhoneUseToolExecutor(
             )
         }
 
-        val resumedDeferred = CompletableDeferred<Boolean>()
+        // Wait up to MANUAL_FOCUS_AUTO_RESUME_SECONDS; auto-resume cleanly if there is no user response.
+        val outcomeDeferred = CompletableDeferred<String>()
         val svc = NovoBotAccessibilityService.instance
         svc?.setOnDisconnectedListener {
-            resumedDeferred.complete(false)
+            outcomeDeferred.complete("stopped")
         }
         overlay.showLoginHandoffPrompt(
             title = "Manual Focus Needed — Automation Paused",
             message = promptMessage,
-            onResume = { resumedDeferred.complete(true) },
+            autoResumeAfterSeconds = MANUAL_FOCUS_AUTO_RESUME_SECONDS,
+            onAutoResume = { outcomeDeferred.complete("auto_resumed") },
+            onResume = { outcomeDeferred.complete("user_resumed") },
             onStop = {
                 overlay.onStopRequested?.invoke()
-                resumedDeferred.complete(false)
+                outcomeDeferred.complete("stopped")
             }
         )
-        val shouldResume = try {
-            resumedDeferred.await()
+        val outcome = try {
+            kotlinx.coroutines.withTimeoutOrNull((MANUAL_FOCUS_AUTO_RESUME_SECONDS + 2) * 1000L) {
+                outcomeDeferred.await()
+            } ?: "auto_resumed"
         } finally {
             svc?.setOnDisconnectedListener(null)
             overlay.hideLoginHandoffPrompt()
         }
-        if (!shouldResume) {
+        if (outcome == "stopped") {
             return PhoneUseToolResult("Automation stopped by user while waiting for manual focus on $targetDescription.", isError = true)
         }
         delay(300)
         val fresh = captureAndFormatScreen(controller, withScreenshot = withShot, checkLogin = false)
+        val note = if (outcome == "auto_resumed") {
+            "No response from user after ${MANUAL_FOCUS_AUTO_RESUME_SECONDS}s (following $MANUAL_FOCUS_RETRY_LIMIT automatic retries). Auto-resumed automation—re-check the fresh screen below and continue with an alternative approach (e.g. scroll, search, or another element)."
+        } else {
+            "User manually tapped/focused $targetDescription and tapped Resume. Continue executing the remaining steps on the fresh screen below."
+        }
         return fresh.copy(
-            output = "User manually tapped/focused $targetDescription and tapped Resume. Continue executing the remaining steps on the fresh screen below.\n\n${fresh.output}"
+            output = "$note\n\n${fresh.output}"
         )
     }
 
@@ -1672,6 +1763,8 @@ class PhoneUseToolExecutor(
     companion object {
         private const val MAX_MARKS = 120
         private const val NO_CHANGE_STREAK_LIMIT = 2
+        internal const val MANUAL_FOCUS_RETRY_LIMIT = 3
+        internal const val MANUAL_FOCUS_AUTO_RESUME_SECONDS = 15
         private val VALID_SCROLL_DIRECTIONS = setOf("down", "up", "right", "left")
 
         internal fun resolveScrollCollectDirection(raw: String?): String {

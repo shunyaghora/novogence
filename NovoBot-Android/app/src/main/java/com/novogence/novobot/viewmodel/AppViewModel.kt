@@ -744,7 +744,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     // MARK: - Sending & Tool Orchestration
 
-    fun sendMessage() {
+    fun sendMessage() = sendMessageInternal(responseFooter = null)
+
+    private fun sendMessageInternal(responseFooter: String?) {
         val state = _uiState.value
         val text = state.composerText.trim()
         if (text.isEmpty() && state.pendingAttachments.isEmpty()) return
@@ -794,7 +796,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             )
         }
 
-        startAssistantGeneration(provider, model, turnExtraSkill)
+        startAssistantGeneration(provider, model, turnExtraSkill, responseFooter)
     }
 
     fun regenerateLastResponse() {
@@ -845,7 +847,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     private fun startAssistantGeneration(
         provider: APIProviderConfig,
         modelID: String,
-        extraSkill: SkillDefinition? = null
+        extraSkill: SkillDefinition? = null,
+        responseFooter: String? = null
     ) {
         val state = _uiState.value
         val history = state.currentConversation.messages
@@ -888,9 +891,14 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     history = history,
                     config = runConfig,
                     onEvent = { event ->
-                        val updated = when (event) {
+                        val baseMsg = when (event) {
                             is OrchestratorEvent.UpdateAssistantMessage -> event.message
                             is OrchestratorEvent.FinishedAssistantMessage -> event.message
+                        }
+                        val updated = if (!responseFooter.isNullOrBlank()) {
+                            baseMsg.copy(content = appendFooterOnce(baseMsg.content, responseFooter))
+                        } else {
+                            baseMsg
                         }
                         if (!ranPhoneTool && updated.toolCalls.any { phoneUseExecutor.isPhoneUseTool(it.toolName) }) {
                             ranPhoneTool = true
@@ -1380,11 +1388,13 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
         if (automation.steps.isEmpty()) {
             if (automation.prompt.isNotBlank()) {
+                var usedSkills: List<SkillDefinition> = emptyList()
                 _uiState.update { cur ->
                     val nextSkillIDs = if (automation.hasSavedRunContext) {
                         val savedSet = automation.skillIDs.toSet()
                         cur.availableSkills.map { it.id }.filter { it in savedSet }.toSet()
                     } else cur.activeSkillIDs
+                    usedSkills = cur.availableSkills.filter { it.id in nextSkillIDs }
                     val nextWebSearch = if (automation.hasSavedRunContext) {
                         automation.webSearchEnabled
                     } else cur.webSearchEnabled
@@ -1400,10 +1410,19 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                         showingSettings = false
                     )
                 }
-                sendMessage()
+                sendMessageInternal(responseFooter = "_${formatSkillsUsedLine(usedSkills)}_")
             }
             return
         }
+
+        val initialState = _uiState.value
+        val savedSkillIDSet = automation.skillIDs.toSet()
+        val resolvedSkills = if (automation.hasSavedRunContext) {
+            initialState.availableSkills.filter { it.id in savedSkillIDSet }
+        } else {
+            initialState.activeSkills
+        }
+        val skillsFooter = "_${formatSkillsUsedLine(resolvedSkills)}_"
 
         val userMsg = ChatMessage(
             role = MessageRole.user,
@@ -1411,7 +1430,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         )
         var assistantMsg = ChatMessage(
             role = MessageRole.assistant,
-            content = "Running saved automation **${automation.name}** (${automation.steps.size} steps)...",
+            content = "Running saved automation **${automation.name}** (${automation.steps.size} steps)...\n\n$skillsFooter",
             toolCalls = emptyList(),
             isStreaming = true
         )
@@ -1589,12 +1608,6 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                             append("Fulfill the user's original request now based on the latest screen/output. Only call more phone-use tools if further steps are still needed.")
                         }
                     }
-                    val savedSkillIDSet = automation.skillIDs.toSet()
-                    val resolvedSkills = if (automation.hasSavedRunContext) {
-                        curState.availableSkills.filter { it.id in savedSkillIDSet }
-                    } else {
-                        curState.activeSkills
-                    }
                     val resolvedWebSearch = if (automation.hasSavedRunContext) {
                         automation.webSearchEnabled
                     } else {
@@ -1628,7 +1641,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                                 is OrchestratorEvent.FinishedAssistantMessage -> event.message
                             }
                             assistantMsg = assistantMsg.copy(
-                                content = updated.content,
+                                content = appendFooterOnce(updated.content, skillsFooter),
                                 reasoning = updated.reasoning,
                                 toolCalls = baseCalls + updated.toolCalls,
                                 modelID = updated.modelID,
@@ -1686,7 +1699,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     )
                     aiTurnSucceeded = !finalMsg.content.contains("Reached the maximum step limit")
                     assistantMsg = assistantMsg.copy(
-                        content = finalMsg.content,
+                        content = appendFooterOnce(finalMsg.content, skillsFooter),
                         reasoning = finalMsg.reasoning,
                         toolCalls = baseCalls + finalMsg.toolCalls,
                         isStreaming = false
@@ -1702,9 +1715,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 overlay?.hide()
                 if (!aiTurnRan) {
                     val summary = if (failedStepNote != null) {
-                        "Automation **${automation.name}** completed $completedCount/${automation.steps.size} steps.\n\n_${failedStepNote}_"
+                        "Automation **${automation.name}** completed $completedCount/${automation.steps.size} steps.\n\n_${failedStepNote}_\n\n$skillsFooter"
                     } else {
-                        "Automation **${automation.name}** finished ($completedCount/${automation.steps.size} steps completed)."
+                        "Automation **${automation.name}** finished ($completedCount/${automation.steps.size} steps completed).\n\n$skillsFooter"
                     }
                     assistantMsg = assistantMsg.copy(
                         content = summary,
@@ -1763,6 +1776,18 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     updatedAtEpochMs = System.currentTimeMillis()
                 )
             )
+        }
+    }
+
+    companion object {
+        internal fun formatSkillsUsedLine(skills: List<SkillDefinition>): String =
+            if (skills.isEmpty()) "Skills used: None"
+            else "Skills used: ${skills.joinToString(", ") { it.name }}"
+
+        internal fun appendFooterOnce(content: String, footer: String): String {
+            if (footer.isBlank()) return content
+            if (content.contains(footer)) return content
+            return if (content.isBlank()) footer else "$content\n\n$footer"
         }
     }
 }

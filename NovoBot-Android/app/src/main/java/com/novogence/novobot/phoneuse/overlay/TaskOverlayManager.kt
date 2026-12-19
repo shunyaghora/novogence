@@ -60,6 +60,7 @@ class TaskOverlayManager(private val service: NovoBotAccessibilityService) : Ove
 
     private var loginHandoffView: View? = null
     private var isLoginHandoffShowing = false
+    private var loginHandoffCountdownRunnable: Runnable? = null
 
     private val _paused = MutableStateFlow(false)
     val paused: StateFlow<Boolean> = _paused.asStateFlow()
@@ -245,16 +246,27 @@ class TaskOverlayManager(private val service: NovoBotAccessibilityService) : Ove
     fun showLoginHandoffPrompt(
         message: String = "Please complete login in the app, then tap Resume.",
         title: String = "Login Required — Automation Paused",
+        autoResumeAfterSeconds: Int? = null,
+        onAutoResume: (() -> Unit)? = null,
         onResume: () -> Unit,
         onStop: () -> Unit
     ) {
         val responded = AtomicBoolean(false)
-        fun complete(resume: Boolean) {
+        fun cancelCountdown() {
+            loginHandoffCountdownRunnable?.let { mainHandler.removeCallbacks(it) }
+            loginHandoffCountdownRunnable = null
+        }
+        fun complete(resume: Boolean, isAutoResume: Boolean = false) {
             if (responded.compareAndSet(false, true)) {
+                cancelCountdown()
                 hideLoginHandoffPrompt()
                 if (resume) {
-                    show("Resuming...")
-                    onResume()
+                    show(if (isAutoResume) "Auto-resuming..." else "Resuming...")
+                    if (isAutoResume && onAutoResume != null) {
+                        onAutoResume()
+                    } else {
+                        onResume()
+                    }
                 } else {
                     hide()
                     onStop()
@@ -280,11 +292,18 @@ class TaskOverlayManager(private val service: NovoBotAccessibilityService) : Ove
             }
             removeLoginHandoffImmediate()
 
-            val banner = buildLoginHandoffView(
+            val effectiveAutoResume = autoResumeAfterSeconds?.takeIf { it > 0 }
+            val displayMessage = if (effectiveAutoResume != null) {
+                "$message\nAuto-resuming in ${effectiveAutoResume}s if no response."
+            } else {
+                message
+            }
+            val (banner, resumeBtn) = buildLoginHandoffView(
                 title = title,
-                message = message,
-                onResume = { complete(true) },
-                onStop = { complete(false) }
+                message = displayMessage,
+                resumeLabel = if (effectiveAutoResume != null) "Resume (${effectiveAutoResume}s)" else "Resume",
+                onResume = { complete(resume = true, isAutoResume = false) },
+                onStop = { complete(resume = false, isAutoResume = false) }
             )
             val params = WindowManager.LayoutParams(
                 minOf(service.resources.displayMetrics.widthPixels - dp(28), dp(420)),
@@ -305,7 +324,26 @@ class TaskOverlayManager(private val service: NovoBotAccessibilityService) : Ove
                 loginHandoffView = banner
                 isLoginHandoffShowing = true
                 acquireWakeLock()
+
+                effectiveAutoResume?.let { startSeconds ->
+                    val tick = object : Runnable {
+                        var remaining = startSeconds
+                        override fun run() {
+                            if (responded.get() || !isLoginHandoffShowing) return
+                            remaining -= 1
+                            if (remaining <= 0) {
+                                complete(resume = true, isAutoResume = true)
+                            } else {
+                                resumeBtn.text = "Resume (${remaining}s)"
+                                mainHandler.postDelayed(this, 1000L)
+                            }
+                        }
+                    }
+                    loginHandoffCountdownRunnable = tick
+                    mainHandler.postDelayed(tick, 1000L)
+                }
             } catch (_: Exception) {
+                cancelCountdown()
                 loginHandoffView = null
                 isLoginHandoffShowing = false
                 onResume()
@@ -320,6 +358,8 @@ class TaskOverlayManager(private val service: NovoBotAccessibilityService) : Ove
     }
 
     private fun removeLoginHandoffImmediate() {
+        loginHandoffCountdownRunnable?.let { mainHandler.removeCallbacks(it) }
+        loginHandoffCountdownRunnable = null
         val v = loginHandoffView ?: return
         if (isLoginHandoffShowing) {
             try {
@@ -590,9 +630,10 @@ class TaskOverlayManager(private val service: NovoBotAccessibilityService) : Ove
     private fun buildLoginHandoffView(
         title: String = "Login Required — Automation Paused",
         message: String,
+        resumeLabel: String = "Resume",
         onResume: () -> Unit,
         onStop: () -> Unit
-    ): View {
+    ): Pair<View, TextView> {
         val card = LinearLayout(service).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(16), dp(12), dp(14), dp(12))
@@ -640,7 +681,7 @@ class TaskOverlayManager(private val service: NovoBotAccessibilityService) : Ove
             text = message
             setTextColor(Color.parseColor("#FFE2E8F0"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            maxLines = 3
+            maxLines = 5
             ellipsize = TextUtils.TruncateAt.END
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
@@ -679,8 +720,8 @@ class TaskOverlayManager(private val service: NovoBotAccessibilityService) : Ove
             setOnClickListener { onStop() }
         })
 
-        buttons.addView(TextView(service).apply {
-            text = "Resume"
+        val resumeBtn = TextView(service).apply {
+            text = resumeLabel
             setTextColor(Color.WHITE)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             typeface = Typeface.DEFAULT_BOLD
@@ -691,10 +732,11 @@ class TaskOverlayManager(private val service: NovoBotAccessibilityService) : Ove
                 setColor(Color.parseColor("#FF16A34A"))
             }
             setOnClickListener { onResume() }
-        })
+        }
+        buttons.addView(resumeBtn)
 
         card.addView(buttons)
-        return card
+        return card to resumeBtn
     }
 
     private fun buildHudView(): View {

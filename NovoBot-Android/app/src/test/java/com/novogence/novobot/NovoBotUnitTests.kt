@@ -588,4 +588,26 @@ class NovoBotUnitTests {
         assertTrue(dirDesc.contains("BELOW"))
         assertTrue(dirDesc.contains("NOT finger swipe direction"))
     }
+
+    @Test
+    fun skillsUsedFooterAndManualFocusRetryConstants() {
+        assertEquals(3, com.novogence.novobot.phoneuse.agent.PhoneUseToolExecutor.MANUAL_FOCUS_RETRY_LIMIT)
+        assertEquals(15, com.novogence.novobot.phoneuse.agent.PhoneUseToolExecutor.MANUAL_FOCUS_AUTO_RESUME_SECONDS)
+
+        assertEquals(
+            "Skills used: None",
+            com.novogence.novobot.viewmodel.AppViewModel.formatSkillsUsedLine(emptyList())
+        )
+        val s1 = SkillDefinition(id = "1", slug = "shop", name = "Shopping", description = "Shop", instructions = "Compare prices", filePath = "/shop.md", isManaged = true)
+        val s2 = SkillDefinition(id = "2", slug = "sum", name = "Summarizer", description = "Sum", instructions = "Be brief", filePath = "/sum.md", isManaged = true)
+        assertEquals(
+            "Skills used: Shopping, Summarizer",
+            com.novogence.novobot.viewmodel.AppViewModel.formatSkillsUsedLine(listOf(s1, s2))
+        )
+
+        val footer = "_Skills used: Shopping_"
+        assertEquals(footer, com.novogence.novobot.viewmodel.AppViewModel.appendFooterOnce("", footer))
+        assertEquals("Done.\n\n$footer", com.novogence.novobot.viewmodel.AppViewModel.appendFooterOnce("Done.", footer))
+        assertEquals("Done.\n\n$footer", com.novogence.novobot.viewmodel.AppViewModel.appendFooterOnce("Done.\n\n$footer", footer))
+    }
 }
