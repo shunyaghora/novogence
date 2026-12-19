@@ -644,4 +644,16 @@ class NovoBotUnitTests {
         assertEquals("bottom", ScrollContainerDetector.boundaryLabel("down"))
         assertEquals("top", ScrollContainerDetector.boundaryLabel("up"))
     }
+
+    @Test
+    fun appConfigManualFocusDialogDefaultsFalseAndRoundTrips() {
+        val json = kotlinx.serialization.json.Json { ignoreUnknownKeys = true; encodeDefaults = true }
+        val legacy = json.decodeFromString(com.novogence.novobot.data.models.AppConfig.serializer(), "{}")
+        assertEquals(false, legacy.manualFocusDialogEnabled)
+
+        val enabled = legacy.copy(manualFocusDialogEnabled = true)
+        val encoded = json.encodeToString(com.novogence.novobot.data.models.AppConfig.serializer(), enabled)
+        val decoded = json.decodeFromString(com.novogence.novobot.data.models.AppConfig.serializer(), encoded)
+        assertEquals(true, decoded.manualFocusDialogEnabled)
+    }
 }

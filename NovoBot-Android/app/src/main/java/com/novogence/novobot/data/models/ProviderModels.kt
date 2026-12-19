@@ -102,6 +102,7 @@ data class AppConfig(
     val mcpServers: List<MCPServerConfig> = emptyList(),
     val phoneUseEnabledByDefault: Boolean = true,
     val phoneUseVisionScreenshots: Boolean = true,
+    val manualFocusDialogEnabled: Boolean = false,
     val scrollDistanceFraction: Float = 0.6f,
     val webSearchEnabledByDefault: Boolean = false,
     val doubleTapNewChatEnabled: Boolean = true,

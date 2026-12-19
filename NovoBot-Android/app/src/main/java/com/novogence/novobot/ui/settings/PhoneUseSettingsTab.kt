@@ -336,6 +336,29 @@ fun PhoneUseSettingsTab(
                 )
             }
 
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Show Manual Focus dialog when taps stall",
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+                    Text(
+                        text = "Off by default (matches OpenPhoneUse). When off, NovoBot retries 3 times and then asks the model to switch approaches instead of pausing. Login prompts stay enabled.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Switch(
+                    checked = state.config.manualFocusDialogEnabled,
+                    onCheckedChange = { checked ->
+                        viewModel.updateConfig { it.copy(manualFocusDialogEnabled = checked) }
+                    }
+                )
+            }
+
             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),

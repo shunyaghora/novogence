@@ -30,6 +30,7 @@ import com.novogence.novobot.data.storage.ConfigStore
 import com.novogence.novobot.data.storage.DatabaseManager
 import com.novogence.novobot.data.storage.SecretStore
 import com.novogence.novobot.phoneuse.agent.PhoneUseToolExecutor
+import com.novogence.novobot.phoneuse.service.ManualFocusConfig
 import com.novogence.novobot.phoneuse.service.NovoBotAccessibilityService
 import com.novogence.novobot.phoneuse.service.ScrollConfig
 import com.novogence.novobot.services.ApiErrorFormatter
@@ -215,6 +216,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         val loaded = configStore.load()
         secretStore.setUseKeystore(loaded.useKeystoreForSecrets)
         ScrollConfig.setFraction(loaded.scrollDistanceFraction)
+        ManualFocusConfig.enabled = loaded.manualFocusDialogEnabled
 
         val keys = mutableMapOf<String, String>()
         for (provider in loaded.providers) {
@@ -266,6 +268,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     fun updateConfig(transform: (AppConfig) -> AppConfig) {
         val updated = transform(_uiState.value.config).normalized()
         ScrollConfig.setFraction(updated.scrollDistanceFraction)
+        ManualFocusConfig.enabled = updated.manualFocusDialogEnabled
         _uiState.update { it.copy(config = updated) }
         viewModelScope.launch {
             try {

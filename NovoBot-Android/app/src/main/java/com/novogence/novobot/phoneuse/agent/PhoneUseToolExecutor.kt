@@ -18,6 +18,7 @@ import com.novogence.novobot.phoneuse.screen.TreeCompressor
 import com.novogence.novobot.phoneuse.screen.UiNode
 import com.novogence.novobot.phoneuse.service.DeviceController
 import com.novogence.novobot.phoneuse.service.GlobalAction
+import com.novogence.novobot.phoneuse.service.ManualFocusConfig
 import com.novogence.novobot.phoneuse.service.NovoBotAccessibilityService
 import com.novogence.novobot.phoneuse.service.ScreenMark
 import com.novogence.novobot.phoneuse.service.ServiceUnavailableException
@@ -1722,6 +1723,13 @@ class PhoneUseToolExecutor(
         }
 
         resetTapAttemptState()
+        if (!ManualFocusConfig.enabled) {
+            val fresh = captureAndFormatScreen(controller, withScreenshot = withShot, checkLogin = false)
+            return fresh.copy(
+                output = "OK (no visible change) after $MANUAL_FOCUS_RETRY_LIMIT automatic retries on $targetDescription. Manual focus dialog is disabled—do NOT repeat the same tap; switch approaches (scroll, search bar, menu, deep link, or a different element).\n\n${fresh.output}",
+                isError = false
+            )
+        }
         val promptMessage = "Could not activate $targetDescription automatically after $MANUAL_FOCUS_RETRY_LIMIT retries. Please tap or focus $targetDescription manually, then tap Resume."
         if (overlay == null) {
             return PhoneUseToolResult(
