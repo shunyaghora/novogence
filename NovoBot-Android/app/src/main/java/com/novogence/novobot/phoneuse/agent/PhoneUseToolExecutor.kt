@@ -759,15 +759,18 @@ class PhoneUseToolExecutor(
 
         var currentScreen = TreeCompressor.compress(controller.snapshot())
         lastScreen = currentScreen
-        val initialContainerPair = if (explicitIdx != null) {
-            currentScreen.elements[explicitIdx]?.let { explicitIdx to it }
-        } else if (direction == "left" || direction == "right") {
-            ScrollContainerDetector.findTopHorizontalBars(currentScreen, maxTopFraction = 0.7f).firstOrNull()
-        } else {
-            ScrollContainerDetector.findPrimaryVerticalContainer(currentScreen)
-        }
-        val targetContainerIdx = initialContainerPair?.first
-        val targetContainerNode = initialContainerPair?.second
+        fun detectContainer(screen: CompressedScreen): Pair<Int, UiNode>? =
+            if (explicitIdx != null) {
+                screen.elements[explicitIdx]?.let { explicitIdx to it }
+            } else if (direction == "left" || direction == "right") {
+                ScrollContainerDetector.findTopHorizontalBars(screen, maxTopFraction = 0.7f).firstOrNull()
+            } else {
+                ScrollContainerDetector.findPrimaryVerticalContainer(screen)
+            }
+
+        var activeContainerPair = detectContainer(currentScreen)
+        var targetContainerIdx = activeContainerPair?.first
+        var targetContainerNode = activeContainerPair?.second
 
         taskMemory.recordVisitedScreen(currentScreen, targetContainerNode)
         taskMemory.extractAndRecordFromViewport(currentScreen, targetContainerNode)
@@ -776,6 +779,10 @@ class PhoneUseToolExecutor(
 
         var lastFp = ScrollContainerDetector.containerFingerprint(currentScreen, targetContainerNode)
         var scrollCount = 0
+        var semanticCount = 0
+        var gestureCount = 0
+        var preferGesture = false
+        var useScreenGesture = false
         var noChangeStreak = 0
         var stopReason = "max_scrolls reached"
         var foundTargetMatch: String? = null
@@ -792,11 +799,34 @@ class PhoneUseToolExecutor(
                 stopReason = "end-of-list footer detected"
                 break
             }
+            // Re-resolve the active container on each iteration so collapsing headers or
+            // recycled views never leave us scrolling a stale UiNode.
+            if (explicitIdx == null) {
+                activeContainerPair = detectContainer(currentScreen)
+                targetContainerIdx = activeContainerPair?.first
+                targetContainerNode = activeContainerPair?.second
+            }
+            val activeScope = if (useScreenGesture) null else targetContainerNode
             scrollCount += 1
             onStatusUpdate?.invoke("Collecting list $direction ($scrollCount/$maxScrolls, ${taskMemory.itemCount} items)...")
             val baseline = currentScreen.text
-            val scrolled = controller.scroll(targetContainerNode, direction)
-            if (!scrolled) {
+            var usedGestureThisStep = false
+            val dispatched = if (preferGesture) {
+                usedGestureThisStep = true
+                gestureCount += 1
+                controller.scrollGesture(activeScope, direction)
+            } else {
+                val okSemantic = controller.scroll(targetContainerNode, direction)
+                if (okSemantic) {
+                    semanticCount += 1
+                    true
+                } else {
+                    usedGestureThisStep = true
+                    gestureCount += 1
+                    controller.scrollGesture(activeScope, direction)
+                }
+            }
+            if (!dispatched) {
                 stopReason = "container cannot scroll further"
                 break
             }
@@ -804,14 +834,61 @@ class PhoneUseToolExecutor(
             // Short quiet pause for async pagination (e.g. infinite-scroll WebViews/RecyclerViews)
             delay(250)
 
-            val nextSnap = controller.snapshot()
+            var nextSnap = controller.snapshot()
             currentScreen = TreeCompressor.compress(nextSnap)
             lastScreen = currentScreen
-            taskMemory.noteScrollStep(direction)
-            taskMemory.recordVisitedScreen(currentScreen, targetContainerNode)
+            var newlyAdded = taskMemory.extractAndRecordFromViewport(currentScreen, activeScope)
+            var nextFp = ScrollContainerDetector.containerFingerprint(currentScreen, activeScope)
 
-            val newlyAdded = taskMemory.extractAndRecordFromViewport(currentScreen, targetContainerNode)
-            val nextFp = ScrollContainerDetector.containerFingerprint(currentScreen, targetContainerNode)
+            // If semantic ACTION_SCROLL_DOWN/FORWARD returned true without moving the viewport
+            // (common on WebViews, nested headers, or Compose lists), immediately retry with a
+            // direct bounded gesture swipe and switch to gesture mode for the rest of this pass.
+            if (!usedGestureThisStep && nextFp == lastFp && newlyAdded.isEmpty()) {
+                val fallbackNode = if (targetContainerNode?.scrollable == true) targetContainerNode else null
+                val beforeFallbackFp = ScrollContainerDetector.containerFingerprint(currentScreen, fallbackNode)
+                val fallbackOk = controller.scrollGesture(fallbackNode, direction)
+                if (fallbackOk) {
+                    gestureCount += 1
+                    controller.settleAfterAction(currentScreen.text, SettleKind.ACTION)
+                    delay(300)
+                    nextSnap = controller.snapshot()
+                    currentScreen = TreeCompressor.compress(nextSnap)
+                    lastScreen = currentScreen
+                    newlyAdded = taskMemory.extractAndRecordFromViewport(currentScreen, fallbackNode)
+                    val afterFallbackFp = ScrollContainerDetector.containerFingerprint(currentScreen, fallbackNode)
+                    nextFp = ScrollContainerDetector.containerFingerprint(currentScreen, activeScope)
+                    if (afterFallbackFp != beforeFallbackFp || newlyAdded.isNotEmpty()) {
+                        preferGesture = true
+                        if (fallbackNode == null) {
+                            useScreenGesture = true
+                            nextFp = afterFallbackFp
+                        }
+                    } else if (fallbackNode != null) {
+                        // Container-bounded swipe also failed to move (e.g. sticky/wrong wrapper);
+                        // retry once with a safe middle-screen swipe before counting as unchanged.
+                        val beforeScreenFp = ScrollContainerDetector.containerFingerprint(currentScreen, null)
+                        if (controller.scrollGesture(null, direction)) {
+                            gestureCount += 1
+                            controller.settleAfterAction(currentScreen.text, SettleKind.ACTION)
+                            delay(300)
+                            nextSnap = controller.snapshot()
+                            currentScreen = TreeCompressor.compress(nextSnap)
+                            lastScreen = currentScreen
+                            newlyAdded = taskMemory.extractAndRecordFromViewport(currentScreen, null)
+                            val afterScreenFp = ScrollContainerDetector.containerFingerprint(currentScreen, null)
+                            nextFp = ScrollContainerDetector.containerFingerprint(currentScreen, activeScope)
+                            if (afterScreenFp != beforeScreenFp || newlyAdded.isNotEmpty()) {
+                                preferGesture = true
+                                useScreenGesture = true
+                                nextFp = afterScreenFp
+                            }
+                        }
+                    }
+                }
+            }
+
+            taskMemory.noteScrollStep(direction)
+            taskMemory.recordVisitedScreen(currentScreen, if (useScreenGesture) null else targetContainerNode)
 
             if (findText != null) {
                 foundTargetMatch = currentScreen.fullLabels.values.firstOrNull {
@@ -837,7 +914,7 @@ class PhoneUseToolExecutor(
             lastFp = nextFp
         }
 
-        val endDiff = taskMemory.computeViewportDiff(currentScreen, targetContainerNode)
+        val endDiff = taskMemory.computeViewportDiff(currentScreen, if (useScreenGesture) null else targetContainerNode)
         var shotBase64: String? = null
         if (withShot && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             val marks = currentScreen.elements.entries
@@ -853,7 +930,7 @@ class PhoneUseToolExecutor(
         } ?: "screen"
         val collectedNew = taskMemory.itemCount - startingCount
         val output = buildString {
-            appendLine("scroll_and_collect finished: direction=$direction, container=$containerDesc, scrolls=$scrollCount, stop_reason=\"$stopReason\", new_items=$collectedNew, total_unique=${taskMemory.itemCount}")
+            appendLine("scroll_and_collect finished: direction=$direction, container=$containerDesc, scrolls=$scrollCount, semantic=$semanticCount, gesture=$gestureCount, stop_reason=\"$stopReason\", new_items=$collectedNew, total_unique=${taskMemory.itemCount}")
             if (direction == "up" && collectedNew == 0) {
                 appendLine("Note: direction='up' scrolls toward the TOP of the list. To collect items below, call scroll_and_collect with direction='down' (or omit direction).")
             }

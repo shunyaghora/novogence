@@ -489,7 +489,33 @@ class AccessibilityDeviceController : DeviceController {
         return swipeInside(0, 0, m.width(), m.height(), direction)
     }
 
-    private suspend fun swipeInside(l: Int, t: Int, r: Int, b: Int, direction: String): Boolean {
+    override suspend fun scrollGesture(node: UiNode?, direction: String, durationMs: Long): Boolean {
+        val s = service()
+        if (direction !in DIRECTIONS) return false
+        val d = displayBounds(s)
+        if (node != null) {
+            val b = node.bounds
+            val l = maxOf(b.left, 0)
+            val t = maxOf(b.top, 0)
+            val r = minOf(b.right, d.width())
+            val bt = minOf(b.bottom, d.height())
+            if (r > l && bt > t) {
+                return swipeInside(l, t, r, bt, direction, durationMs = durationMs)
+            }
+        }
+        val topSafe = (d.height() * 0.14f).toInt()
+        val bottomSafe = (d.height() * 0.88f).toInt()
+        return swipeInside(0, topSafe, d.width(), bottomSafe, direction, durationMs = durationMs)
+    }
+
+    private suspend fun swipeInside(
+        l: Int,
+        t: Int,
+        r: Int,
+        b: Int,
+        direction: String,
+        durationMs: Long = 350L
+    ): Boolean {
         val s = service()
         val e = edges(s)
         val safeL = maxOf(l, e.side)
@@ -507,10 +533,10 @@ class AccessibilityDeviceController : DeviceController {
         val dx = ((useR - useL) * halfSpan).toInt()
         val dy = ((useB - useT) * halfSpan).toInt()
         return when (direction) {
-            "down" -> swipe(cx, cy + dy, cx, cy - dy)
-            "up" -> swipe(cx, cy - dy, cx, cy + dy)
-            "right" -> swipe(cx + dx, cy, cx - dx, cy)
-            "left" -> swipe(cx - dx, cy, cx + dx, cy)
+            "down" -> swipe(cx, cy + dy, cx, cy - dy, durationMs = durationMs)
+            "up" -> swipe(cx, cy - dy, cx, cy + dy, durationMs = durationMs)
+            "right" -> swipe(cx + dx, cy, cx - dx, cy, durationMs = durationMs)
+            "left" -> swipe(cx - dx, cy, cx + dx, cy, durationMs = durationMs)
             else -> false
         }
     }

@@ -38,6 +38,7 @@ interface DeviceController {
     suspend fun setText(node: UiNode, text: String): Boolean
     suspend fun imeEnter(node: UiNode): Boolean
     suspend fun scroll(node: UiNode?, direction: String): Boolean
+    suspend fun scrollGesture(node: UiNode?, direction: String, durationMs: Long = 450L): Boolean = scroll(node, direction)
     suspend fun globalAction(action: GlobalAction): Boolean
     suspend fun launchApp(packageName: String, fresh: Boolean = false): Boolean
     suspend fun openUri(uri: String): Boolean
