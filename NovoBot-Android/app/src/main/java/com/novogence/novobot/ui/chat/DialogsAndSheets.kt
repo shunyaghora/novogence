@@ -762,10 +762,14 @@ fun AttachmentPreviewDialog(
 fun SaveAutomationDialog(
     suggestedName: String,
     stepCount: Int,
+    canGenerateTitle: Boolean,
+    onGenerateTitle: suspend () -> String,
     onSave: (String) -> Unit,
     onDismiss: () -> Unit
 ) {
     var name by remember(suggestedName) { mutableStateOf(suggestedName) }
+    var isGeneratingTitle by remember { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
 
     BottomAlertDialog(
         onDismissRequest = onDismiss,
@@ -785,6 +789,27 @@ fun SaveAutomationDialog(
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
+                OutlinedButton(
+                    onClick = {
+                        isGeneratingTitle = true
+                        scope.launch {
+                            name = onGenerateTitle()
+                            isGeneratingTitle = false
+                        }
+                    },
+                    enabled = !isGeneratingTitle && canGenerateTitle,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    if (isGeneratingTitle) {
+                        CircularProgressIndicator(strokeWidth = 2.dp, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("Generating title...")
+                    } else {
+                        Icon(Icons.Default.AutoAwesome, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Generate with AI")
+                    }
+                }
             }
         },
         dismissButton = {

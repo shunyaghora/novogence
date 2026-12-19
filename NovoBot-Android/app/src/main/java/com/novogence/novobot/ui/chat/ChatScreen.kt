@@ -426,6 +426,8 @@ fun ChatScreen(
         SaveAutomationDialog(
             suggestedName = viewModel.suggestedAutomationName(msg),
             stepCount = stepCount,
+            canGenerateTitle = state.selectedModelID.isNotBlank(),
+            onGenerateTitle = { viewModel.generateAITitleForAutomation(msg) },
             onSave = { name -> viewModel.saveAutomationFromMessage(name, msg) },
             onDismiss = { saveAutomationMessage = null }
         )

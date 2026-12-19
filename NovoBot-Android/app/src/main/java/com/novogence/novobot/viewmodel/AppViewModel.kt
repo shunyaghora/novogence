@@ -1215,6 +1215,44 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    suspend fun generateAITitleForAutomation(message: ChatMessage): String {
+        val state = _uiState.value
+        val fallback = suggestedAutomationName(message)
+        val provider = state.activeProvider ?: return fallback
+        val model = state.selectedModelID
+        if (model.isBlank()) return fallback
+        val msgs = state.currentConversation.messages
+        val idx = msgs.indexOfFirst { it.id == message.id }
+        val userPrompt = if (idx > 0) {
+            msgs.take(idx).lastOrNull { it.role == MessageRole.user }?.content?.trim().orEmpty()
+        } else {
+            msgs.lastOrNull { it.role == MessageRole.user }?.content?.trim().orEmpty()
+        }
+        val stepsSummary = message.toolCalls
+            .filter { phoneUseExecutor.isPhoneUseTool(it.toolName) }
+            .joinToString("; ") { it.displayName.ifBlank { phoneUseExecutor.displayNameFor(it.toolName) } }
+        val promptText = buildString {
+            append("Automation task: ")
+            append(userPrompt.ifBlank { fallback })
+            if (stepsSummary.isNotBlank()) {
+                append("\nSteps: ")
+                append(stepsSummary.take(400))
+            }
+        }
+        return try {
+            val generated = openAIClient.generateTitle(
+                provider = provider,
+                apiKey = state.apiKeys[provider.id],
+                modelID = model,
+                userPrompt = promptText,
+                assistantReply = message.content.take(400)
+            )
+            generated?.takeIf { it.isNotBlank() } ?: fallback
+        } catch (_: Exception) {
+            fallback
+        }
+    }
+
     fun saveAutomationFromMessage(name: String, message: ChatMessage) {
         val cleaned = name.trim()
         if (cleaned.isEmpty()) return

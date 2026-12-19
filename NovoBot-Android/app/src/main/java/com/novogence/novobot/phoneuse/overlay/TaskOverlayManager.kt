@@ -737,6 +737,8 @@ class TaskOverlayManager(private val service: NovoBotAccessibilityService) : Ove
             text = "Pause"
             setTextColor(Color.parseColor("#E2E8F0"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            maxLines = 1
+            gravity = Gravity.CENTER
             setPadding(dp(8), dp(4), dp(8), dp(4))
             background = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
@@ -760,12 +762,18 @@ class TaskOverlayManager(private val service: NovoBotAccessibilityService) : Ove
             text = "Stop"
             setTextColor(Color.WHITE)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            maxLines = 1
+            gravity = Gravity.CENTER
             setPadding(dp(9), dp(4), dp(9), dp(4))
             background = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
                 cornerRadius = dp(12).toFloat()
                 setColor(Color.parseColor("#B3DC2626"))
             }
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
             setOnClickListener {
                 _paused.value = false
                 onStopRequested?.invoke()
