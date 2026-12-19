@@ -240,6 +240,7 @@ class TaskOverlayManager(private val service: NovoBotAccessibilityService) : Ove
 
     fun showLoginHandoffPrompt(
         message: String = "Please complete login in the app, then tap Resume.",
+        title: String = "Login Required — Automation Paused",
         onResume: () -> Unit,
         onStop: () -> Unit
     ) {
@@ -276,6 +277,7 @@ class TaskOverlayManager(private val service: NovoBotAccessibilityService) : Ove
             removeLoginHandoffImmediate()
 
             val banner = buildLoginHandoffView(
+                title = title,
                 message = message,
                 onResume = { complete(true) },
                 onStop = { complete(false) }
@@ -582,6 +584,7 @@ class TaskOverlayManager(private val service: NovoBotAccessibilityService) : Ove
     }
 
     private fun buildLoginHandoffView(
+        title: String = "Login Required — Automation Paused",
         message: String,
         onResume: () -> Unit,
         onStop: () -> Unit
@@ -621,7 +624,7 @@ class TaskOverlayManager(private val service: NovoBotAccessibilityService) : Ove
         header.addView(dot)
 
         header.addView(TextView(service).apply {
-            text = "Login Required — Automation Paused"
+            text = title
             setTextColor(Color.parseColor("#FFFCD34D"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
             typeface = Typeface.DEFAULT_BOLD

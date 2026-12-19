@@ -67,10 +67,54 @@ class PhoneUseToolExecutor(
 
     private val loginHandledPackages = mutableSetOf<String>()
 
+    // Tracks tap alternatives attempted on the current unchanged screen to prevent looping
+    // between element-index and (x, y) coordinate taps.
+    private var failedTapScreenKey: String? = null
+    private var triedIndexTapOnScreen = false
+    private var triedCoordTapOnScreen = false
+    private var lastAttemptedTargetDesc: String? = null
+
     fun resetSession() {
         lastScreen = null
         loginHandledPackages.clear()
+        resetTapAttemptState()
         journal.reset()
+    }
+
+    private fun resetTapAttemptState() {
+        failedTapScreenKey = null
+        triedIndexTapOnScreen = false
+        triedCoordTapOnScreen = false
+        lastAttemptedTargetDesc = null
+    }
+
+    private fun screenKeyFor(screen: CompressedScreen?): String? =
+        screen?.let { "${it.packageName.orEmpty()}:${it.text.hashCode()}" }
+
+    private fun describeElement(node: UiNode?, label: String?): String {
+        val cls = node?.className?.substringAfterLast('.')?.trim()?.takeIf { it.isNotEmpty() }
+        val cleanLabel = label?.trim()?.takeIf { it.isNotEmpty() }
+        return when {
+            cls != null && cleanLabel != null -> "$cls \"$cleanLabel\""
+            cleanLabel != null -> "\"$cleanLabel\""
+            cls != null -> cls
+            else -> "the target element"
+        }
+    }
+
+    private fun describeSelectorArgs(args: JsonObject): String {
+        val label = args["target"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+        val cls = args["target_class"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+        val id = args["target_id"]?.jsonPrimitive?.contentOrNull?.substringAfterLast('/')?.trim()?.takeIf { it.isNotEmpty() }
+        val idx = args["index"]?.jsonPrimitive?.intOrNull
+        return when {
+            cls != null && label != null -> "$cls \"$label\""
+            label != null -> "\"$label\""
+            cls != null && id != null -> "$cls (id: $id)"
+            id != null -> "element (id: $id)"
+            idx != null -> "element [$idx]"
+            else -> "the target element"
+        }
     }
 
     fun isPhoneUseTool(name: String): Boolean = name in TOOL_NAMES
@@ -229,22 +273,35 @@ class PhoneUseToolExecutor(
     ): PhoneUseToolResult {
         val baseline = lastScreen?.text
         val baselineHash = lastScreen?.let { it.packageName to it.text }
+        val currentScreenKey = screenKeyFor(lastScreen)
+        if (currentScreenKey != failedTapScreenKey) {
+            failedTapScreenKey = currentScreenKey
+            triedIndexTapOnScreen = false
+            triedCoordTapOnScreen = false
+            lastAttemptedTargetDesc = null
+        }
+
         val hasSelector = hasStableSelector(args)
         val rawIdx = args["index"]?.jsonPrimitive?.intOrNull
         val x = args["x"]?.jsonPrimitive?.intOrNull
         val y = args["y"]?.jsonPrimitive?.intOrNull
         val usedIndexBasedTap = hasSelector || rawIdx != null
+        val toolName = if (long) "long_press" else "tap"
         var attemptedPoint: Pair<Int, Int>? = null
         var attemptedIdx: Int? = null
+        var targetDesc = lastAttemptedTargetDesc ?: describeSelectorArgs(args)
         var usedClickAction = false
+        var usedAutoCoordFallback = false
 
-        val ok = if (usedIndexBasedTap) {
+        val ok: Boolean = if (usedIndexBasedTap) {
             val (resolvedIdx, selectorError) = resolveElementIndex(controller, args)
             if (selectorError != null) {
-                val fresh = captureAndFormatScreen(controller, withScreenshot = withShot)
-                return fresh.copy(
-                    output = "$selectorError If the target is visible in the latest screenshot or element list below, fall back to calling tap with explicit screen coordinates (x, y) instead of index.\n\n${fresh.output}",
-                    isError = true
+                val desc = describeSelectorArgs(args)
+                return executeManualFocusHandoff(
+                    controller = controller,
+                    targetDescription = desc,
+                    withShot = withShot,
+                    reasonPrefix = selectorError
                 )
             }
             val idx = resolvedIdx
@@ -252,85 +309,129 @@ class PhoneUseToolExecutor(
             val screen = lastScreen
                 ?: return PhoneUseToolResult("No screen snapshot yet. Call get_screen first.", isError = true)
             val node = screen.elements[idx]
-                ?: run {
-                    val fresh = captureAndFormatScreen(controller, withScreenshot = withShot)
-                    return fresh.copy(
-                        output = "Element [$idx] not found on the current screen. Fall back to calling tap with explicit screen coordinates (x, y) from the latest screenshot or element list below (or retry with the updated index).\n\n${fresh.output}",
-                        isError = true
-                    )
-                }
+                ?: return executeManualFocusHandoff(
+                    controller = controller,
+                    targetDescription = describeSelectorArgs(args),
+                    withShot = withShot,
+                    reasonPrefix = "Element [$idx] was not found on the current screen."
+                )
+
+            targetDesc = describeElement(node, screen.fullLabels[idx])
+            lastAttemptedTargetDesc = targetDesc
             val (tx, ty) = screen.tapPoint(idx)
             attemptedIdx = idx
             attemptedPoint = tx to ty
-            val clicked = controller.click(node, long = long)
-            if (clicked) {
-                usedClickAction = true
-                true
+
+            // Enforce single attempt per alternative on an unchanged screen to prevent looping.
+            if (triedIndexTapOnScreen && triedCoordTapOnScreen) {
+                return executeManualFocusHandoff(
+                    controller = controller,
+                    targetDescription = targetDesc,
+                    withShot = withShot,
+                    reasonPrefix = "Already tried both element-tree and coordinate $toolName for $targetDesc without changing the screen."
+                )
+            }
+
+            if (!triedIndexTapOnScreen) {
+                val clicked = controller.click(node, long = long)
+                triedIndexTapOnScreen = true
+                if (clicked) {
+                    usedClickAction = true
+                    true
+                } else if (!triedCoordTapOnScreen) {
+                    triedCoordTapOnScreen = true
+                    usedAutoCoordFallback = true
+                    if (long) controller.longPress(tx, ty) else controller.tap(tx, ty)
+                } else {
+                    false
+                }
             } else {
+                // Element-tree tap already failed once on this screen; try coordinates exactly once.
+                triedCoordTapOnScreen = true
+                usedAutoCoordFallback = true
                 if (long) controller.longPress(tx, ty) else controller.tap(tx, ty)
             }
         } else if (x != null && y != null) {
             attemptedPoint = x to y
+            if (triedCoordTapOnScreen) {
+                return executeManualFocusHandoff(
+                    controller = controller,
+                    targetDescription = targetDesc,
+                    withShot = withShot,
+                    reasonPrefix = "Already tried coordinate $toolName on this screen without changing it."
+                )
+            }
+            triedCoordTapOnScreen = true
             if (long) controller.longPress(x, y) else controller.tap(x, y)
         } else {
             return PhoneUseToolResult("Provide 'target' label, 'target_id', 'index', or both 'x' and 'y'.", isError = true)
         }
 
-        val toolName = if (long) "long_press" else "tap"
         if (!ok) {
-            val fresh = captureAndFormatScreen(controller, withScreenshot = withShot)
-            val pt = attemptedPoint
-            val coordHint = pt?.let { (px, py) -> " (last point was ($px, $py))" }.orEmpty()
-            val retryHint = if (pt != null) {
-                "Retry by calling $toolName with explicit screen coordinates (x=${pt.first}, y=${pt.second}) or the exact coordinates from the screenshot."
+            return if (!usedIndexBasedTap || triedCoordTapOnScreen) {
+                executeManualFocusHandoff(
+                    controller = controller,
+                    targetDescription = targetDesc,
+                    withShot = withShot,
+                    reasonPrefix = "Could not dispatch $toolName for $targetDesc."
+                )
             } else {
-                "Retry by calling $toolName with explicit screen coordinates (x, y) from the screenshot."
+                val fresh = captureAndFormatScreen(controller, withScreenshot = withShot)
+                fresh.copy(
+                    output = "Action failed to dispatch for $targetDesc. Try once with coordinates or pause for user help.\n\n${fresh.output}",
+                    isError = true
+                )
             }
-            return fresh.copy(
-                output = "Action failed to dispatch$coordHint. $retryHint\n\n${fresh.output}",
-                isError = true
-            )
         }
 
         controller.settleAfterAction(baseline, SettleKind.ACTION)
-        var usedAutoCoordFallback = false
         val pt = attemptedPoint
         if (usedClickAction && baselineHash != null && pt != null) {
             val checkSnap = controller.snapshot()
             val checkScreen = TreeCompressor.compress(checkSnap)
             if (checkScreen.packageName == baselineHash.first && checkScreen.text == baselineHash.second) {
-                // Element-tree ACTION_CLICK returned true but produced no visible change;
-                // automatically dispatch a real coordinate touch gesture in the same turn.
-                val (tx, ty) = pt
-                val gestured = if (long) controller.longPress(tx, ty) else controller.tap(tx, ty)
-                if (gestured) {
-                    usedAutoCoordFallback = true
-                    controller.settleAfterAction(baseline, SettleKind.ACTION)
+                // Element-tree ACTION_CLICK had no visible effect; try coordinate gesture exactly once.
+                if (!triedCoordTapOnScreen) {
+                    triedCoordTapOnScreen = true
+                    val (tx, ty) = pt
+                    val gestured = if (long) controller.longPress(tx, ty) else controller.tap(tx, ty)
+                    if (gestured) {
+                        usedAutoCoordFallback = true
+                        controller.settleAfterAction(baseline, SettleKind.ACTION)
+                    }
                 }
             }
         }
 
         val fresh = captureAndFormatScreen(controller, withScreenshot = withShot)
         val afterHash = lastScreen?.let { it.packageName to it.text }
-        if (usedIndexBasedTap && baselineHash != null && pt != null) {
-            val (px, py) = pt
-            val idxLabel = attemptedIdx?.let { " [$it]" }.orEmpty()
-            if (afterHash == baselineHash) {
-                val triedMsg = if (usedAutoCoordFallback) {
-                    "Both element-tree $toolName$idxLabel and automatic coordinate $toolName(x=$px, y=$py)"
-                } else {
-                    "Element-based $toolName$idxLabel"
-                }
-                return fresh.copy(
-                    output = "[Note: $triedMsg did not change the screen. Do NOT repeat the same index; inspect the latest screenshot and call $toolName with explicit screen coordinates (x, y) directly on the visual target.]\n\n${fresh.output}"
+        if (baselineHash != null && afterHash != baselineHash) {
+            resetTapAttemptState()
+            return if (usedAutoCoordFallback && pt != null) {
+                fresh.copy(
+                    output = "[Auto-fallback: element-tree $toolName had no effect, so NovoBot tapped screen coordinates (${pt.first}, ${pt.second}) once and succeeded.]\n\n${fresh.output}"
                 )
-            } else if (usedAutoCoordFallback) {
-                return fresh.copy(
-                    output = "[Auto-fallback: element-tree $toolName$idxLabel had no effect, so NovoBot automatically tapped screen coordinates ($px, $py).]\n\n${fresh.output}"
-                )
+            } else {
+                fresh
             }
         }
-        return fresh
+
+        // Screen did not change after the attempt(s).
+        if (triedIndexTapOnScreen && triedCoordTapOnScreen) {
+            return executeManualFocusHandoff(
+                controller = controller,
+                targetDescription = targetDesc,
+                withShot = withShot,
+                reasonPrefix = "Tried both element-tree and coordinate $toolName on $targetDesc without changing the screen."
+            )
+        }
+        return if (!usedIndexBasedTap) {
+            fresh.copy(
+                output = "[Note: Coordinate $toolName did not change the screen. Try element index once if listed; if that also fails, pause and ask the user to tap $targetDesc manually.]\n\n${fresh.output}"
+            )
+        } else {
+            fresh
+        }
     }
 
     private suspend fun executeTypeText(
@@ -719,6 +820,47 @@ class PhoneUseToolExecutor(
         val fresh = captureAndFormatScreen(controller, withScreenshot = withShot, checkLogin = false)
         return fresh.copy(
             output = "User completed login and tapped Resume. Continue executing the remaining steps on the fresh screen below.\n\n${fresh.output}"
+        )
+    }
+
+    private suspend fun executeManualFocusHandoff(
+        controller: DeviceController,
+        targetDescription: String,
+        withShot: Boolean,
+        reasonPrefix: String? = null
+    ): PhoneUseToolResult {
+        resetTapAttemptState()
+        val overlay = NovoBotAccessibilityService.instance?.overlay
+        val promptMessage = "Could not activate $targetDescription automatically. Please tap or focus $targetDescription manually, then tap Resume."
+        if (overlay == null) {
+            return PhoneUseToolResult(
+                output = "${reasonPrefix?.let { "$it " }.orEmpty()}$promptMessage",
+                isError = true
+            )
+        }
+
+        val resumedDeferred = CompletableDeferred<Boolean>()
+        overlay.showLoginHandoffPrompt(
+            title = "Manual Focus Needed — Automation Paused",
+            message = promptMessage,
+            onResume = { resumedDeferred.complete(true) },
+            onStop = {
+                overlay.onStopRequested?.invoke()
+                resumedDeferred.complete(false)
+            }
+        )
+        val shouldResume = try {
+            resumedDeferred.await()
+        } finally {
+            overlay.hideLoginHandoffPrompt()
+        }
+        if (!shouldResume) {
+            return PhoneUseToolResult("Automation stopped by user while waiting for manual focus on $targetDescription.", isError = true)
+        }
+        delay(300)
+        val fresh = captureAndFormatScreen(controller, withScreenshot = withShot, checkLogin = false)
+        return fresh.copy(
+            output = "User manually tapped/focused $targetDescription and tapped Resume. Continue executing the remaining steps on the fresh screen below.\n\n${fresh.output}"
         )
     }
 
