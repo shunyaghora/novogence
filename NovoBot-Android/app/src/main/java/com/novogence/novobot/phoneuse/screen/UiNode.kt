@@ -26,6 +26,7 @@ data class UiNode(
     val contentDescription: String?,
     val hint: String?,
     val viewId: String?,
+    val tooltipText: String? = null,
     val bounds: Bounds,
     val clickable: Boolean = false,
     val longClickable: Boolean = false,

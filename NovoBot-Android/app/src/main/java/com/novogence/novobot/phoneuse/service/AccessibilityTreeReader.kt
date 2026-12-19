@@ -140,6 +140,7 @@ class AccessibilityTreeReader(private val service: NovoBotAccessibilityService) 
         val right = AccessibilityAction.ACTION_SCROLL_RIGHT in acts
         val left = AccessibilityAction.ACTION_SCROLL_LEFT in acts
         val hintText = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) n.hintText?.toString() else null
+        val tooltip = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) n.tooltipText?.toString() else null
         return UiNode(
             windowId = windowId,
             path = path,
@@ -148,6 +149,7 @@ class AccessibilityTreeReader(private val service: NovoBotAccessibilityService) 
             contentDescription = n.contentDescription?.toString(),
             hint = hintText,
             viewId = n.viewIdResourceName,
+            tooltipText = tooltip,
             bounds = bounds,
             clickable = n.isClickable,
             longClickable = n.isLongClickable,

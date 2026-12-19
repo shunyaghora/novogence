@@ -84,7 +84,9 @@ object TreeCompressor {
     }
 
     private fun ownText(n: UiNode): String? =
-        n.text?.takeIf { it.isNotBlank() } ?: n.contentDescription?.takeIf { it.isNotBlank() }
+        n.text?.takeIf { it.isNotBlank() }
+            ?: n.contentDescription?.takeIf { it.isNotBlank() }
+            ?: n.tooltipText?.takeIf { it.isNotBlank() }
 
     private fun visible(n: UiNode, s: ScreenSnapshot): Boolean {
         if (n.covered) return false
@@ -108,13 +110,46 @@ object TreeCompressor {
                     for (c in n.children) gather(c, s, parts, absorbed)
                     label = parts.joinToString(" ")
                 }
-                out.add(Entry(n, normalize(label)))
+                val normalized = normalize(label)
+                val isEmptyWrapper = normalized.isEmpty() && !n.editable && !n.scrollable && !n.checkable &&
+                    n.children.isNotEmpty() && isContainerClass(n.className)
+                if (!isEmptyWrapper) {
+                    val prev = out.lastOrNull()
+                    val isDuplicateWrapper = prev != null &&
+                        prev.fullLabel == normalized &&
+                        prev.node.bounds == n.bounds &&
+                        prev.node.scrollable == n.scrollable &&
+                        prev.node.editable == n.editable &&
+                        prev.node.checkable == n.checkable &&
+                        (prev.node.clickable == n.clickable || !n.clickable)
+                    if (!isDuplicateWrapper) {
+                        out.add(Entry(n, normalized))
+                    }
+                }
             } else if (own != null) {
-                out.add(Entry(n, normalize(own)))
+                val normalized = normalize(own)
+                val prev = out.lastOrNull()
+                val isDuplicateText = prev != null &&
+                    !prev.node.isActionable &&
+                    prev.fullLabel == normalized &&
+                    prev.node.bounds == n.bounds
+                if (!isDuplicateText) {
+                    out.add(Entry(n, normalized))
+                }
             }
         }
         for (c in n.children) collect(c, s, out, absorbed)
     }
+
+    private fun isContainerClass(className: String?): Boolean {
+        val simple = className?.substringAfterLast('.').orEmpty()
+        return simple in CONTAINER_CLASSES
+    }
+
+    private val CONTAINER_CLASSES = setOf(
+        "FrameLayout", "LinearLayout", "RelativeLayout", "ConstraintLayout",
+        "CoordinatorLayout", "ViewGroup", "View", "ComposeView"
+    )
 
     private fun gather(
         n: UiNode,

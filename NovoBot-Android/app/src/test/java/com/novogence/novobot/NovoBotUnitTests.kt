@@ -13,8 +13,18 @@ import com.novogence.novobot.data.models.GenerationSettings
 import com.novogence.novobot.data.models.ReasoningLevel
 import com.novogence.novobot.data.models.SavedAutomation
 import com.novogence.novobot.data.models.SavedAutomationStep
+import com.novogence.novobot.phoneuse.agent.CachedControlPath
+import com.novogence.novobot.phoneuse.agent.ControlDiscovery
+import com.novogence.novobot.phoneuse.agent.DiscoveryStrategy
+import com.novogence.novobot.phoneuse.agent.ExtractedItem
+import com.novogence.novobot.phoneuse.agent.TaskMemory
 import com.novogence.novobot.phoneuse.risk.RiskCategory
 import com.novogence.novobot.phoneuse.risk.RiskGuard
+import com.novogence.novobot.phoneuse.screen.Bounds
+import com.novogence.novobot.phoneuse.screen.ScreenSnapshot
+import com.novogence.novobot.phoneuse.screen.ScrollContainerDetector
+import com.novogence.novobot.phoneuse.screen.TreeCompressor
+import com.novogence.novobot.phoneuse.screen.UiNode
 import com.novogence.novobot.phoneuse.service.OpenUriPolicy
 import com.novogence.novobot.phoneuse.service.ScrollConfig
 import com.novogence.novobot.services.ApiErrorFormatter
@@ -316,5 +326,214 @@ class NovoBotUnitTests {
 
         val connectMsg = ApiErrorFormatter.formatThrowable(java.net.ConnectException("Failed to connect"))
         assertTrue(connectMsg.contains("Could not connect"))
+    }
+
+    @Test
+    fun scrollContainerDetectorPicksVerticalListOverChipBarAndDetectsFooter() {
+        val chipBar = UiNode(
+            windowId = 1, path = listOf(0), className = "androidx.recyclerview.widget.RecyclerView",
+            text = null, contentDescription = "Filter chips", hint = null, viewId = "chips",
+            bounds = Bounds(0, 220, 1080, 340), scrollable = true, horizontal = true, moreAfter = true
+        )
+        val mainList = UiNode(
+            windowId = 1, path = listOf(1), className = "androidx.recyclerview.widget.RecyclerView",
+            text = null, contentDescription = null, hint = null, viewId = "results_list",
+            bounds = Bounds(0, 350, 1080, 2200), scrollable = true, horizontal = false, moreAfter = true,
+            children = listOf(
+                UiNode(
+                    windowId = 1, path = listOf(1, 0), className = "android.widget.TextView",
+                    text = "Wireless Earbuds $29.99", contentDescription = null, hint = null, viewId = "item_0",
+                    bounds = Bounds(20, 400, 1060, 560), clickable = true
+                ),
+                UiNode(
+                    windowId = 1, path = listOf(1, 1), className = "android.widget.TextView",
+                    text = "No more results", contentDescription = null, hint = null, viewId = "footer",
+                    bounds = Bounds(20, 2050, 1060, 2140)
+                )
+            )
+        )
+        val screen = TreeCompressor.compress(
+            ScreenSnapshot(
+                packageName = "com.example.shop",
+                displayWidth = 1080,
+                displayHeight = 2400,
+                roots = listOf(
+                    UiNode(
+                        windowId = 1, path = emptyList(), className = "android.widget.FrameLayout",
+                        text = null, contentDescription = null, hint = null, viewId = null,
+                        bounds = Bounds(0, 0, 1080, 2400),
+                        children = listOf(chipBar, mainList)
+                    )
+                )
+            )
+        )
+
+        val primary = ScrollContainerDetector.findPrimaryVerticalContainer(screen)
+        assertNotNull(primary)
+        assertEquals("results_list", primary!!.second.viewId)
+
+        val horiz = ScrollContainerDetector.findTopHorizontalBars(screen)
+        assertEquals(1, horiz.size)
+        assertEquals("chips", horiz[0].second.viewId)
+        assertTrue(ScrollContainerDetector.hasEndOfListFooter(screen))
+    }
+
+    @Test
+    fun taskMemoryDeduplicatesCanonicalizesAndTracksBackStack() {
+        val memory = TaskMemory()
+        val added1 = memory.recordItems(
+            listOf(
+                ExtractedItem("", "Sponsored  Wireless   Earbuds", "", price = null, sourceScreen = "com.shop"),
+                ExtractedItem("", "Wireless Earbuds $29.99", "", price = "$29.99", subtitle = "4.5 stars", sourceScreen = "com.shop")
+            )
+        )
+        assertEquals(1, added1)
+        assertEquals(1, memory.itemCount)
+        assertEquals("$29.99", memory.items.first().price)
+        assertTrue(memory.items.first().isSponsored)
+
+        val screen = TreeCompressor.compress(
+            ScreenSnapshot(
+                packageName = "com.shop", displayWidth = 1080, displayHeight = 2400,
+                roots = listOf(
+                    UiNode(
+                        windowId = 1, path = listOf(0), className = "android.widget.TextView",
+                        text = "Search Results", contentDescription = null, hint = null, viewId = null,
+                        bounds = Bounds(20, 200, 600, 300)
+                    )
+                )
+            )
+        )
+        memory.noteScrollStep("down")
+        memory.noteScrollStep("down")
+        memory.pushBackStack(screen)
+        memory.noteScrollStep("down")
+        val popped = memory.popBackStack()
+        assertNotNull(popped)
+        assertEquals(2, popped!!.scrollOffsetSteps)
+        assertEquals(2, memory.currentScrollOffset)
+
+        val summary = memory.compactLedgerSummary()
+        assertTrue(summary.contains("TaskMemory Ledger: 1 unique item"))
+        assertTrue(summary.contains("Wireless Earbuds"))
+    }
+
+    @Test
+    fun controlDiscoveryRanksTooltipOverflowAmbiguousHeaderAndCachesPath() {
+        ControlDiscovery.clearCache()
+        val screen = TreeCompressor.compress(
+            ScreenSnapshot(
+                packageName = "com.shop", displayWidth = 1080, displayHeight = 2400,
+                roots = listOf(
+                    UiNode(
+                        windowId = 1, path = emptyList(), className = "android.widget.FrameLayout",
+                        text = null, contentDescription = null, hint = null, viewId = null,
+                        bounds = Bounds(0, 0, 1080, 2400),
+                        children = listOf(
+                            UiNode(
+                                windowId = 1, path = listOf(0), className = "android.widget.ImageButton",
+                                text = null, contentDescription = null, hint = null, viewId = "btn_sort",
+                                tooltipText = "Sort by price", bounds = Bounds(700, 120, 860, 240), clickable = true
+                            ),
+                            UiNode(
+                                windowId = 1, path = listOf(1), className = "android.widget.ImageButton",
+                                text = null, contentDescription = "More options", hint = null, viewId = "btn_more",
+                                bounds = Bounds(920, 120, 1060, 240), clickable = true
+                            )
+                        )
+                    )
+                )
+            )
+        )
+
+        val ranked = ControlDiscovery.rankSortFilterCandidates(screen, "sort")
+        assertTrue(ranked.isNotEmpty())
+        assertEquals("btn_sort", ranked.first().node.viewId)
+
+        val overflow = ControlDiscovery.findOverflowCandidate(screen)
+        assertNotNull(overflow)
+        assertEquals("btn_more", overflow!!.node.viewId)
+
+        ControlDiscovery.cachePath(
+            CachedControlPath("com.shop", "sort", DiscoveryStrategy.DIRECT_NODE, "Sort by price", "btn_sort", "android.widget.ImageButton")
+        )
+        val cached = ControlDiscovery.getCachedPath("com.shop", "sort")
+        assertNotNull(cached)
+        assertEquals(DiscoveryStrategy.DIRECT_NODE, cached!!.strategy)
+
+        // Icon-only header detection
+        val iconOnly = TreeCompressor.compress(
+            ScreenSnapshot(
+                packageName = "com.canvas", displayWidth = 1080, displayHeight = 2400,
+                roots = listOf(
+                    UiNode(
+                        windowId = 1, path = listOf(0), className = "android.view.View",
+                        text = null, contentDescription = null, hint = null, viewId = null,
+                        bounds = Bounds(900, 100, 1040, 200), clickable = true
+                    )
+                )
+            )
+        )
+        assertTrue(ControlDiscovery.hasAmbiguousHeader(iconOnly))
+    }
+
+    @Test
+    fun treeCompressorPrunesEmptyAndDuplicateWrappers() {
+        val dupChild = UiNode(
+            windowId = 1, path = listOf(0, 0), className = "android.widget.TextView",
+            text = "Buy Now", contentDescription = null, hint = null, viewId = "buy_text",
+            bounds = Bounds(100, 500, 400, 620), clickable = true
+        )
+        val dupParent = UiNode(
+            windowId = 1, path = listOf(0), className = "android.widget.FrameLayout",
+            text = "Buy Now", contentDescription = null, hint = null, viewId = "buy_wrap",
+            bounds = Bounds(100, 500, 400, 620), clickable = true, children = listOf(dupChild)
+        )
+        val emptyWrap = UiNode(
+            windowId = 1, path = listOf(1), className = "android.widget.LinearLayout",
+            text = null, contentDescription = null, hint = null, viewId = "empty_wrap",
+            bounds = Bounds(0, 700, 1080, 900), clickable = true,
+            children = listOf(
+                UiNode(
+                    windowId = 1, path = listOf(1, 0), className = "android.view.View",
+                    text = null, contentDescription = null, hint = null, viewId = null,
+                    bounds = Bounds(10, 710, 100, 780)
+                )
+            )
+        )
+        val screen = TreeCompressor.compress(
+            ScreenSnapshot(
+                packageName = "com.shop", displayWidth = 1080, displayHeight = 2400,
+                roots = listOf(dupParent, emptyWrap)
+            )
+        )
+        assertEquals(1, screen.elements.size)
+        assertEquals("Buy Now", screen.fullLabels.values.first())
+    }
+
+    @Test
+    fun chatOrchestratorPreservesLedgerOnCompactionAndRecoversXmlToolCalls() {
+        val ledgerMsg = "scroll_and_collect finished: total_unique=2\nTaskMemory Ledger: 2 unique items\n  1. Item A\n  2. Item B\n--- CURRENT VISIBLE SCREEN ---\n" +
+            (1..20).joinToString("\n") { "[$it] TextView \"Row $it\" clickable (500,${it * 80})" }
+        val apiMsgs = mutableListOf(
+            kotlinx.serialization.json.buildJsonObject {
+                put("role", kotlinx.serialization.json.JsonPrimitive("tool"))
+                put("tool_call_id", kotlinx.serialization.json.JsonPrimitive("c1"))
+                put("name", kotlinx.serialization.json.JsonPrimitive("scroll_and_collect"))
+                put("content", kotlinx.serialization.json.JsonPrimitive(ledgerMsg))
+            }
+        )
+        ChatOrchestrator.compactOlderScreenToolMessages(apiMsgs)
+        val compacted = apiMsgs[0]["content"]!!.jsonPrimitive.content
+        assertTrue(compacted.contains("TaskMemory Ledger: 2 unique items"))
+        assertTrue(compacted.contains("1. Item A"))
+        assertTrue(compacted.contains("Earlier screen tree omitted"))
+
+        val leaked = "Checking below\n<tool_call>\n<function=scroll\n</parameter>\n<parameter=direction>\ndown\n</parameter>\n</function>\n</tool_call>"
+        val recovered = ChatOrchestrator.extractXmlToolCalls(leaked)
+        assertEquals(1, recovered.size)
+        assertEquals("scroll", recovered[0].name)
+        assertTrue(recovered[0].arguments.contains("down"))
+        assertEquals("Checking below", ChatOrchestrator.stripToolCallTags(leaked))
     }
 }

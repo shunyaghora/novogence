@@ -368,7 +368,8 @@ class ChatOrchestrator(
                     if (!currentCoroutineContext().isActive) break
                     val isPhoneAction = phoneUseExecutor?.isPhoneUseTool(toolName) == true &&
                         toolName != "get_screen" && toolName != "screenshot" &&
-                        toolName != "list_apps" && toolName != "device_info"
+                        toolName != "list_apps" && toolName != "device_info" &&
+                        toolName != "record_items"
                     if (isPhoneAction && ranPhoneActionInResponse) {
                         // Exact OpenPhoneUse rule: only ONE phone action runs per response.
                         val skippedMsg = "NOT RUN: only one phone action runs per response. Observe the latest screen before calling the next action."
@@ -488,6 +489,19 @@ class ChatOrchestrator(
                         put("name", JsonPrimitive(toolName))
                         put("content", JsonPrimitive(toolOutput))
                     })
+                }
+
+                // Inject a compact TaskMemory ledger summary (never raw history) whenever items
+                // have been collected so local LLMs stay accurate across screen compactions.
+                val ledgerNote = if (ranPhoneToolThisRun) phoneUseExecutor?.compactLedgerSummary().orEmpty() else ""
+                if (ledgerNote.isNotBlank()) {
+                    val lastContent = apiMessages.lastOrNull()?.get("content")?.jsonPrimitive?.contentOrNull.orEmpty()
+                    if (!lastContent.contains("TaskMemory Ledger:")) {
+                        apiMessages.add(buildJsonObject {
+                            put("role", JsonPrimitive("user"))
+                            put("content", JsonPrimitive("[Externalized State]\n$ledgerNote"))
+                        })
+                    }
                 }
 
                 // Keep only the newest Set-of-Mark screenshot in context so prompts stay fast and lean.
@@ -739,7 +753,8 @@ class ChatOrchestrator(
         }
 
         internal val SCREEN_RETURNING_TOOLS = setOf(
-            "get_screen", "screenshot", "tap", "long_press", "type_text", "scroll",
+            "get_screen", "screenshot", "tap", "click_node", "long_press", "type_text", "scroll",
+            "scroll_and_collect", "find_sort_filter", "open_overflow",
             "swipe", "pinch", "rotate", "two_finger_swipe", "press_key",
             "open_app", "open_uri", "wait", "batch", "request_user_login"
         )
@@ -756,13 +771,22 @@ class ChatOrchestrator(
                 if (role == "tool" && name in SCREEN_RETURNING_TOOLS) {
                     val content = msg["content"]?.jsonPrimitive?.contentOrNull ?: continue
                     if (content.length <= COMPACT_THRESHOLD_CHARS) continue
+                    // Preserve externalized TaskMemory ledger summaries while compacting raw screen trees.
+                    val ledgerIdx = content.indexOf("TaskMemory Ledger:")
+                    val screenMarkerIdx = content.indexOf("--- CURRENT VISIBLE SCREEN")
                     val firstLine = content.lineSequence().firstOrNull()?.take(140).orEmpty()
                     val callId = msg["tool_call_id"]?.jsonPrimitive?.contentOrNull
+                    val compactedContent = if (ledgerIdx >= 0 && screenMarkerIdx > ledgerIdx) {
+                        val ledgerSlice = content.substring(ledgerIdx, screenMarkerIdx).trim()
+                        "$firstLine\n$ledgerSlice\n[Earlier screen tree omitted to save context]"
+                    } else {
+                        "$firstLine\n[Earlier screen tree omitted to save context]"
+                    }
                     apiMessages[i] = buildJsonObject {
                         put("role", JsonPrimitive("tool"))
                         if (callId != null) put("tool_call_id", JsonPrimitive(callId))
                         put("name", JsonPrimitive(name))
-                        put("content", JsonPrimitive("$firstLine\n[Earlier screen tree omitted to save context]"))
+                        put("content", JsonPrimitive(compactedContent))
                     }
                 }
             }

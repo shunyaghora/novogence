@@ -182,6 +182,25 @@ class AccessibilityDeviceController : DeviceController {
         return out.toByteArray()
     }
 
+    override suspend fun croppedScreenshot(region: Bounds): ByteArray? {
+        val bitmap = (capture(copyPixels = true) as? ShotResult.Ok)?.bitmap ?: return null
+        return try {
+            val l = region.left.coerceIn(0, (bitmap.width - 1).coerceAtLeast(0))
+            val t = region.top.coerceIn(0, (bitmap.height - 1).coerceAtLeast(0))
+            val r = region.right.coerceIn(l + 1, bitmap.width)
+            val b = region.bottom.coerceIn(t + 1, bitmap.height)
+            val cropped = Bitmap.createBitmap(bitmap, l, t, r - l, b - t)
+            val out = ByteArrayOutputStream()
+            cropped.compress(Bitmap.CompressFormat.JPEG, 75, out)
+            if (cropped !== bitmap) cropped.recycle()
+            out.toByteArray()
+        } catch (_: Exception) {
+            null
+        } finally {
+            bitmap.recycle()
+        }
+    }
+
     private sealed interface ShotResult {
         class Ok(val bitmap: Bitmap) : ShotResult
         data object Allowed : ShotResult
@@ -433,30 +452,29 @@ class AccessibilityDeviceController : DeviceController {
     override suspend fun scroll(node: UiNode?, direction: String): Boolean {
         val s = service()
         if (direction !in DIRECTIONS) return false
-        val fraction = ScrollConfig.distanceFraction
-        val useCustomSwipe = kotlin.math.abs(fraction - ScrollConfig.DEFAULT_FRACTION) > 0.01f
         if (node != null) {
-            if (!useCustomSwipe) {
-                val live = AccessibilityTreeReader(s).resolve(node)
-                if (live != null) {
-                    val directional = when (direction) {
-                        "up" -> AccessibilityAction.ACTION_SCROLL_UP
-                        "down" -> AccessibilityAction.ACTION_SCROLL_DOWN
-                        "left" -> AccessibilityAction.ACTION_SCROLL_LEFT
-                        else -> AccessibilityAction.ACTION_SCROLL_RIGHT
-                    }
-                    val done = if (live.actionList.contains(directional)) {
-                        live.performAction(directional.id)
-                    } else {
-                        val generic = if (direction == "down" || direction == "right") {
-                            AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
-                        } else {
-                            AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
-                        }
-                        live.performAction(generic)
-                    }
-                    if (done) return true
+            // Always attempt programmatic semantic scrolling on the target container FIRST;
+            // fall back to bounded gesture swipes (avoiding edge back-gesture zones) when
+            // custom/Compose/Flutter/WebView containers ignore semantic scroll actions.
+            val live = AccessibilityTreeReader(s).resolve(node)
+            if (live != null) {
+                val directional = when (direction) {
+                    "up" -> AccessibilityAction.ACTION_SCROLL_UP
+                    "down" -> AccessibilityAction.ACTION_SCROLL_DOWN
+                    "left" -> AccessibilityAction.ACTION_SCROLL_LEFT
+                    else -> AccessibilityAction.ACTION_SCROLL_RIGHT
                 }
+                val done = if (live.actionList.contains(directional)) {
+                    live.performAction(directional.id)
+                } else {
+                    val generic = if (direction == "down" || direction == "right") {
+                        AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
+                    } else {
+                        AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
+                    }
+                    live.performAction(generic)
+                }
+                if (done) return true
             }
             val b = node.bounds
             val d = displayBounds(s)
@@ -472,11 +490,22 @@ class AccessibilityDeviceController : DeviceController {
     }
 
     private suspend fun swipeInside(l: Int, t: Int, r: Int, b: Int, direction: String): Boolean {
-        val cx = (l + r) / 2
-        val cy = (t + b) / 2
-        val halfSpan = (ScrollConfig.distanceFraction / 2f).coerceIn(0.1f, 0.45f)
-        val dx = ((r - l) * halfSpan).toInt()
-        val dy = ((b - t) * halfSpan).toInt()
+        val s = service()
+        val e = edges(s)
+        val safeL = maxOf(l, e.side)
+        val safeR = minOf(r, e.width - e.side)
+        val safeT = maxOf(t, e.top)
+        val safeB = minOf(b, e.height - e.bottom)
+        val useL = if (safeR > safeL) safeL else l
+        val useR = if (safeR > safeL) safeR else r
+        val useT = if (safeB > safeT) safeT else t
+        val useB = if (safeB > safeT) safeB else b
+        val cx = (useL + useR) / 2
+        val cy = (useT + useB) / 2
+        val spanFraction = ScrollConfig.distanceFraction.coerceIn(0.2f, 0.85f)
+        val halfSpan = spanFraction / 2f
+        val dx = ((useR - useL) * halfSpan).toInt()
+        val dy = ((useB - useT) * halfSpan).toInt()
         return when (direction) {
             "down" -> swipe(cx, cy + dy, cx, cy - dy)
             "up" -> swipe(cx, cy - dy, cx, cy + dy)

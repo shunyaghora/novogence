@@ -25,6 +25,7 @@ interface DeviceController {
     suspend fun snapshot(): ScreenSnapshot
     suspend fun screenshot(): ByteArray?
     suspend fun markedScreenshot(marks: List<ScreenMark>): ByteArray?
+    suspend fun croppedScreenshot(region: Bounds): ByteArray? = null
     suspend fun canCaptureScreen(): Boolean
     suspend fun tap(x: Int, y: Int): Boolean
     suspend fun longPress(x: Int, y: Int): Boolean

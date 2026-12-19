@@ -1,9 +1,11 @@
 package com.novogence.novobot.ui.settings
 
 import android.Manifest
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.PowerManager
 import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -24,6 +26,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AccessibilityNew
 import androidx.compose.material.icons.filled.Assistant
+import androidx.compose.material.icons.filled.BatterySaver
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Layers
 import androidx.compose.material.icons.filled.Mic
@@ -77,6 +80,10 @@ fun PhoneUseSettingsTab(
 
     val overlayGranted = remember(state.showingSettings) {
         Settings.canDrawOverlays(context)
+    }
+    var ignoringBatteryOpt by remember(state.showingSettings) {
+        val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
+        mutableStateOf(pm?.isIgnoringBatteryOptimizations(context.packageName) == true)
     }
 
     Column(
@@ -214,6 +221,67 @@ fun PhoneUseSettingsTab(
                 Icon(Icons.Default.Layers, contentDescription = null, modifier = Modifier.size(16.dp))
                 Spacer(modifier = Modifier.width(6.dp))
                 Text(if (overlayGranted) "Overlay Ready" else "Overlay Perm")
+            }
+        }
+
+        // Keep Accessibility Service Alive (Battery Optimization Exclusion)
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(14.dp))
+                .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f))
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Default.BatterySaver,
+                    contentDescription = null,
+                    tint = if (ignoringBatteryOpt) Color(0xFF16A34A) else Color(0xFFD97706)
+                )
+                Text(
+                    text = "Keep Service Alive (Battery Optimization)",
+                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                    modifier = Modifier.weight(1f)
+                )
+                Icon(
+                    imageVector = if (ignoringBatteryOpt) Icons.Default.CheckCircle else Icons.Default.Warning,
+                    contentDescription = null,
+                    tint = if (ignoringBatteryOpt) Color(0xFF16A34A) else Color(0xFFD97706),
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+            Text(
+                text = if (ignoringBatteryOpt) {
+                    "Unrestricted. NovoBot is excluded from Android battery optimization to reduce OEM kills during long automations."
+                } else {
+                    "Optimized. Excluding NovoBot from battery optimization helps keep the Accessibility Service alive during multi-step automations."
+                },
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            OutlinedButton(
+                onClick = {
+                    val direct = Intent(
+                        Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                        Uri.parse("package:${context.packageName}")
+                    ).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    val fallback = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    runCatching { context.startActivity(direct) }
+                        .onFailure { runCatching { context.startActivity(fallback) } }
+                    val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
+                    ignoringBatteryOpt = pm?.isIgnoringBatteryOptimizations(context.packageName) == true
+                },
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(if (ignoringBatteryOpt) "Manage Battery Settings" else "Disable Battery Optimization")
             }
         }
 

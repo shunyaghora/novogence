@@ -11,7 +11,9 @@ import android.os.Build
 import android.util.Base64
 import com.novogence.novobot.phoneuse.risk.RiskCategory
 import com.novogence.novobot.phoneuse.risk.RiskGuard
+import com.novogence.novobot.phoneuse.screen.Bounds
 import com.novogence.novobot.phoneuse.screen.CompressedScreen
+import com.novogence.novobot.phoneuse.screen.ScrollContainerDetector
 import com.novogence.novobot.phoneuse.screen.TreeCompressor
 import com.novogence.novobot.phoneuse.screen.UiNode
 import com.novogence.novobot.phoneuse.service.DeviceController
@@ -62,6 +64,7 @@ class PhoneUseToolExecutor(
 ) {
     private val json = Json { ignoreUnknownKeys = true }
     private val journal = ScreenJournal()
+    val taskMemory = TaskMemory()
 
     @Volatile
     private var lastScreen: CompressedScreen? = null
@@ -82,7 +85,10 @@ class PhoneUseToolExecutor(
         loginHandledPackages.clear()
         resetTapAttemptState()
         journal.reset()
+        taskMemory.reset()
     }
+
+    fun compactLedgerSummary(): String = taskMemory.compactLedgerSummary()
 
     private fun resetTapAttemptState() {
         lastTapPackage = null
@@ -174,10 +180,14 @@ class PhoneUseToolExecutor(
 
     fun displayNameFor(name: String): String = when (name) {
         "get_screen" -> "Inspect Screen"
-        "tap" -> "Tap Element"
+        "tap", "click_node" -> "Tap Element"
         "long_press" -> "Long Press"
         "type_text" -> "Type Text"
         "scroll" -> "Scroll Screen"
+        "scroll_and_collect" -> "Scroll & Collect List"
+        "record_items" -> "Record Items"
+        "find_sort_filter" -> "Find Sort / Filter"
+        "open_overflow" -> "Open Overflow Menu"
         "swipe" -> "Swipe Gesture"
         "pinch" -> "Pinch Zoom"
         "rotate" -> "Two-Finger Rotate"
@@ -257,6 +267,14 @@ class PhoneUseToolExecutor(
             return PhoneUseToolResult(output = collectDeviceInfo(), isError = false)
         }
 
+        val svc = NovoBotAccessibilityService.instance
+        if (svc != null && !svc.verifyWindowState()) {
+            return PhoneUseToolResult(
+                output = "Accessibility Service window state is unavailable (possible OEM kill or permission dialog). Re-enable or restart NovoBot in Android Accessibility Settings.",
+                isError = true
+            )
+        }
+
         val controller = controllerProvider()
             ?: return PhoneUseToolResult(
                 output = ServiceUnavailableException().message ?: "Accessibility service is not enabled.",
@@ -264,7 +282,7 @@ class PhoneUseToolExecutor(
             )
 
         // Respect pause state from the floating HUD overlay
-        val overlay = NovoBotAccessibilityService.instance?.overlay
+        val overlay = svc?.overlay
         while (overlay?.paused?.value == true) {
             onStatusUpdate?.invoke("Paused")
             delay(250)
@@ -285,10 +303,14 @@ class PhoneUseToolExecutor(
                 "screenshot" -> {
                     captureAndFormatScreen(controller, withScreenshot = true)
                 }
-                "tap" -> executeTap(controller, args, long = false, includeVisionScreenshots)
+                "tap", "click_node" -> executeTap(controller, args, long = false, includeVisionScreenshots)
                 "long_press" -> executeTap(controller, args, long = true, includeVisionScreenshots)
                 "type_text" -> executeTypeText(controller, args, includeVisionScreenshots)
                 "scroll" -> executeScroll(controller, args, includeVisionScreenshots)
+                "scroll_and_collect" -> executeScrollAndCollect(controller, args, includeVisionScreenshots, onStatusUpdate)
+                "record_items" -> executeRecordItems(args)
+                "find_sort_filter" -> executeFindSortFilter(controller, args, includeVisionScreenshots, onStatusUpdate)
+                "open_overflow" -> executeOpenOverflow(controller, includeVisionScreenshots)
                 "swipe" -> executeSwipe(controller, args, includeVisionScreenshots)
                 "pinch" -> executePinch(controller, args, includeVisionScreenshots)
                 "rotate" -> executeRotate(controller, args, includeVisionScreenshots)
@@ -541,18 +563,22 @@ class PhoneUseToolExecutor(
         }
 
         val fresh = captureAndFormatScreen(controller, withScreenshot = withShot)
-        val afterPkg = lastScreen?.packageName
-        val afterLabels = normalizedLabelSet(lastScreen)
+        val afterScreenLive = lastScreen
+        val afterPkg = afterScreenLive?.packageName
+        val afterLabels = normalizedLabelSet(afterScreenLive)
+        val assertion = buildPostActionAssertion(now, afterScreenLive)
         if (!isSameScreenState(baselinePkg, baselineLabels, afterPkg, afterLabels)) {
+            if (baselinePkg != null && afterPkg == baselinePkg) {
+                taskMemory.pushBackStack(now, ScrollContainerDetector.findPrimaryVerticalContainer(now)?.second)
+            }
             resetTapAttemptState()
             val pt = attemptedPoint
-            return if (usedAutoCoordFallback && pt != null) {
-                fresh.copy(
-                    output = "[Auto-fallback: element-tree $toolName had no effect, so NovoBot touched (${pt.first}, ${pt.second}) once and succeeded.]\n\n${fresh.output}"
-                )
+            val prefix = if (usedAutoCoordFallback && pt != null) {
+                "[Auto-fallback: element-tree $toolName had no effect, so NovoBot touched (${pt.first}, ${pt.second}) once and succeeded.] $assertion"
             } else {
-                fresh
+                assertion
             }
+            return fresh.copy(output = "$prefix\n\n${fresh.output}")
         }
 
         // Screen did not meaningfully change after the attempt(s).
@@ -567,10 +593,10 @@ class PhoneUseToolExecutor(
         }
         return if (!usedIndexBasedTap) {
             fresh.copy(
-                output = "OK (no visible change). Try element index once if listed; if that also fails, pause and ask the user to tap $targetDesc manually.\n\n${fresh.output}"
+                output = "OK (no visible change) $assertion. Try element index once if listed; if that also fails, pause and ask the user to tap $targetDesc manually.\n\n${fresh.output}"
             )
         } else {
-            fresh.copy(output = "OK (no visible change)\n\n${fresh.output}")
+            fresh.copy(output = "OK (no visible change) $assertion\n\n${fresh.output}")
         }
     }
 
@@ -622,6 +648,35 @@ class PhoneUseToolExecutor(
         return captureAndFormatScreen(controller, withScreenshot = withShot)
     }
 
+    private fun buildPostActionAssertion(before: CompressedScreen?, after: CompressedScreen?): String {
+        if (before == null || after == null) return ""
+        val pkgChanged = before.packageName != after.packageName
+        val beforeFocused = before.elements.entries.firstOrNull { it.value.focused }
+        val afterFocused = after.elements.entries.firstOrNull { it.value.focused }
+        val sameFocus = beforeFocused != null && afterFocused != null &&
+            beforeFocused.value.className == afterFocused.value.className &&
+            before.fullLabels[beforeFocused.key] == after.fullLabels[afterFocused.key]
+        val beforeLabels = ScrollContainerDetector.visibleLabelsIn(before)
+        val afterLabels = ScrollContainerDetector.visibleLabelsIn(after)
+        val addedCount = afterLabels.count { it !in beforeLabels }
+        val parts = mutableListOf<String>()
+        if (pkgChanged) {
+            parts.add("app changed: ${before.packageName ?: "?"} -> ${after.packageName ?: "?"}")
+        } else if (addedCount > 0) {
+            parts.add("screen updated (+$addedCount new labels)")
+        } else {
+            parts.add("screen unchanged")
+        }
+        if (sameFocus && afterFocused != null) {
+            val lbl = after.fullLabels[afterFocused.key].orEmpty().take(32)
+            parts.add("focus stayed on ${afterFocused.value.className?.substringAfterLast('.') ?: "View"} \"$lbl\"")
+        } else if (beforeFocused?.key != afterFocused?.key && afterFocused != null) {
+            val lbl = after.fullLabels[afterFocused.key].orEmpty().take(32)
+            parts.add("focus moved to ${afterFocused.value.className?.substringAfterLast('.') ?: "View"} \"$lbl\"")
+        }
+        return "[assert: ${parts.joinToString("; ")}]"
+    }
+
     private suspend fun executeScroll(
         controller: DeviceController,
         args: JsonObject,
@@ -629,24 +684,442 @@ class PhoneUseToolExecutor(
     ): PhoneUseToolResult {
         val direction = args["direction"]?.jsonPrimitive?.contentOrNull?.lowercase()
             ?: return PhoneUseToolResult("Missing required 'direction' (up, down, left, right).", isError = true)
+        val beforeScreen = lastScreen ?: TreeCompressor.compress(controller.snapshot()).also { lastScreen = it }
         val (resolvedIdx, _) = if (hasStableSelector(args) || args["index"]?.jsonPrimitive?.intOrNull != null) {
             resolveElementIndex(controller, args, timeoutMs = 1500L)
         } else {
             Pair(null, null)
         }
-        val node = resolvedIdx?.let { lastScreen?.elements?.get(it) }
-        val baseline = lastScreen?.text
+        // Detect the real scrollable container automatically when index is omitted instead of
+        // firing blind center-screen swipes that nested carousels/sheets may swallow.
+        val detectedContainer = if (resolvedIdx == null) {
+            when (direction) {
+                "down", "up" -> ScrollContainerDetector.findPrimaryVerticalContainer(beforeScreen)
+                "left", "right" -> ScrollContainerDetector.findTopHorizontalBars(beforeScreen, maxTopFraction = 0.7f).firstOrNull()
+                else -> null
+            }
+        } else {
+            null
+        }
+        val targetNode = resolvedIdx?.let { lastScreen?.elements?.get(it) } ?: detectedContainer?.second
+        val beforeFp = ScrollContainerDetector.containerFingerprint(beforeScreen, targetNode)
+        val baseline = beforeScreen.text
 
-        val ok = controller.scroll(node, direction)
+        val ok = controller.scroll(targetNode, direction)
         if (!ok) {
             val fresh = captureAndFormatScreen(controller, withScreenshot = withShot)
             return fresh.copy(
-                output = "Scroll $direction failed. Review the current screen below.\n\n${fresh.output}",
+                output = "Scroll $direction failed (no scrollable target accepted the action). Review the current screen below.\n\n${fresh.output}",
                 isError = true
             )
         }
         controller.settleAfterAction(baseline, SettleKind.ACTION)
-        return captureAndFormatScreen(controller, withScreenshot = withShot)
+        taskMemory.noteScrollStep(direction)
+        val fresh = captureAndFormatScreen(controller, withScreenshot = withShot)
+        val afterScreen = lastScreen
+        val afterFp = afterScreen?.let { ScrollContainerDetector.containerFingerprint(it, targetNode) }
+        val containerNote = if (targetNode != null) {
+            val cls = targetNode.className?.substringAfterLast('.') ?: "Container"
+            val idxNote = resolvedIdx ?: detectedContainer?.first
+            "target=$cls${idxNote?.let { " [$it]" }.orEmpty()}"
+        } else {
+            "target=screen"
+        }
+        val movedNote = if (afterFp != null && afterFp == beforeFp) "unchanged (may be at boundary)" else "moved"
+        val ledgerNote = afterScreen?.let {
+            val added = taskMemory.extractAndRecordFromViewport(it, targetNode)
+            if (added.isNotEmpty()) "; ledger +${added.size} new (total ${taskMemory.itemCount})" else ""
+        }.orEmpty()
+        return fresh.copy(
+            output = "[assert: scroll $direction $containerNote, $movedNote$ledgerNote]\n\n${fresh.output}"
+        )
+    }
+
+    /**
+     * Deterministic controller-driven scroll-and-collect loop:
+     * - Detects the actual scrollable container (RecyclerView/LazyColumn/ScrollView/WebView).
+     * - Tries programmatic ACTION_SCROLL_FORWARD first, falling back to bounded gestures.
+     * - Waits for UI settle + brief async pagination window after each scroll.
+     * - Verifies end-of-list via container fingerprints & consecutive no-change streak (never swipe count).
+     * - Canonicalizes & deduplicates every item inside TaskMemory to survive virtualized recycling.
+     * - Returns a compact ledger summary + viewport diff + current valid indices.
+     */
+    private suspend fun executeScrollAndCollect(
+        controller: DeviceController,
+        args: JsonObject,
+        withShot: Boolean,
+        onStatusUpdate: ((String) -> Unit)?
+    ): PhoneUseToolResult {
+        val direction = args["direction"]?.jsonPrimitive?.contentOrNull?.lowercase() ?: "down"
+        val maxScrolls = (args["max_scrolls"]?.jsonPrimitive?.intOrNull ?: 15).coerceIn(1, 30)
+        val findText = args["find_text"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+        val explicitIdx = args["index"]?.jsonPrimitive?.intOrNull
+        val resetLedger = args["reset_ledger"]?.jsonPrimitive?.booleanOrNull ?: false
+        if (resetLedger) taskMemory.reset()
+
+        var currentScreen = TreeCompressor.compress(controller.snapshot())
+        lastScreen = currentScreen
+        val initialContainerPair = if (explicitIdx != null) {
+            currentScreen.elements[explicitIdx]?.let { explicitIdx to it }
+        } else if (direction == "left" || direction == "right") {
+            ScrollContainerDetector.findTopHorizontalBars(currentScreen, maxTopFraction = 0.7f).firstOrNull()
+        } else {
+            ScrollContainerDetector.findPrimaryVerticalContainer(currentScreen)
+        }
+        val targetContainerIdx = initialContainerPair?.first
+        val targetContainerNode = initialContainerPair?.second
+
+        taskMemory.recordVisitedScreen(currentScreen, targetContainerNode)
+        taskMemory.extractAndRecordFromViewport(currentScreen, targetContainerNode)
+        val startingCount = taskMemory.itemCount
+        val initialDiff = taskMemory.computeViewportDiff(currentScreen, targetContainerNode)
+
+        var lastFp = ScrollContainerDetector.containerFingerprint(currentScreen, targetContainerNode)
+        var scrollCount = 0
+        var noChangeStreak = 0
+        var stopReason = "max_scrolls reached"
+        var foundTargetMatch: String? = null
+
+        if (findText != null) {
+            foundTargetMatch = currentScreen.fullLabels.values.firstOrNull {
+                it.contains(findText, ignoreCase = true)
+            }
+            if (foundTargetMatch != null) stopReason = "target found"
+        }
+
+        while (foundTargetMatch == null && scrollCount < maxScrolls) {
+            if (ScrollContainerDetector.hasEndOfListFooter(currentScreen)) {
+                stopReason = "end-of-list footer detected"
+                break
+            }
+            scrollCount += 1
+            onStatusUpdate?.invoke("Collecting list ($scrollCount/$maxScrolls, ${taskMemory.itemCount} items)...")
+            val baseline = currentScreen.text
+            val scrolled = controller.scroll(targetContainerNode, direction)
+            if (!scrolled) {
+                stopReason = "container cannot scroll further"
+                break
+            }
+            controller.settleAfterAction(baseline, SettleKind.ACTION)
+            // Short quiet pause for async pagination (e.g. infinite-scroll WebViews/RecyclerViews)
+            delay(250)
+
+            val nextSnap = controller.snapshot()
+            currentScreen = TreeCompressor.compress(nextSnap)
+            lastScreen = currentScreen
+            taskMemory.noteScrollStep(direction)
+            taskMemory.recordVisitedScreen(currentScreen, targetContainerNode)
+
+            val newlyAdded = taskMemory.extractAndRecordFromViewport(currentScreen, targetContainerNode)
+            val nextFp = ScrollContainerDetector.containerFingerprint(currentScreen, targetContainerNode)
+
+            if (findText != null) {
+                foundTargetMatch = currentScreen.fullLabels.values.firstOrNull {
+                    it.contains(findText, ignoreCase = true)
+                }
+                if (foundTargetMatch != null) {
+                    stopReason = "target found"
+                    break
+                }
+            }
+
+            if (nextFp == lastFp && newlyAdded.isEmpty()) {
+                noChangeStreak += 1
+                if (noChangeStreak >= NO_CHANGE_STREAK_LIMIT) {
+                    stopReason = "fingerprint stabilized ($noChangeStreak unchanged scrolls)"
+                    break
+                }
+                // Extra brief wait for slow async page load before final unchanged check
+                delay(350)
+            } else {
+                noChangeStreak = 0
+            }
+            lastFp = nextFp
+        }
+
+        val endDiff = taskMemory.computeViewportDiff(currentScreen, targetContainerNode)
+        var shotBase64: String? = null
+        if (withShot && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val marks = currentScreen.elements.entries
+                .filter { (_, node) -> node.isActionable }
+                .take(MAX_MARKS)
+                .map { (i, node) -> ScreenMark(i, (node.uncovered ?: node.bounds)) }
+            val bytes = runCatching { controller.markedScreenshot(marks) }.getOrNull()
+            if (bytes != null) shotBase64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
+        }
+
+        val containerDesc = targetContainerNode?.className?.substringAfterLast('.')?.let {
+            "$it${targetContainerIdx?.let { i -> " [$i]" }.orEmpty()}"
+        } ?: "screen"
+        val collectedNew = taskMemory.itemCount - startingCount
+        val output = buildString {
+            appendLine("scroll_and_collect finished: container=$containerDesc, scrolls=$scrollCount, stop_reason=\"$stopReason\", new_items=$collectedNew, total_unique=${taskMemory.itemCount}")
+            if (foundTargetMatch != null) {
+                appendLine("Matched target \"$findText\": \"$foundTargetMatch\"")
+            }
+            appendLine(taskMemory.compactLedgerSummary(maxItems = 50))
+            val diffItems = (if (scrollCount == 0) initialDiff else endDiff).take(20)
+            if (diffItems.isNotEmpty()) {
+                appendLine("--- VIEWPORT DIFF (latest frame) ---")
+                diffItems.forEach { appendLine("  + $it") }
+            }
+            appendLine("--- CURRENT VISIBLE SCREEN (indices valid for actions) ---")
+            append(currentScreen.text)
+            if (shotBase64 != null) append("\n[Set-of-Mark annotated screenshot attached]")
+        }
+        return PhoneUseToolResult(output = output, isError = false, screenshotBase64 = shotBase64)
+    }
+
+    /**
+     * Merges structured items extracted by the LLM (map-reduce pass) into the externalized
+     * TaskMemory ledger with deterministic canonicalization and deduplication.
+     */
+    private fun executeRecordItems(args: JsonObject): PhoneUseToolResult {
+        val arr = args["items"] as? JsonArray
+            ?: return PhoneUseToolResult("Missing required 'items' array.", isError = true)
+        val sourceScreen = args["source_screen"]?.jsonPrimitive?.contentOrNull?.trim()
+            ?: lastScreen?.packageName.orEmpty().ifBlank { "manual" }
+        val toAdd = mutableListOf<ExtractedItem>()
+        for (el in arr) {
+            val obj = el as? JsonObject ?: continue
+            val title = obj["title"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+            if (title.isEmpty()) continue
+            val price = obj["price"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+            val subtitle = obj["subtitle"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+            val sponsored = obj["sponsored"]?.jsonPrimitive?.booleanOrNull ?: false
+            toAdd.add(
+                ExtractedItem(
+                    key = "",
+                    title = title,
+                    normalizedTitle = "",
+                    price = price,
+                    subtitle = subtitle,
+                    isSponsored = sponsored,
+                    sourceScreen = sourceScreen
+                )
+            )
+        }
+        val added = taskMemory.recordItems(toAdd)
+        return PhoneUseToolResult(
+            output = "Recorded $added new unique item${if (added == 1) "" else "s"} (${toAdd.size - added} duplicate${if (toAdd.size - added == 1) "" else "s"} merged).\n${taskMemory.compactLedgerSummary()}"
+        )
+    }
+
+    /**
+     * Deterministically opens the toolbar overflow menu (`More options`, `⋮`, or top-right icon).
+     */
+    private suspend fun executeOpenOverflow(
+        controller: DeviceController,
+        withShot: Boolean
+    ): PhoneUseToolResult {
+        val before = TreeCompressor.compress(controller.snapshot())
+        lastScreen = before
+        val overflow = ControlDiscovery.findOverflowCandidate(before)
+            ?: run {
+                val cropped = if (withShot && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    runCatching { controller.croppedScreenshot(ControlDiscovery.headerCropBounds(before)) }
+                        .getOrNull()?.let { Base64.encodeToString(it, Base64.NO_WRAP) }
+                } else null
+                return PhoneUseToolResult(
+                    output = "No overflow menu button found in header tree.${if (cropped != null) " [Cropped top-bar screenshot attached for targeted visual inspection]" else ""}\n\n${before.text}",
+                    isError = true,
+                    screenshotBase64 = cropped
+                )
+            }
+        val (tx, ty) = before.tapPoint(overflow.index)
+        val ok = controller.click(overflow.node, long = false) || controller.tap(tx, ty)
+        if (!ok) {
+            return PhoneUseToolResult("Failed to open overflow menu (${overflow.label}).", isError = true)
+        }
+        controller.settleAfterAction(before.text, SettleKind.ACTION)
+        val fresh = captureAndFormatScreen(controller, withScreenshot = withShot)
+        val assertion = buildPostActionAssertion(before, lastScreen)
+        return fresh.copy(
+            output = "Opened overflow candidate [${overflow.index}] \"${overflow.label}\" (${overflow.reason}). $assertion\n\n${fresh.output}"
+        )
+    }
+
+    /**
+     * Bounded deterministic discovery sub-routine for Sort/Filter controls:
+     * 0. Checks TransitionCache for a previously discovered path on this package.
+     * 1. Ranks candidates on the current screen (text, contentDescription, tooltipText, viewId, structure).
+     * 2. Horizontally scrolls top chip bars if present.
+     * 3. Checks the toolbar overflow menu (backing out cleanly if absent).
+     * 4. Checks a primary Filter button to reveal a sheet containing Sort options.
+     * 5. If the header has zero labeled interactive nodes, crops ONLY the top bar for targeted VLM check.
+     */
+    private suspend fun executeFindSortFilter(
+        controller: DeviceController,
+        args: JsonObject,
+        withShot: Boolean,
+        onStatusUpdate: ((String) -> Unit)?
+    ): PhoneUseToolResult {
+        val goal = args["goal"]?.jsonPrimitive?.contentOrNull?.trim()?.ifEmpty { "sort" } ?: "sort"
+        val openIfFound = args["open"]?.jsonPrimitive?.booleanOrNull ?: true
+        val initialScreen = TreeCompressor.compress(controller.snapshot())
+        lastScreen = initialScreen
+        val pkg = initialScreen.packageName.orEmpty()
+
+        // 0. Check cached transition path for this package + goal
+        val cached = ControlDiscovery.getCachedPath(pkg, goal)
+        if (cached != null) {
+            val cachedIdx = findElementIndexBySelector(initialScreen, cached.label, cached.viewId, cached.className)
+            if (cachedIdx != null) {
+                val node = initialScreen.elements[cachedIdx]
+                if (openIfFound && node != null) {
+                    val (tx, ty) = initialScreen.tapPoint(cachedIdx)
+                    controller.click(node, long = false) || controller.tap(tx, ty)
+                    controller.settleAfterAction(initialScreen.text, SettleKind.ACTION)
+                    val fresh = captureAndFormatScreen(controller, withScreenshot = withShot)
+                    return fresh.copy(
+                        output = "Opened cached $goal control \"${cached.label}\" (strategy=${cached.strategy}).\n\n${fresh.output}"
+                    )
+                }
+                return PhoneUseToolResult(
+                    output = "Found cached $goal control at [$cachedIdx] \"${cached.label}\" (strategy=${cached.strategy}).\n\n${initialScreen.text}"
+                )
+            }
+        }
+
+        // 1. Direct candidate scan on frame 1
+        val direct = ControlDiscovery.rankSortFilterCandidates(initialScreen, goal)
+        val topDirect = direct.firstOrNull { it.score >= 70 }
+        if (topDirect != null) {
+            ControlDiscovery.cachePath(
+                CachedControlPath(pkg, goal, DiscoveryStrategy.DIRECT_NODE, topDirect.label, topDirect.node.viewId, topDirect.node.className)
+            )
+            if (openIfFound) {
+                val (tx, ty) = initialScreen.tapPoint(topDirect.index)
+                controller.click(topDirect.node, long = false) || controller.tap(tx, ty)
+                controller.settleAfterAction(initialScreen.text, SettleKind.ACTION)
+                val fresh = captureAndFormatScreen(controller, withScreenshot = withShot)
+                return fresh.copy(
+                    output = "Found and opened $goal control [${topDirect.index}] \"${topDirect.label}\" (score=${topDirect.score}, ${topDirect.reason}).\n\n${fresh.output}"
+                )
+            }
+            return formatCandidatesResult(goal, direct, initialScreen)
+        }
+
+        // 2. Bounded horizontal scroll on top chip bar(s)
+        val chipBars = ScrollContainerDetector.findTopHorizontalBars(initialScreen)
+        if (chipBars.isNotEmpty()) {
+            onStatusUpdate?.invoke("Checking top chip bar for $goal...")
+            val (_, barNode) = chipBars.first()
+            for (step in 1..2) {
+                val before = lastScreen ?: initialScreen
+                val moved = controller.scroll(barNode, "right")
+                if (!moved) break
+                controller.settleAfterAction(before.text, SettleKind.ACTION)
+                val scrolledScreen = TreeCompressor.compress(controller.snapshot())
+                lastScreen = scrolledScreen
+                val foundInBar = ControlDiscovery.rankSortFilterCandidates(scrolledScreen, goal)
+                val winner = foundInBar.firstOrNull { it.score >= 70 }
+                if (winner != null) {
+                    ControlDiscovery.cachePath(
+                        CachedControlPath(pkg, goal, DiscoveryStrategy.HORIZONTAL_CHIP_BAR, winner.label, winner.node.viewId, winner.node.className)
+                    )
+                    if (openIfFound) {
+                        val (tx, ty) = scrolledScreen.tapPoint(winner.index)
+                        controller.click(winner.node, long = false) || controller.tap(tx, ty)
+                        controller.settleAfterAction(scrolledScreen.text, SettleKind.ACTION)
+                        val fresh = captureAndFormatScreen(controller, withScreenshot = withShot)
+                        return fresh.copy(
+                            output = "Found $goal control in top chip bar (scroll $step): \"${winner.label}\".\n\n${fresh.output}"
+                        )
+                    }
+                    return formatCandidatesResult(goal, foundInBar, scrolledScreen)
+                }
+            }
+        }
+
+        // 3. Check toolbar overflow menu (backing out cleanly if the target isn't inside)
+        val screenForOverflow = lastScreen ?: initialScreen
+        val overflow = ControlDiscovery.findOverflowCandidate(screenForOverflow)
+        if (overflow != null && overflow.score >= 85) {
+            onStatusUpdate?.invoke("Checking overflow menu for $goal...")
+            val (ox, oy) = screenForOverflow.tapPoint(overflow.index)
+            if (controller.click(overflow.node, long = false) || controller.tap(ox, oy)) {
+                controller.settleAfterAction(screenForOverflow.text, SettleKind.ACTION)
+                val menuScreen = TreeCompressor.compress(controller.snapshot())
+                lastScreen = menuScreen
+                val inMenu = ControlDiscovery.rankSortFilterCandidates(menuScreen, goal)
+                val menuWinner = inMenu.firstOrNull { it.score >= 70 }
+                if (menuWinner != null) {
+                    ControlDiscovery.cachePath(
+                        CachedControlPath(pkg, goal, DiscoveryStrategy.OVERFLOW_MENU, menuWinner.label, menuWinner.node.viewId, menuWinner.node.className)
+                    )
+                    if (openIfFound) {
+                        val (mx, my) = menuScreen.tapPoint(menuWinner.index)
+                        controller.click(menuWinner.node, long = false) || controller.tap(mx, my)
+                        controller.settleAfterAction(menuScreen.text, SettleKind.ACTION)
+                        val fresh = captureAndFormatScreen(controller, withScreenshot = withShot)
+                        return fresh.copy(
+                            output = "Found $goal control in overflow menu: \"${menuWinner.label}\".\n\n${fresh.output}"
+                        )
+                    }
+                    return formatCandidatesResult(goal, inMenu, menuScreen)
+                } else {
+                    controller.globalAction(GlobalAction.BACK)
+                    controller.settleAfterAction(menuScreen.text, SettleKind.ACTION)
+                    lastScreen = TreeCompressor.compress(controller.snapshot())
+                }
+            }
+        }
+
+        // 4. If looking for sort, try opening a primary Filter sheet if present
+        val currentForSheet = lastScreen ?: initialScreen
+        if (!goal.contains("filter", ignoreCase = true)) {
+            val filterCandidate = ControlDiscovery.rankSortFilterCandidates(currentForSheet, "filter")
+                .firstOrNull { it.score >= 70 }
+            if (filterCandidate != null) {
+                ControlDiscovery.cachePath(
+                    CachedControlPath(pkg, goal, DiscoveryStrategy.FILTER_SHEET, filterCandidate.label, filterCandidate.node.viewId, filterCandidate.node.className)
+                )
+                if (openIfFound) {
+                    val (fx, fy) = currentForSheet.tapPoint(filterCandidate.index)
+                    controller.click(filterCandidate.node, long = false) || controller.tap(fx, fy)
+                    controller.settleAfterAction(currentForSheet.text, SettleKind.ACTION)
+                    val fresh = captureAndFormatScreen(controller, withScreenshot = withShot)
+                    return fresh.copy(
+                        output = "Opened Filter sheet [${filterCandidate.index}] \"${filterCandidate.label}\" to look for $goal options.\n\n${fresh.output}"
+                    )
+                }
+            }
+        }
+
+        // 5. Targeted header crop only when the header yields zero labeled interactive candidates
+        val finalScreen = lastScreen ?: initialScreen
+        val cropB64 = if (withShot && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && ControlDiscovery.hasAmbiguousHeader(finalScreen)) {
+            runCatching { controller.croppedScreenshot(ControlDiscovery.headerCropBounds(finalScreen)) }
+                .getOrNull()?.let { Base64.encodeToString(it, Base64.NO_WRAP) }
+        } else null
+
+        val note = if (cropB64 != null) {
+            "No $goal control found deterministically (header has zero labeled controls). [Cropped top-bar screenshot attached for targeted visual inspection]"
+        } else if (direct.isNotEmpty()) {
+            val summary = direct.take(5).joinToString("; ") { "[${it.index}] \"${it.label}\" (score=${it.score}, ${it.reason})" }
+            "No high-confidence $goal control found. Weak candidates: $summary"
+        } else {
+            "No $goal or filter control found after checking current screen, top chip bar, and overflow menu."
+        }
+        return PhoneUseToolResult(
+            output = "$note\n\n${finalScreen.text}",
+            isError = false,
+            screenshotBase64 = cropB64
+        )
+    }
+
+    private fun formatCandidatesResult(
+        goal: String,
+        candidates: List<ControlCandidate>,
+        screen: CompressedScreen
+    ): PhoneUseToolResult {
+        val listText = candidates.take(8).joinToString("\n") {
+            "  - [${it.index}] \"${it.label}\" (${it.zone}, score=${it.score}, ${it.reason})"
+        }
+        return PhoneUseToolResult(
+            output = "Ranked $goal candidates:\n$listText\n\n${screen.text}"
+        )
     }
 
     private suspend fun executeSwipe(
@@ -754,7 +1227,22 @@ class PhoneUseToolExecutor(
         val ok = controller.globalAction(action)
         if (!ok) return PhoneUseToolResult("Failed to press key '$key'.", isError = true)
         controller.settleAfterAction(baseline, SettleKind.ACTION)
-        return captureAndFormatScreen(controller, withScreenshot = withShot)
+        val fresh = captureAndFormatScreen(controller, withScreenshot = withShot)
+        if (action == GlobalAction.BACK) {
+            val popped = taskMemory.popBackStack()
+            if (popped != null) {
+                val afterSig = lastScreen?.let { ScrollContainerDetector.containerFingerprint(it) }
+                val matchNote = if (afterSig == popped.screenSignature) {
+                    "matched previous screen"
+                } else {
+                    "screen differs from snapshot (expected: ${popped.labelDigest.ifBlank { "previous screen" }})"
+                }
+                return fresh.copy(
+                    output = "[back-stack: resumed at offset ${popped.scrollOffsetSteps}; $matchNote]\n\n${fresh.output}"
+                )
+            }
+        }
+        return fresh
     }
 
     private suspend fun executeOpenApp(
@@ -940,6 +1428,10 @@ class PhoneUseToolExecutor(
         }
 
         val resumedDeferred = CompletableDeferred<Boolean>()
+        val svc = NovoBotAccessibilityService.instance
+        svc?.setOnDisconnectedListener {
+            resumedDeferred.complete(false)
+        }
         overlay.showLoginHandoffPrompt(
             message = reason,
             onResume = { resumedDeferred.complete(true) },
@@ -951,6 +1443,7 @@ class PhoneUseToolExecutor(
         val shouldResume = try {
             resumedDeferred.await()
         } finally {
+            svc?.setOnDisconnectedListener(null)
             overlay.hideLoginHandoffPrompt()
         }
         if (!shouldResume) {
@@ -980,6 +1473,10 @@ class PhoneUseToolExecutor(
         }
 
         val resumedDeferred = CompletableDeferred<Boolean>()
+        val svc = NovoBotAccessibilityService.instance
+        svc?.setOnDisconnectedListener {
+            resumedDeferred.complete(false)
+        }
         overlay.showLoginHandoffPrompt(
             title = "Manual Focus Needed — Automation Paused",
             message = promptMessage,
@@ -992,6 +1489,7 @@ class PhoneUseToolExecutor(
         val shouldResume = try {
             resumedDeferred.await()
         } finally {
+            svc?.setOnDisconnectedListener(null)
             overlay.hideLoginHandoffPrompt()
         }
         if (!shouldResume) {
@@ -1093,8 +1591,9 @@ class PhoneUseToolExecutor(
 
     companion object {
         private const val MAX_MARKS = 120
+        private const val NO_CHANGE_STREAK_LIMIT = 2
 
-        private val SELECTOR_TOOLS = setOf("tap", "long_press", "type_text", "scroll")
+        private val SELECTOR_TOOLS = setOf("tap", "click_node", "long_press", "type_text", "scroll")
 
         internal fun hasStableSelector(args: JsonObject): Boolean {
             val hasLabel = !args["target"]?.jsonPrimitive?.contentOrNull.isNullOrBlank()
@@ -1215,8 +1714,9 @@ class PhoneUseToolExecutor(
         }
 
         val TOOL_NAMES: Set<String> = setOf(
-            "get_screen", "tap", "long_press", "type_text", "scroll", "swipe",
-            "pinch", "rotate", "two_finger_swipe", "press_key", "open_app",
+            "get_screen", "tap", "click_node", "long_press", "type_text", "scroll",
+            "scroll_and_collect", "record_items", "find_sort_filter", "open_overflow",
+            "swipe", "pinch", "rotate", "two_finger_swipe", "press_key", "open_app",
             "open_uri", "list_apps", "screenshot", "wait", "batch",
             "request_user_login", "device_info"
         )
@@ -1323,7 +1823,7 @@ class PhoneUseToolExecutor(
             ),
             OpenAIToolSchema(
                 name = "scroll",
-                description = "Scroll a scrollable container by [index], or scroll the screen center if index is omitted.",
+                description = "Scroll a scrollable container by [index], or auto-detect the primary scroll container if index is omitted. Uses semantic ACTION_SCROLL_FORWARD first with bounded gesture fallback.",
                 parameters = schema(
                     required = listOf("direction"),
                     props = mapOf(
@@ -1331,6 +1831,58 @@ class PhoneUseToolExecutor(
                         "direction" to enumProp("Scroll direction.", listOf("up", "down", "left", "right"))
                     )
                 )
+            ),
+            OpenAIToolSchema(
+                name = "scroll_and_collect",
+                description = "Deterministically scroll the primary list/container (RecyclerView, ScrollView, WebView) until the fingerprint stabilizes, an end-of-list footer appears, or find_text is matched. Deduplicates items inside TaskMemory and returns a compact ledger summary plus the current viewport.",
+                parameters = schema(
+                    props = mapOf(
+                        "direction" to enumProp("Scroll direction (default down).", listOf("down", "up", "right", "left")),
+                        "index" to prop("integer", "Optional explicit scrollable container index."),
+                        "max_scrolls" to prop("integer", "Max scrolls to perform (default 15, max 30)."),
+                        "find_text" to prop("string", "Optional substring to stop early once found."),
+                        "reset_ledger" to prop("boolean", "Clear previously collected items in TaskMemory before starting.")
+                    )
+                )
+            ),
+            OpenAIToolSchema(
+                name = "record_items",
+                description = "Save structured extracted items into the app-side TaskMemory ledger with automatic canonicalization and deduplication across screens (use for multi-screen lists, prices, or comparisons).",
+                parameters = schema(
+                    required = listOf("items"),
+                    props = mapOf(
+                        "source_screen" to prop("string", "Optional source app/screen name."),
+                        "items" to buildJsonObject {
+                            put("type", "array")
+                            put("description", "Extracted item objects to merge into the ledger.")
+                            putJsonObject("items") {
+                                put("type", "object")
+                                putJsonObject("properties") {
+                                    put("title", prop("string", "Item title/name."))
+                                    put("price", prop("string", "Optional price text."))
+                                    put("subtitle", prop("string", "Optional rating/details/metadata."))
+                                    put("sponsored", prop("boolean", "True if tagged Sponsored/Ad."))
+                                }
+                                putJsonArray("required") { add(JsonPrimitive("title")) }
+                            }
+                        }
+                    )
+                )
+            ),
+            OpenAIToolSchema(
+                name = "find_sort_filter",
+                description = "Deterministically locate (and optionally open) Sort or Filter controls: checks transition cache, ranks tree nodes (text/desc/tooltip/viewId), horizontally scrolls top chip bars, checks overflow menus, checks Filter sheets, and crops only the top header if icon-only.",
+                parameters = schema(
+                    props = mapOf(
+                        "goal" to prop("string", "Control goal: 'sort' or 'filter' (default 'sort')."),
+                        "open" to prop("boolean", "Tap/open the discovered control automatically (default true).")
+                    )
+                )
+            ),
+            OpenAIToolSchema(
+                name = "open_overflow",
+                description = "Deterministically locate and open the toolbar overflow menu (More options, three-dots, or top-right icon button).",
+                parameters = schema()
             ),
             OpenAIToolSchema(
                 name = "swipe",

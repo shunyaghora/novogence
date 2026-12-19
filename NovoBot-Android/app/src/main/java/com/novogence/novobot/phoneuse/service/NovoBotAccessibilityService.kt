@@ -36,9 +36,23 @@ class NovoBotAccessibilityService : AccessibilityService() {
     }
 
     fun isConnectionLive(): Boolean = try {
-        serviceInfo != null
+        serviceInfo != null && windows != null
     } catch (_: RuntimeException) {
         false
+    }
+
+    /**
+     * Verifies Accessibility windows are live and refreshes ignored overlay/system windows
+     * so automation recovers cleanly after OEM memory pressure or permission dialogs.
+     */
+    fun verifyWindowState(): Boolean {
+        return try {
+            if (serviceInfo == null) return false
+            refreshIgnoredWindows()
+            windows != null
+        } catch (_: RuntimeException) {
+            false
+        }
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
@@ -90,7 +104,16 @@ class NovoBotAccessibilityService : AccessibilityService() {
         super.onDestroy()
     }
 
+    @Volatile
+    private var onDisconnectedCallback: (() -> Unit)? = null
+
+    fun setOnDisconnectedListener(listener: (() -> Unit)?) {
+        onDisconnectedCallback = listener
+    }
+
     private fun clear() {
+        onDisconnectedCallback?.invoke()
+        onDisconnectedCallback = null
         overlay?.destroy()
         overlay = null
         controller.overlay = null
