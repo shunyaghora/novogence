@@ -60,7 +60,7 @@ object ScrollConfig {
 
 /**
  * Controls whether NovoBot pauses automation to show the bottom-anchored Manual Focus dialog
- * when taps fail after automatic retries. Disabled by default to match OpenPhoneUse's flow.
+ * when taps fail after automatic retries. Disabled by default so taps fall back non-interactively.
  */
 object ManualFocusConfig {
     @Volatile

@@ -41,6 +41,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -179,9 +180,14 @@ fun ToolCallCard(
                     style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
+                val context = LocalContext.current
+                val linkColor = MaterialTheme.colorScheme.primary
+                val prettyArgs = remember(record.argumentsJSON) { formatPrettyJson(record.argumentsJSON) }
                 SelectionContainer {
                     Text(
-                        text = remember(record.argumentsJSON) { formatPrettyJson(record.argumentsJSON) },
+                        text = LinkUtils.buildLinkifiedAnnotatedString(prettyArgs, linkColor) { url ->
+                            LinkUtils.openHttpUrl(context, url)
+                        },
                         style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
                         modifier = Modifier
                             .fillMaxWidth()
@@ -211,7 +217,9 @@ fun ToolCallCard(
                     ) {
                         SelectionContainer {
                             Text(
-                                text = output,
+                                text = LinkUtils.buildLinkifiedAnnotatedString(output, linkColor) { url ->
+                                    LinkUtils.openHttpUrl(context, url)
+                                },
                                 style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace)
                             )
                         }

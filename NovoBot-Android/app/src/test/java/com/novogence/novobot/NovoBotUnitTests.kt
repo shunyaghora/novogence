@@ -662,6 +662,7 @@ class NovoBotUnitTests {
         val linkUtils = com.novogence.novobot.ui.components.LinkUtils
         val payload = """
             {"auth_url":"https:\/\/accounts.example.com\/oauth\/authorize?client_id=novobot\u0026scope=mcp",
+             "reason":"Visit https://mcp.example.com/auth\u002fstart\nThen approve",
              "docs":"See https://novogence.com/docs.",
              "bad":"javascript:alert(1)"}
         """.trimIndent()
@@ -669,11 +670,13 @@ class NovoBotUnitTests {
         assertEquals(
             listOf(
                 "https://accounts.example.com/oauth/authorize?client_id=novobot&scope=mcp",
+                "https://mcp.example.com/auth/start",
                 "https://novogence.com/docs"
             ),
             urls
         )
         assertTrue(linkUtils.isOAuthOrAuthUrl(urls[0]))
-        assertEquals(false, linkUtils.isOAuthOrAuthUrl(urls[1]))
+        assertTrue(linkUtils.isOAuthOrAuthUrl(urls[1]))
+        assertEquals(false, linkUtils.isOAuthOrAuthUrl(urls[2]))
     }
 }

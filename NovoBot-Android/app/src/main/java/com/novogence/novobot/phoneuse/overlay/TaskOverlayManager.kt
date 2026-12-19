@@ -592,7 +592,70 @@ class TaskOverlayManager(private val service: NovoBotAccessibilityService) : Ove
             card.addView(riskBox)
         }
 
-        // Arguments JSON (scrollable)
+        // Prominent visible & clickable OAuth / HTTP links ABOVE the scrollable payload so long JSON
+        // never pushes the link or action buttons off-screen.
+        if (detectedUrls.isNotEmpty()) {
+            detectedUrls.take(3).forEach { url ->
+                val isAuth = LinkUtils.isOAuthOrAuthUrl(url)
+                val urlCard = LinearLayout(service).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setPadding(dp(12), dp(10), dp(12), dp(10))
+                    background = GradientDrawable().apply {
+                        shape = GradientDrawable.RECTANGLE
+                        cornerRadius = dp(10).toFloat()
+                        setColor(if (dark) Color.parseColor("#260284C7") else Color.parseColor("#140284C7"))
+                        setStroke(dp(1), Color.parseColor("#660284C7"))
+                    }
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    ).apply {
+                        bottomMargin = dp(10)
+                    }
+                }
+                urlCard.addView(TextView(service).apply {
+                    text = url
+                    setTextColor(linkColor)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                    typeface = Typeface.MONOSPACE
+                    paintFlags = paintFlags or android.graphics.Paint.UNDERLINE_TEXT_FLAG
+                    maxLines = 3
+                    ellipsize = TextUtils.TruncateAt.MIDDLE
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    ).apply {
+                        bottomMargin = dp(8)
+                    }
+                    setOnClickListener {
+                        if (LinkUtils.openHttpUrl(service, url)) {
+                            onLinkOpened?.invoke()
+                        }
+                    }
+                })
+                urlCard.addView(TextView(service).apply {
+                    text = if (isAuth) "Open OAuth Authentication Link" else "Open Link in Browser"
+                    gravity = Gravity.CENTER
+                    setTextColor(Color.WHITE)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                    typeface = Typeface.DEFAULT_BOLD
+                    setPadding(dp(14), dp(9), dp(14), dp(9))
+                    background = GradientDrawable().apply {
+                        shape = GradientDrawable.RECTANGLE
+                        cornerRadius = dp(9).toFloat()
+                        setColor(Color.parseColor("#FF0284C7"))
+                    }
+                    setOnClickListener {
+                        if (LinkUtils.openHttpUrl(service, url)) {
+                            onLinkOpened?.invoke()
+                        }
+                    }
+                })
+                card.addView(urlCard)
+            }
+        }
+
+        // Arguments JSON (scrollable, strictly capped height so buttons stay visible)
         val argsLabel = TextView(service).apply {
             text = "Action Details"
             setTextColor(textSecondary)
@@ -607,7 +670,15 @@ class TaskOverlayManager(private val service: NovoBotAccessibilityService) : Ove
         }
         card.addView(argsLabel)
 
-        val scrollContainer = ScrollView(service).apply {
+        val maxScrollHeight = minOf(dp(180), (service.resources.displayMetrics.heightPixels * 0.25f).toInt())
+        val scrollContainer = object : ScrollView(service) {
+            override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                super.onMeasure(
+                    widthMeasureSpec,
+                    View.MeasureSpec.makeMeasureSpec(maxScrollHeight, View.MeasureSpec.AT_MOST)
+                )
+            }
+        }.apply {
             background = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
                 cornerRadius = dp(10).toFloat()
@@ -632,37 +703,6 @@ class TaskOverlayManager(private val service: NovoBotAccessibilityService) : Ove
         }
         scrollContainer.addView(argsView)
         card.addView(scrollContainer)
-
-        if (detectedUrls.isNotEmpty()) {
-            detectedUrls.take(3).forEach { url ->
-                val isAuth = LinkUtils.isOAuthOrAuthUrl(url)
-                val openBtn = TextView(service).apply {
-                    text = if (isAuth) "Open OAuth Authentication Link" else "Open Link in Browser"
-                    gravity = Gravity.CENTER
-                    setTextColor(Color.WHITE)
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-                    typeface = Typeface.DEFAULT_BOLD
-                    setPadding(dp(14), dp(10), dp(14), dp(10))
-                    background = GradientDrawable().apply {
-                        shape = GradientDrawable.RECTANGLE
-                        cornerRadius = dp(10).toFloat()
-                        setColor(Color.parseColor("#FF0284C7"))
-                    }
-                    layoutParams = LinearLayout.LayoutParams(
-                        LinearLayout.LayoutParams.MATCH_PARENT,
-                        LinearLayout.LayoutParams.WRAP_CONTENT
-                    ).apply {
-                        bottomMargin = dp(10)
-                    }
-                    setOnClickListener {
-                        if (LinkUtils.openHttpUrl(service, url)) {
-                            onLinkOpened?.invoke()
-                        }
-                    }
-                }
-                card.addView(openBtn)
-            }
-        }
 
         // Action buttons
         val buttonRow = LinearLayout(service).apply {
@@ -793,6 +833,22 @@ class TaskOverlayManager(private val service: NovoBotAccessibilityService) : Ove
 
         handoffUrls.take(2).forEach { url ->
             val isAuth = LinkUtils.isOAuthOrAuthUrl(url)
+            card.addView(TextView(service).apply {
+                text = url
+                setTextColor(Color.parseColor("#FF60A5FA"))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                typeface = Typeface.MONOSPACE
+                paintFlags = paintFlags or android.graphics.Paint.UNDERLINE_TEXT_FLAG
+                maxLines = 2
+                ellipsize = TextUtils.TruncateAt.MIDDLE
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    bottomMargin = dp(6)
+                }
+                setOnClickListener { LinkUtils.openHttpUrl(service, url) }
+            })
             card.addView(TextView(service).apply {
                 text = if (isAuth) "Open OAuth Authentication Link" else "Open Link"
                 gravity = Gravity.CENTER
@@ -967,7 +1023,7 @@ class TaskOverlayManager(private val service: NovoBotAccessibilityService) : Ove
     }
 
     /**
-     * Exact port of OpenPhoneUse's OverlayManager.passThrough:
+     * Temporarily hides the floating HUD before dispatching a gesture:
      * Makes the floating HUD non-touchable and invisible AND waits for the window frame commit
      * (not just a fixed delay) before dispatching a gesture, so taps near the top of the screen
      * (e.g. static search bars) never get swallowed by the overlay.

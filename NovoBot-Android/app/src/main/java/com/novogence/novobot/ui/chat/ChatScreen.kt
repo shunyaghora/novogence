@@ -8,6 +8,7 @@ import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -18,6 +19,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -29,6 +31,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
@@ -39,7 +42,6 @@ import androidx.compose.material.icons.filled.Extension
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MicOff
-import androidx.compose.material.icons.filled.OpenInNew
 import androidx.compose.material.icons.filled.PanTool
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Schedule
@@ -865,8 +867,10 @@ private fun ApprovalModalDialog(
             val linkColor = MaterialTheme.colorScheme.primary
             val riskText = approval.request.riskSummary
             val argsText = approval.request.argumentsJSON.ifBlank { "{}" }
-            val detectedUrls = remember(approval.request.serverName, riskText, argsText) {
-                LinkUtils.extractHttpUrls(listOfNotNull(riskText, argsText).joinToString("\n"))
+            val detectedUrls = remember(approval.request.serverName, approval.request.toolDisplayName, riskText, argsText) {
+                LinkUtils.extractHttpUrls(
+                    listOfNotNull(approval.request.toolDisplayName, riskText, argsText).joinToString("\n")
+                )
             }
             Column(
                 modifier = Modifier
@@ -881,7 +885,9 @@ private fun ApprovalModalDialog(
                 )
                 riskText?.let { risk ->
                     Text(
-                        text = LinkUtils.buildLinkifiedAnnotatedString(risk, linkColor),
+                        text = LinkUtils.buildLinkifiedAnnotatedString(risk, linkColor) { url ->
+                            LinkUtils.openHttpUrl(context, url)
+                        },
                         style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold),
                         color = Color(0xFFB45309),
                         modifier = Modifier
@@ -892,31 +898,57 @@ private fun ApprovalModalDialog(
                             .padding(10.dp)
                     )
                 }
-                Text(
-                    text = LinkUtils.buildLinkifiedAnnotatedString(argsText, linkColor),
-                    style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
-                    maxLines = if (detectedUrls.isNotEmpty()) Int.MAX_VALUE else 8,
-                    overflow = if (detectedUrls.isNotEmpty()) TextOverflow.Clip else TextOverflow.Ellipsis,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(MaterialTheme.colorScheme.surfaceVariant)
-                        .padding(10.dp)
-                )
                 detectedUrls.take(3).forEach { url ->
                     val isAuth = LinkUtils.isOAuthOrAuthUrl(url)
-                    OutlinedButton(
-                        onClick = { LinkUtils.openHttpUrl(context, url) },
-                        modifier = Modifier.fillMaxWidth()
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(linkColor.copy(alpha = 0.08f))
+                            .border(1.dp, linkColor.copy(alpha = 0.35f), RoundedCornerShape(10.dp))
+                            .padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        Icon(
-                            imageVector = Icons.Default.OpenInNew,
-                            contentDescription = null,
-                            modifier = Modifier.size(16.dp)
+                        Text(
+                            text = LinkUtils.buildLinkifiedAnnotatedString(url, linkColor) { target ->
+                                LinkUtils.openHttpUrl(context, target)
+                            },
+                            style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                            maxLines = 3,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { LinkUtils.openHttpUrl(context, url) }
                         )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text(if (isAuth) "Open OAuth Authentication Link" else "Open Link in Browser")
+                        Button(
+                            onClick = { LinkUtils.openHttpUrl(context, url) },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Filled.OpenInNew,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(if (isAuth) "Open OAuth Authentication Link" else "Open Link in Browser")
+                        }
                     }
+                }
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 180.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(MaterialTheme.colorScheme.surfaceVariant)
+                        .verticalScroll(rememberScrollState())
+                        .padding(10.dp)
+                ) {
+                    Text(
+                        text = LinkUtils.buildLinkifiedAnnotatedString(argsText, linkColor) { url ->
+                            LinkUtils.openHttpUrl(context, url)
+                        },
+                        style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace)
+                    )
                 }
             }
         },

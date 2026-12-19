@@ -24,6 +24,7 @@ object LinkUtils {
 
     fun normalizeJsonUrl(raw: String): String = raw
         .replace("\\/", "/")
+        .replace("\\u002f", "/", ignoreCase = true)
         .replace("\\u0026", "&", ignoreCase = true)
         .replace("\\u003d", "=", ignoreCase = true)
         .replace("\\u003f", "?", ignoreCase = true)
@@ -35,6 +36,12 @@ object LinkUtils {
             val raw = m.value
             val cutAtJson = raw.indexOfFirst { it == '"' || it == '\'' || it == '\n' || it == '\r' }
             var trimmed = if (cutAtJson >= 0) raw.substring(0, cutAtJson) else raw
+            val escapedBreak = listOf("\\n", "\\r", "\\t")
+                .mapNotNull { seq -> trimmed.indexOf(seq).takeIf { it >= 0 } }
+                .minOrNull()
+            if (escapedBreak != null) {
+                trimmed = trimmed.substring(0, escapedBreak)
+            }
             while (trimmed.isNotEmpty() && trimmed.last() in TRAILING_TRIM_CHARS) {
                 trimmed = trimmed.dropLast(1)
             }
@@ -72,7 +79,11 @@ object LinkUtils {
         }
     }
 
-    fun buildLinkifiedAnnotatedString(text: String, linkColor: Color): AnnotatedString {
+    fun buildLinkifiedAnnotatedString(
+        text: String,
+        linkColor: Color,
+        onOpenUrl: ((String) -> Unit)? = null
+    ): AnnotatedString {
         val urlMatches = findHttpUrlMatches(text)
         if (urlMatches.isEmpty()) return AnnotatedString(text)
         val linkStyle = TextLinkStyles(
@@ -85,8 +96,17 @@ object LinkUtils {
             append(text)
             for (match in urlMatches) {
                 if (match.start in 0..text.length && match.endExclusive in match.start..text.length) {
+                    val annotation = if (onOpenUrl != null) {
+                        LinkAnnotation.Url(
+                            url = match.url,
+                            styles = linkStyle,
+                            linkInteractionListener = { onOpenUrl(match.url) }
+                        )
+                    } else {
+                        LinkAnnotation.Url(url = match.url, styles = linkStyle)
+                    }
                     addLink(
-                        url = LinkAnnotation.Url(url = match.url, styles = linkStyle),
+                        url = annotation,
                         start = match.start,
                         end = match.endExclusive
                     )

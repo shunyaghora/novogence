@@ -54,7 +54,7 @@ data class PhoneUseToolResult(
 )
 
 /**
- * Executes all automated Android phone-use tools adapted from OpenPhoneUse:
+ * Executes all automated Android phone-use tools for native device control:
  * screen inspection, Set-of-Mark screenshots, gestures (tap, long press, swipe, pinch, rotate,
  * two-finger swipe), typing, scrolling, system keys, app/URI launching, batched multi-step flows,
  * and device state queries.
@@ -365,7 +365,7 @@ class PhoneUseToolExecutor(
         screen.elements[index]?.className to screen.fullLabels[index]
 
     /**
-     * Exact port of OpenPhoneUse's sameElement(index, seen, now):
+     * Matches the same UI element across screen snapshots:
      * Finds the element [index] from [seen] on the freshly read live screen [now]:
      * - same app, class, label, and bounds: at the same index, else the unique such element;
      * - else, when it only moved (list scrolled or banner shifted it): same app, non-blank
@@ -410,7 +410,7 @@ class PhoneUseToolExecutor(
         val usedIndexBasedTap = hasSelector || rawIdx != null
         val toolName = if (long) "long_press" else "tap"
 
-        // Always read the LIVE screen right before acting (OpenPhoneUse liveScreen() pattern).
+        // Always read the LIVE screen right before acting (live-screen pattern).
         val liveSnap = controller.snapshot()
         val now = TreeCompressor.compress(liveSnap)
         lastScreen = now
@@ -467,7 +467,7 @@ class PhoneUseToolExecutor(
                 if (seen == null) {
                     return PhoneUseToolResult("No screen snapshot yet. Call get_screen first.", isError = true)
                 }
-                // Match OpenPhoneUse StaleTarget(now): return the fresh live screen instead of
+                // Handle stale targets gracefully: return the fresh live screen instead of
                 // interrupting the user with a manual-focus dialog when dynamic content shifts.
                 sameElement(idx, seen, now)
                     ?: run {
@@ -499,7 +499,7 @@ class PhoneUseToolExecutor(
             lastAttemptedPoint = attemptedPoint
 
             if (!triedIndexTapOnScreen) {
-                // OpenPhoneUse pattern: click element via accessibility first; if it returns true,
+                // Semantic-first click: click element via accessibility first; if it returns true,
                 // remember clickFallback so we can re-check after settle and touch for real ONCE if ignored.
                 val clicked = controller.click(node, long = long)
                 triedIndexTapOnScreen = true
@@ -562,7 +562,7 @@ class PhoneUseToolExecutor(
             }
         }
 
-        // OpenPhoneUse settle + one extra look before firing the fallback real touch once.
+        // Settle + one extra look before firing the fallback real touch once.
         controller.settleAfterAction(baseline, SettleKind.ACTION)
         var afterScreen = TreeCompressor.compress(controller.snapshot())
         if (clickFallback != null && exactPrint(afterScreen) == baselinePrint) {

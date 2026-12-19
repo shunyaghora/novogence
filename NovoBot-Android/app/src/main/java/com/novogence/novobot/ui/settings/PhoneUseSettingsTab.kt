@@ -346,7 +346,7 @@ fun PhoneUseSettingsTab(
                         style = MaterialTheme.typography.bodyMedium
                     )
                     Text(
-                        text = "Off by default (matches OpenPhoneUse). When off, NovoBot retries 3 times and then asks the model to switch approaches instead of pausing. Login prompts stay enabled.",
+                        text = "Off by default. When off, NovoBot retries 3 times and then asks the model to switch approaches instead of pausing. Login prompts stay enabled.",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )

@@ -371,7 +371,7 @@ class ChatOrchestrator(
                         toolName != "list_apps" && toolName != "device_info" &&
                         toolName != "record_items"
                     if (isPhoneAction && ranPhoneActionInResponse) {
-                        // Exact OpenPhoneUse rule: only ONE phone action runs per response.
+                        // Safety rule: only ONE phone action runs per response.
                         val skippedMsg = "NOT RUN: only one phone action runs per response. Observe the latest screen before calling the next action."
                         val skippedRecord = ToolCallRecord(
                             id = callID,
