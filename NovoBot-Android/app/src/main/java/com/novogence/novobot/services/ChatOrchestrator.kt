@@ -354,8 +354,38 @@ class ChatOrchestrator(
                     compactOlderScreenToolMessages(apiMessages)
                 }
 
+                var ranPhoneActionInResponse = false
                 for ((callID, toolName, argsJSON) in resolvedCalls) {
                     if (!currentCoroutineContext().isActive) break
+                    val isPhoneAction = phoneUseExecutor?.isPhoneUseTool(toolName) == true &&
+                        toolName != "get_screen" && toolName != "screenshot" &&
+                        toolName != "list_apps" && toolName != "device_info"
+                    if (isPhoneAction && ranPhoneActionInResponse) {
+                        // Exact OpenPhoneUse rule: only ONE phone action runs per response.
+                        val skippedMsg = "NOT RUN: only one phone action runs per response. Observe the latest screen before calling the next action."
+                        val skippedRecord = ToolCallRecord(
+                            id = callID,
+                            toolName = toolName,
+                            displayName = phoneUseExecutor?.displayNameFor(toolName) ?: toolName,
+                            source = "Phone-Use",
+                            argumentsJSON = argsJSON,
+                            output = skippedMsg,
+                            isError = false,
+                            status = ToolCallStatus.completed
+                        )
+                        assistantMessage = assistantMessage.copy(toolCalls = assistantMessage.toolCalls + skippedRecord)
+                        onEvent(OrchestratorEvent.UpdateAssistantMessage(assistantMessage))
+                        apiMessages.add(buildJsonObject {
+                            put("role", JsonPrimitive("tool"))
+                            put("tool_call_id", JsonPrimitive(callID))
+                            put("name", JsonPrimitive(toolName))
+                            put("content", JsonPrimitive(skippedMsg))
+                        })
+                        continue
+                    }
+                    if (isPhoneAction) {
+                        ranPhoneActionInResponse = true
+                    }
                     if (phoneUseExecutor?.isPhoneUseTool(toolName) == true) {
                         ranPhoneToolThisRun = true
                     }

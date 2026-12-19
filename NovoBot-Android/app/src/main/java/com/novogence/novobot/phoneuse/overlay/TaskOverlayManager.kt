@@ -7,6 +7,7 @@ import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
@@ -27,8 +28,11 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.coroutines.resume
 
 /**
  * Floating UI overlays managed by the Accessibility Service (`TYPE_ACCESSIBILITY_OVERLAY`):
@@ -796,19 +800,43 @@ class TaskOverlayManager(private val service: NovoBotAccessibilityService) : Ove
         return container
     }
 
+    /**
+     * Exact port of OpenPhoneUse's OverlayManager.passThrough:
+     * Makes the floating HUD non-touchable and invisible AND waits for the window frame commit
+     * (not just a fixed delay) before dispatching a gesture, so taps near the top of the screen
+     * (e.g. static search bars) never get swallowed by the overlay.
+     */
     override suspend fun <T> passThrough(starts: List<Pair<Int, Int>>, block: suspend () -> T): T {
         val view = hudView
         val wasShowing = isShowing && view != null
         if (!wasShowing) return block()
-        withContext(Dispatchers.Main) {
-            view?.visibility = View.INVISIBLE
-        }
+        val targetView = view!!
+        var entered = false
         return try {
-            kotlinx.coroutines.delay(40)
+            withContext(Dispatchers.Main) {
+                val lp = targetView.layoutParams as? WindowManager.LayoutParams
+                if (lp != null) {
+                    lp.flags = lp.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+                    runCatching { wm.updateViewLayout(targetView, lp) }
+                }
+                targetView.visibility = View.INVISIBLE
+                entered = true
+            }
+            awaitFramesCommitted(listOf(targetView))
+            delay(PASS_THROUGH_APPLY_MS)
             block()
         } finally {
-            withContext(Dispatchers.Main) {
-                if (isShowing) view?.visibility = View.VISIBLE
+            if (entered) {
+                withContext(Dispatchers.Main) {
+                    if (isShowing) {
+                        val lp = targetView.layoutParams as? WindowManager.LayoutParams
+                        if (lp != null) {
+                            lp.flags = lp.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
+                            runCatching { wm.updateViewLayout(targetView, lp) }
+                        }
+                        targetView.visibility = View.VISIBLE
+                    }
+                }
             }
         }
     }
@@ -816,20 +844,46 @@ class TaskOverlayManager(private val service: NovoBotAccessibilityService) : Ove
     override suspend fun <T> hiddenForCapture(block: suspend () -> T): T {
         val wasShowing = isShowing
         val wasApproval = isApprovalShowing
+        val views = mutableListOf<View>()
         if (wasShowing || wasApproval) {
             withContext(Dispatchers.Main) {
-                if (wasShowing) hudView?.visibility = View.INVISIBLE
-                if (wasApproval) approvalView?.visibility = View.INVISIBLE
+                if (wasShowing) hudView?.let { it.visibility = View.INVISIBLE; views.add(it) }
+                if (wasApproval) approvalView?.let { it.visibility = View.INVISIBLE; views.add(it) }
             }
-            delay(50)
+            awaitFramesCommitted(views)
+            delay(PASS_THROUGH_APPLY_MS)
         }
         return try {
             block()
         } finally {
             if (wasShowing || wasApproval) {
                 withContext(Dispatchers.Main) {
-                    if (wasShowing) hudView?.visibility = View.VISIBLE
-                    if (wasApproval) approvalView?.visibility = View.VISIBLE
+                    if (wasShowing && isShowing) hudView?.visibility = View.VISIBLE
+                    if (wasApproval && isApprovalShowing) approvalView?.visibility = View.VISIBLE
+                }
+            }
+        }
+    }
+
+    private suspend fun awaitFramesCommitted(views: List<View>) {
+        if (views.isEmpty()) return
+        withTimeoutOrNull(FRAME_COMMIT_TIMEOUT_MS) {
+            for (v in views) {
+                suspendCancellableCoroutine<Unit> { cont ->
+                    mainHandler.post {
+                        if (!cont.isActive) return@post
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                            v.viewTreeObserver.registerFrameCommitCallback {
+                                if (cont.isActive) cont.resume(Unit)
+                            }
+                            v.invalidate()
+                        } else {
+                            v.postOnAnimation {
+                                if (cont.isActive) cont.resume(Unit)
+                            }
+                            v.invalidate()
+                        }
+                    }
                 }
             }
         }
@@ -842,5 +896,7 @@ class TaskOverlayManager(private val service: NovoBotAccessibilityService) : Ove
     companion object {
         // Safety cap (30 minutes) so a wake lock can never stay held indefinitely.
         private const val MAX_WAKE_LOCK_MS = 30 * 60 * 1000L
+        private const val PASS_THROUGH_APPLY_MS = 40L
+        private const val FRAME_COMMIT_TIMEOUT_MS = 250L
     }
 }
