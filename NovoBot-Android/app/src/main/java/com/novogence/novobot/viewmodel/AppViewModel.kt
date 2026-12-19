@@ -2,6 +2,9 @@ package com.novogence.novobot.viewmodel
 
 import android.app.Application
 import android.content.Intent
+import android.media.AudioManager
+import android.media.RingtoneManager
+import android.media.ToneGenerator
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -963,6 +966,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 )
                 finalAssistantReply = finalMsg.content.trim()
+                if (ranPhoneTool && !finalAssistantReply.contains("Reached the maximum step limit")) {
+                    playCompletionDing()
+                }
             } catch (e: CancellationException) {
                 wasCancelled = true
                 throw e
@@ -1536,6 +1542,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 )
                 updateAssistantMessageInState(assistantMsg)
                 if (!wasCancelled) {
+                    if (failedStepNote == null) {
+                        playCompletionDing()
+                    }
                     overlay?.bringNovoBotToFront()
                 }
                 _uiState.update { cur ->
@@ -1547,6 +1556,23 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 generationJob = null
                 persistCurrentIfSaved()
+            }
+        }
+    }
+
+    private fun playCompletionDing() {
+        runCatching {
+            val uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+            val ringtone = if (uri != null) RingtoneManager.getRingtone(appContext, uri) else null
+            if (ringtone != null) {
+                ringtone.play()
+            } else {
+                val tone = ToneGenerator(AudioManager.STREAM_NOTIFICATION, 80)
+                tone.startTone(ToneGenerator.TONE_PROP_ACK, 200)
+                viewModelScope.launch {
+                    kotlinx.coroutines.delay(350)
+                    runCatching { tone.release() }
+                }
             }
         }
     }
