@@ -536,4 +536,38 @@ class NovoBotUnitTests {
         assertTrue(recovered[0].arguments.contains("down"))
         assertEquals("Checking below", ChatOrchestrator.stripToolCallTags(leaked))
     }
+
+    @Test
+    fun savedAutomationPersistsRunContextAndSupportsLegacyJson() {
+        val json = kotlinx.serialization.json.Json { ignoreUnknownKeys = true; encodeDefaults = true }
+        val original = SavedAutomation(
+            id = "auto-1",
+            name = "Price Check",
+            prompt = "List all prices on screen",
+            steps = listOf(SavedAutomationStep("open_app", "Open App", """{"package":"com.example"}""")),
+            skillIDs = listOf("skill-shopping", "skill-summary"),
+            webSearchEnabled = true,
+            activeMCPServerIDs = listOf("mcp-1"),
+            hasSavedRunContext = true
+        )
+        val encoded = json.encodeToString(SavedAutomation.serializer(), original)
+        val decoded = json.decodeFromString(SavedAutomation.serializer(), encoded)
+        assertEquals(listOf("skill-shopping", "skill-summary"), decoded.skillIDs)
+        assertEquals(true, decoded.webSearchEnabled)
+        assertEquals(listOf("mcp-1"), decoded.activeMCPServerIDs)
+        assertEquals(true, decoded.hasSavedRunContext)
+
+        val legacyJson = """{"id":"legacy-1","name":"Old Auto","prompt":"Check orders","steps":[]}"""
+        val legacy = json.decodeFromString(SavedAutomation.serializer(), legacyJson)
+        assertEquals(emptyList<String>(), legacy.skillIDs)
+        assertEquals(false, legacy.webSearchEnabled)
+        assertEquals(emptyList<String>(), legacy.activeMCPServerIDs)
+        assertEquals(false, legacy.hasSavedRunContext)
+
+        assertTrue(
+            com.novogence.novobot.phoneuse.agent.PhoneUsePrompt.INSTRUCTIONS.contains(
+                "do NOT stop at the initial screen just because one or more items are already visible"
+            )
+        )
+    }
 }

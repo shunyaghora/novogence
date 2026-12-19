@@ -22,6 +22,10 @@ data class SavedAutomation(
     val scheduleMinute: Int = 0,
     val scheduleRepeatDaily: Boolean = true,
     val nextRunEpochMs: Long? = null,
+    val skillIDs: List<String> = emptyList(),
+    val webSearchEnabled: Boolean = false,
+    val activeMCPServerIDs: List<String> = emptyList(),
+    val hasSavedRunContext: Boolean = false,
     val createdAtEpochMs: Long = System.currentTimeMillis(),
     val updatedAtEpochMs: Long = System.currentTimeMillis()
 ) {

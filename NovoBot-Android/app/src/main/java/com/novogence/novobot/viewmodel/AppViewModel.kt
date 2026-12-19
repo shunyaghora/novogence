@@ -1274,10 +1274,15 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         val fullPrompt = originalPromptForMessage(message)
+        val curState = _uiState.value
         val item = SavedAutomation(
             name = cleaned,
             prompt = fullPrompt,
-            steps = phoneSteps
+            steps = phoneSteps,
+            skillIDs = curState.activeSkillIDs.toList(),
+            webSearchEnabled = curState.webSearchEnabled,
+            activeMCPServerIDs = curState.activeMCPServerIDs.toList(),
+            hasSavedRunContext = true
         )
         viewModelScope.launch {
             val updated = listOf(item) + _uiState.value.savedAutomations
@@ -1375,7 +1380,26 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
         if (automation.steps.isEmpty()) {
             if (automation.prompt.isNotBlank()) {
-                _uiState.update { it.copy(composerText = automation.prompt, showingSettings = false) }
+                _uiState.update { cur ->
+                    val nextSkillIDs = if (automation.hasSavedRunContext) {
+                        val savedSet = automation.skillIDs.toSet()
+                        cur.availableSkills.map { it.id }.filter { it in savedSet }.toSet()
+                    } else cur.activeSkillIDs
+                    val nextWebSearch = if (automation.hasSavedRunContext) {
+                        automation.webSearchEnabled
+                    } else cur.webSearchEnabled
+                    val nextMcpIDs = if (automation.hasSavedRunContext) {
+                        val savedSet = automation.activeMCPServerIDs.toSet()
+                        cur.config.mcpServers.map { it.id }.filter { it in savedSet }.toSet()
+                    } else cur.activeMCPServerIDs
+                    cur.copy(
+                        composerText = automation.prompt,
+                        activeSkillIDs = nextSkillIDs,
+                        webSearchEnabled = nextWebSearch,
+                        activeMCPServerIDs = nextMcpIDs,
+                        showingSettings = false
+                    )
+                }
                 sendMessage()
             }
             return
@@ -1557,11 +1581,30 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                             appendLine(trimmedOutput)
                         }
                         appendLine()
+                        appendLine("Full-list rule: Whenever the request involves a list or multiple items (listing, collecting, counting, comparing, summarizing all entries, or finding cheapest/highest/best), ALWAYS call `scroll_and_collect` to scroll the entire page/screen all the way to the end—do NOT stop at the initial screen just because one or more items are already visible.")
+                        appendLine()
                         if (failedStepNote != null) {
                             append("Recover from the failure using phone-use tools if needed and complete the user's original request.")
                         } else {
                             append("Fulfill the user's original request now based on the latest screen/output. Only call more phone-use tools if further steps are still needed.")
                         }
+                    }
+                    val savedSkillIDSet = automation.skillIDs.toSet()
+                    val resolvedSkills = if (automation.hasSavedRunContext) {
+                        curState.availableSkills.filter { it.id in savedSkillIDSet }
+                    } else {
+                        curState.activeSkills
+                    }
+                    val resolvedWebSearch = if (automation.hasSavedRunContext) {
+                        automation.webSearchEnabled
+                    } else {
+                        curState.webSearchEnabled
+                    }
+                    val savedMcpIDSet = automation.activeMCPServerIDs.toSet()
+                    val resolvedMcpIDs = if (automation.hasSavedRunContext) {
+                        curState.config.mcpServers.map { it.id }.filter { it in savedMcpIDSet }.toSet()
+                    } else {
+                        curState.activeMCPServerIDs
                     }
                     val runConfig = ChatRunConfiguration(
                         provider = provider,
@@ -1570,10 +1613,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                         generation = curState.config.generation,
                         phoneUseEnabled = true,
                         phoneUseVisionScreenshots = curState.config.phoneUseVisionScreenshots,
-                        webSearchEnabled = curState.webSearchEnabled,
+                        webSearchEnabled = resolvedWebSearch,
                         mcpServerConfigs = curState.config.mcpServers,
-                        activeMCPServerIDs = curState.activeMCPServerIDs,
-                        activeSkills = curState.activeSkills
+                        activeMCPServerIDs = resolvedMcpIDs,
+                        activeSkills = resolvedSkills
                     )
                     val baseCalls = assistantMsg.toolCalls
                     val finalMsg = orchestrator.runAssistantTurn(

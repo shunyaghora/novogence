@@ -30,13 +30,17 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Dns
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Extension
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MicOff
 import androidx.compose.material.icons.filled.PanTool
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Smartphone
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.VisibilityOff
@@ -50,6 +54,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalNavigationDrawer
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
@@ -84,6 +89,7 @@ import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import com.novogence.novobot.data.models.ChatAttachment
 import com.novogence.novobot.data.models.ChatMessage
+import com.novogence.novobot.data.models.SavedAutomation
 import com.novogence.novobot.ui.components.AppBrandIcon
 import com.novogence.novobot.ui.components.BottomAlertDialog
 import com.novogence.novobot.viewmodel.AppUiState
@@ -117,6 +123,10 @@ fun ChatScreen(
     var showSkillsSheet by remember { mutableStateOf(false) }
     var showAutomationsSheet by remember { mutableStateOf(false) }
     var saveAutomationMessage by remember { mutableStateOf<ChatMessage?>(null) }
+    var renamingAutomation by remember { mutableStateOf<SavedAutomation?>(null) }
+    var renameAutomationDraft by remember { mutableStateOf("") }
+    var schedulingAutomation by remember { mutableStateOf<SavedAutomation?>(null) }
+    var deletingAutomation by remember { mutableStateOf<SavedAutomation?>(null) }
     var previewAttachment by remember { mutableStateOf<ChatAttachment?>(null) }
     var pendingVoiceAction by remember { mutableStateOf<(() -> Unit)?>(null) }
     var wasGenerating by remember { mutableStateOf(state.isGenerating) }
@@ -335,6 +345,13 @@ fun ChatScreen(
                     WelcomeView(
                         state = state,
                         onConfigureServer = { viewModel.openSettings(SettingsTab.CONNECTIONS) },
+                        onRunAutomation = { viewModel.runSavedAutomation(it) },
+                        onScheduleAutomation = { schedulingAutomation = it },
+                        onRenameAutomation = {
+                            renameAutomationDraft = it.name
+                            renamingAutomation = it
+                        },
+                        onDeleteAutomation = { deletingAutomation = it },
                         modifier = Modifier
                             .weight(1f)
                             .fillMaxWidth()
@@ -447,12 +464,83 @@ fun ChatScreen(
             onDismiss = { previewAttachment = null }
         )
     }
+
+    renamingAutomation?.let { target ->
+        BottomAlertDialog(
+            onDismissRequest = { renamingAutomation = null },
+            title = { Text("Rename Automation") },
+            text = {
+                OutlinedTextField(
+                    value = renameAutomationDraft,
+                    onValueChange = { renameAutomationDraft = it },
+                    label = { Text("Automation Name") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            },
+            dismissButton = {
+                TextButton(onClick = { renamingAutomation = null }) { Text("Cancel") }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        viewModel.renameAutomation(target.id, renameAutomationDraft)
+                        renamingAutomation = null
+                    },
+                    enabled = renameAutomationDraft.trim().isNotEmpty()
+                ) {
+                    Text("Save")
+                }
+            }
+        )
+    }
+
+    schedulingAutomation?.let { target ->
+        ScheduleAutomationDialog(
+            automation = target,
+            onSave = { enabled, hour, minute, repeatDaily ->
+                viewModel.scheduleAutomation(target.id, enabled, hour, minute, repeatDaily)
+                schedulingAutomation = null
+            },
+            onDismiss = { schedulingAutomation = null }
+        )
+    }
+
+    deletingAutomation?.let { target ->
+        BottomAlertDialog(
+            onDismissRequest = { deletingAutomation = null },
+            title = { Text("Delete Automation?") },
+            text = {
+                Text(
+                    text = "Delete \"${target.name}\" and cancel any active schedule?",
+                    style = MaterialTheme.typography.bodyMedium
+                )
+            },
+            dismissButton = {
+                TextButton(onClick = { deletingAutomation = null }) { Text("Cancel") }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        viewModel.deleteAutomation(target.id)
+                        deletingAutomation = null
+                    }
+                ) {
+                    Text("Delete")
+                }
+            }
+        )
+    }
 }
 
 @Composable
 private fun WelcomeView(
     state: AppUiState,
     onConfigureServer: () -> Unit,
+    onRunAutomation: (SavedAutomation) -> Unit,
+    onScheduleAutomation: (SavedAutomation) -> Unit,
+    onRenameAutomation: (SavedAutomation) -> Unit,
+    onDeleteAutomation: (SavedAutomation) -> Unit,
     modifier: Modifier = Modifier
 ) {
     Column(
@@ -547,6 +635,114 @@ private fun WelcomeView(
                 color = Color(0xFF16A34A),
                 title = "Connect to Local LLM",
                 subtitle = "Chat with LM Studio or any OpenAI-compatible API"
+            )
+        }
+
+        if (state.savedAutomations.isNotEmpty()) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 4.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    text = "Saved Automations",
+                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                state.savedAutomations.forEach { auto ->
+                    WelcomeAutomationRow(
+                        automation = auto,
+                        onRun = { onRunAutomation(auto) },
+                        onSchedule = { onScheduleAutomation(auto) },
+                        onRename = { onRenameAutomation(auto) },
+                        onDelete = { onDeleteAutomation(auto) }
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun WelcomeAutomationRow(
+    automation: SavedAutomation,
+    onRun: () -> Unit,
+    onSchedule: () -> Unit,
+    onRename: () -> Unit,
+    onDelete: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f))
+            .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(14.dp))
+            .padding(start = 12.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(2.dp)
+    ) {
+        Column(modifier = Modifier.weight(1f).padding(end = 4.dp)) {
+            Text(
+                text = automation.name,
+                style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            val schedLabel = automation.scheduleLabel
+            val meta = buildString {
+                append("${automation.steps.size} step${if (automation.steps.size == 1) "" else "s"}")
+                if (automation.skillIDs.isNotEmpty()) {
+                    append(" · ${automation.skillIDs.size} skill${if (automation.skillIDs.size == 1) "" else "s"}")
+                }
+                if (automation.hasSavedRunContext && automation.webSearchEnabled) {
+                    append(" · Web")
+                }
+                if (automation.activeMCPServerIDs.isNotEmpty()) {
+                    append(" · ${automation.activeMCPServerIDs.size} MCP")
+                }
+                if (schedLabel != null) {
+                    append(" · $schedLabel")
+                }
+            }
+            Text(
+                text = meta,
+                style = MaterialTheme.typography.labelSmall,
+                color = if (schedLabel != null) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+        IconButton(onClick = onRun, modifier = Modifier.size(34.dp)) {
+            Icon(
+                imageVector = Icons.Default.PlayArrow,
+                contentDescription = "Run automation",
+                tint = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.size(20.dp)
+            )
+        }
+        IconButton(onClick = onSchedule, modifier = Modifier.size(34.dp)) {
+            Icon(
+                imageVector = Icons.Default.Schedule,
+                contentDescription = if (automation.scheduleEnabled) "Edit schedule" else "Schedule automation",
+                tint = if (automation.scheduleEnabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(18.dp)
+            )
+        }
+        IconButton(onClick = onRename, modifier = Modifier.size(34.dp)) {
+            Icon(
+                imageVector = Icons.Default.Edit,
+                contentDescription = "Rename automation",
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(18.dp)
+            )
+        }
+        IconButton(onClick = onDelete, modifier = Modifier.size(34.dp)) {
+            Icon(
+                imageVector = Icons.Default.Delete,
+                contentDescription = "Delete automation",
+                tint = MaterialTheme.colorScheme.error,
+                modifier = Modifier.size(18.dp)
             )
         }
     }
