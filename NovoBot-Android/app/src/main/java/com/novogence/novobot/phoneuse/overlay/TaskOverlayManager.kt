@@ -737,9 +737,11 @@ class TaskOverlayManager(private val service: NovoBotAccessibilityService) : Ove
             text = "Pause"
             setTextColor(Color.parseColor("#E2E8F0"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            isSingleLine = true
             maxLines = 1
             gravity = Gravity.CENTER
-            setPadding(dp(8), dp(4), dp(8), dp(4))
+            minWidth = dp(54)
+            setPadding(dp(8), 0, dp(8), 0)
             background = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
                 cornerRadius = dp(12).toFloat()
@@ -747,7 +749,7 @@ class TaskOverlayManager(private val service: NovoBotAccessibilityService) : Ove
             }
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
+                dp(26)
             ).apply {
                 marginEnd = dp(6)
             }
@@ -762,17 +764,22 @@ class TaskOverlayManager(private val service: NovoBotAccessibilityService) : Ove
             text = "Stop"
             setTextColor(Color.WHITE)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            isSingleLine = true
             maxLines = 1
             gravity = Gravity.CENTER
-            setPadding(dp(9), dp(4), dp(9), dp(4))
+            minWidth = dp(54)
+            maxWidth = dp(54)
+            minHeight = dp(26)
+            maxHeight = dp(26)
+            setPadding(dp(8), 0, dp(8), 0)
             background = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
                 cornerRadius = dp(12).toFloat()
                 setColor(Color.parseColor("#B3DC2626"))
             }
             layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
+                dp(54),
+                dp(26)
             )
             setOnClickListener {
                 _paused.value = false

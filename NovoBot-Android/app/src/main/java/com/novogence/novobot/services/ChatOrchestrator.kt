@@ -622,6 +622,8 @@ class ChatOrchestrator(
                 if (role == "tool" && name in SCREEN_RETURNING_TOOLS) {
                     val content = msg["content"]?.jsonPrimitive?.contentOrNull ?: continue
                     if (content.length <= COMPACT_THRESHOLD_CHARS) continue
+                    // Preserve full scrolled-list inspections so multi-item results are never dropped.
+                    if (content.contains("--- ALL SCROLLED CONTENT ---")) continue
                     val firstLine = content.lineSequence().firstOrNull()?.take(140).orEmpty()
                     val callId = msg["tool_call_id"]?.jsonPrimitive?.contentOrNull
                     apiMessages[i] = buildJsonObject {

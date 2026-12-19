@@ -183,7 +183,13 @@ class PhoneUseToolExecutor(
             when (name) {
                 "get_screen" -> {
                     val wantShot = args["screenshot"]?.jsonPrimitive?.booleanOrNull ?: includeVisionScreenshots
-                    captureAndFormatScreen(controller, withScreenshot = wantShot)
+                    val scrollAll = args["scroll_all"]?.jsonPrimitive?.booleanOrNull ?: false
+                    if (scrollAll) {
+                        val maxScrolls = (args["max_scrolls"]?.jsonPrimitive?.intOrNull ?: 15).coerceIn(1, 30)
+                        captureFullScrolledScreen(controller, maxScrolls, wantShot, onStatusUpdate)
+                    } else {
+                        captureAndFormatScreen(controller, withScreenshot = wantShot)
+                    }
                 }
                 "screenshot" -> {
                     captureAndFormatScreen(controller, withScreenshot = true)
@@ -706,6 +712,89 @@ class PhoneUseToolExecutor(
         return PhoneUseToolResult(output = output, isError = false, screenshotBase64 = shotBase64)
     }
 
+    /**
+     * Scrolls down through the current screen/page until reaching the bottom (two consecutive
+     * scrolls with no new content, or scroll failure / maxScrolls), collecting every unique
+     * visible item across all pages in order so multi-item/list queries never miss off-screen items.
+     */
+    private suspend fun captureFullScrolledScreen(
+        controller: DeviceController,
+        maxScrolls: Int,
+        withShot: Boolean,
+        onStatusUpdate: ((String) -> Unit)?
+    ): PhoneUseToolResult {
+        val collected = LinkedHashSet<String>()
+        var scrollCount = 0
+        var unchangedStreak = 0
+
+        val initialSnap = controller.snapshot()
+        var currentScreen = TreeCompressor.compress(initialSnap)
+        lastScreen = currentScreen
+        var lastHash = TreeCompressor.stabilityHash(initialSnap)
+        collectScreenContentLines(currentScreen, collected)
+
+        while (scrollCount < maxScrolls) {
+            scrollCount += 1
+            onStatusUpdate?.invoke("Scrolling to inspect all items ($scrollCount/$maxScrolls)...")
+            val baseline = currentScreen.text
+            val scrolled = controller.scroll(null, "down")
+            if (!scrolled) break
+
+            controller.settleAfterAction(baseline, SettleKind.ACTION)
+            val nextSnap = controller.snapshot()
+            val nextHash = TreeCompressor.stabilityHash(nextSnap)
+            val nextScreen = TreeCompressor.compress(nextSnap)
+            val beforeCount = collected.size
+            collectScreenContentLines(nextScreen, collected)
+            currentScreen = nextScreen
+            lastScreen = nextScreen
+
+            val addedItems = collected.size > beforeCount
+            if (!addedItems && nextHash == lastHash) {
+                unchangedStreak += 1
+                if (unchangedStreak >= 2) break
+            } else {
+                unchangedStreak = 0
+            }
+            lastHash = nextHash
+        }
+
+        var shotBase64: String? = null
+        if (withShot && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val marks = currentScreen.elements.entries
+                .filter { (_, node) -> node.isActionable }
+                .take(MAX_MARKS)
+                .map { (i, node) -> ScreenMark(i, (node.uncovered ?: node.bounds)) }
+            val bytes = runCatching { controller.markedScreenshot(marks) }.getOrNull()
+            if (bytes != null) {
+                shotBase64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
+            }
+        }
+
+        val reachedEnd = unchangedStreak >= 2 || scrollCount < maxScrolls
+        val fullText = buildString {
+            appendLine("Full-screen scroll inspection complete ($scrollCount scroll${if (scrollCount == 1) "" else "s"}, ${collected.size} unique items, reached_end=$reachedEnd)")
+            appendLine("app: ${currentScreen.packageName ?: "unknown"}")
+            appendLine("--- ALL SCROLLED CONTENT ---")
+            collected.forEach { appendLine(it) }
+            appendLine("--- CURRENT VISIBLE SCREEN (indices valid for actions) ---")
+            append(currentScreen.text)
+            if (shotBase64 != null) {
+                append("\n[Set-of-Mark annotated screenshot attached]")
+            }
+        }
+        return PhoneUseToolResult(output = fullText, isError = false, screenshotBase64 = shotBase64)
+    }
+
+    private fun collectScreenContentLines(screen: CompressedScreen, out: LinkedHashSet<String>) {
+        for ((idx, label) in screen.fullLabels) {
+            val cleaned = label.trim()
+            if (cleaned.isEmpty()) continue
+            val cls = screen.elements[idx]?.className?.substringAfterLast('.')?.ifEmpty { null } ?: "View"
+            out.add("$cls: $cleaned")
+        }
+    }
+
     private fun collectDeviceInfo(): String {
         val batteryIntent = appContext.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
         val level = batteryIntent?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
@@ -939,8 +1028,14 @@ class PhoneUseToolExecutor(
         val toolSchemas: List<OpenAIToolSchema> = listOf(
             OpenAIToolSchema(
                 name = "get_screen",
-                description = "Inspect the current Android screen element tree and optionally capture a Set-of-Mark screenshot.",
-                parameters = schema(props = mapOf("screenshot" to prop("boolean", "Also capture an annotated screenshot.")))
+                description = "Inspect the current Android screen element tree and optionally capture a Set-of-Mark screenshot. Set scroll_all=true whenever the user asks for a list, multiple items, count, comparison, or to inspect the whole screen/page so it automatically scrolls to the bottom and collects all items.",
+                parameters = schema(
+                    props = mapOf(
+                        "screenshot" to prop("boolean", "Also capture an annotated screenshot."),
+                        "scroll_all" to prop("boolean", "If true, scroll down repeatedly until the end of the page/screen and return all unique items found across every page."),
+                        "max_scrolls" to prop("integer", "Maximum downward scrolls when scroll_all is true (default 15, max 30).")
+                    )
+                )
             ),
             OpenAIToolSchema(
                 name = "tap",
