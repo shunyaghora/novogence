@@ -228,17 +228,21 @@ class PhoneUseToolExecutor(
         withShot: Boolean
     ): PhoneUseToolResult {
         val baseline = lastScreen?.text
+        val baselineHash = lastScreen?.let { it.packageName to it.text }
         val hasSelector = hasStableSelector(args)
         val rawIdx = args["index"]?.jsonPrimitive?.intOrNull
         val x = args["x"]?.jsonPrimitive?.intOrNull
         val y = args["y"]?.jsonPrimitive?.intOrNull
+        val usedIndexBasedTap = hasSelector || rawIdx != null
+        var attemptedPoint: Pair<Int, Int>? = null
+        var attemptedIdx: Int? = null
 
-        val ok = if (hasSelector || rawIdx != null) {
+        val ok = if (usedIndexBasedTap) {
             val (resolvedIdx, selectorError) = resolveElementIndex(controller, args)
             if (selectorError != null) {
                 val fresh = captureAndFormatScreen(controller, withScreenshot = withShot)
                 return fresh.copy(
-                    output = "$selectorError\n\n${fresh.output}",
+                    output = "$selectorError If the target is visible in the latest screenshot or element list below, fall back to calling tap with explicit screen coordinates (x, y) instead of index.\n\n${fresh.output}",
                     isError = true
                 )
             }
@@ -250,17 +254,20 @@ class PhoneUseToolExecutor(
                 ?: run {
                     val fresh = captureAndFormatScreen(controller, withScreenshot = withShot)
                     return fresh.copy(
-                        output = "Element [$idx] not found on the current screen. Check the fresh screen below and retry with the updated index.\n\n${fresh.output}",
+                        output = "Element [$idx] not found on the current screen. Fall back to calling tap with explicit screen coordinates (x, y) from the latest screenshot or element list below (or retry with the updated index).\n\n${fresh.output}",
                         isError = true
                     )
                 }
             val (tx, ty) = screen.tapPoint(idx)
+            attemptedIdx = idx
+            attemptedPoint = tx to ty
             if (long) {
                 controller.click(node, long = true) || controller.longPress(tx, ty)
             } else {
                 controller.click(node, long = false) || controller.tap(tx, ty)
             }
         } else if (x != null && y != null) {
+            attemptedPoint = x to y
             if (long) controller.longPress(x, y) else controller.tap(x, y)
         } else {
             return PhoneUseToolResult("Provide 'target' label, 'target_id', 'index', or both 'x' and 'y'.", isError = true)
@@ -268,10 +275,29 @@ class PhoneUseToolExecutor(
 
         if (!ok) {
             val fresh = captureAndFormatScreen(controller, withScreenshot = withShot)
-            return fresh.copy(output = "Action failed to dispatch.\n\n${fresh.output}", isError = true)
+            val coordHint = attemptedPoint?.let { (px, py) -> " (last point was ($px, $py))" }.orEmpty()
+            val retryHint = if (attemptedPoint != null) {
+                "Retry by calling ${if (long) "long_press" else "tap"} with explicit screen coordinates (x=${attemptedPoint!!.first}, y=${attemptedPoint!!.second}) or the exact coordinates from the screenshot."
+            } else {
+                "Retry by calling ${if (long) "long_press" else "tap"} with explicit screen coordinates (x, y) from the screenshot."
+            }
+            return fresh.copy(
+                output = "Action failed to dispatch$coordHint. $retryHint\n\n${fresh.output}",
+                isError = true
+            )
         }
         controller.settleAfterAction(baseline, SettleKind.ACTION)
-        return captureAndFormatScreen(controller, withScreenshot = withShot)
+        val fresh = captureAndFormatScreen(controller, withScreenshot = withShot)
+        val afterHash = lastScreen?.let { it.packageName to it.text }
+        if (usedIndexBasedTap && baselineHash != null && afterHash == baselineHash && attemptedPoint != null) {
+            val (px, py) = attemptedPoint!!
+            val idxLabel = attemptedIdx?.let { " [$it]" }.orEmpty()
+            val toolName = if (long) "long_press" else "tap"
+            return fresh.copy(
+                output = "[Note: Element-based $toolName$idxLabel did not change the screen. Fall back to calling $toolName with explicit screen coordinates (for example $toolName(x=$px, y=$py)) or pick the exact target coordinates from the latest screenshot.]\n\n${fresh.output}"
+            )
+        }
+        return fresh
     }
 
     private suspend fun executeTypeText(
