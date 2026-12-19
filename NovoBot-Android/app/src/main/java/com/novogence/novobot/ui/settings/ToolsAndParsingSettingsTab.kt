@@ -17,6 +17,7 @@ import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.Remove
 import androidx.compose.material.icons.filled.Security
+import androidx.compose.material.icons.filled.TouchApp
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -192,6 +193,31 @@ fun ToolsAndParsingSettingsTab(
                 text = "Local data directory: ${context.filesDir.absolutePath}",
                 style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
                 color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+
+        HorizontalDivider()
+
+        // Chat Gestures
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Icon(Icons.Default.TouchApp, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                Text(
+                    text = "Chat Gestures",
+                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold)
+                )
+            }
+
+            SettingSwitchRow(
+                title = "Double-tap to start a new temporary chat",
+                subtitle = "Double-tap the chat or welcome screen area to start a fresh temporary conversation.",
+                checked = state.config.doubleTapNewChatEnabled,
+                onCheckedChange = { checked ->
+                    viewModel.updateConfig { it.copy(doubleTapNewChatEnabled = checked) }
+                }
             )
         }
 

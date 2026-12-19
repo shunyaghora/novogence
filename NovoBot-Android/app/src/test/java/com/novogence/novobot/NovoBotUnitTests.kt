@@ -610,4 +610,16 @@ class NovoBotUnitTests {
         assertEquals("Done.\n\n$footer", com.novogence.novobot.viewmodel.AppViewModel.appendFooterOnce("Done.", footer))
         assertEquals("Done.\n\n$footer", com.novogence.novobot.viewmodel.AppViewModel.appendFooterOnce("Done.\n\n$footer", footer))
     }
+
+    @Test
+    fun appConfigDoubleTapNewChatSettingRoundTripsAndDefaultsTrue() {
+        val json = kotlinx.serialization.json.Json { ignoreUnknownKeys = true; encodeDefaults = true }
+        val legacy = json.decodeFromString(com.novogence.novobot.data.models.AppConfig.serializer(), "{}")
+        assertEquals(true, legacy.doubleTapNewChatEnabled)
+
+        val disabled = legacy.copy(doubleTapNewChatEnabled = false)
+        val encoded = json.encodeToString(com.novogence.novobot.data.models.AppConfig.serializer(), disabled)
+        val decoded = json.decodeFromString(com.novogence.novobot.data.models.AppConfig.serializer(), encoded)
+        assertEquals(false, decoded.doubleTapNewChatEnabled)
+    }
 }

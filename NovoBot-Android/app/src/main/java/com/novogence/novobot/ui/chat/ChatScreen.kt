@@ -8,6 +8,7 @@ import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -74,6 +75,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalWindowInfo
@@ -341,56 +343,72 @@ fun ChatScreen(
                 }
 
                 // Messages or Welcome Screen
-                if (state.currentConversation.messages.isEmpty()) {
-                    WelcomeView(
-                        state = state,
-                        onConfigureServer = { viewModel.openSettings(SettingsTab.CONNECTIONS) },
-                        onRunAutomation = { viewModel.runSavedAutomation(it) },
-                        onScheduleAutomation = { schedulingAutomation = it },
-                        onRenameAutomation = {
-                            renameAutomationDraft = it.name
-                            renamingAutomation = it
-                        },
-                        onDeleteAutomation = { deletingAutomation = it },
-                        modifier = Modifier
-                            .weight(1f)
-                            .fillMaxWidth()
-                    )
-                } else {
-                    val messages = state.currentConversation.messages
-
-                    LaunchedEffect(messages.size, messages.lastOrNull()?.content?.length, messages.lastOrNull()?.isStreaming) {
-                        if (messages.isNotEmpty()) {
-                            listState.animateScrollToItem(messages.size)
-                        }
+                val doubleTapNewChatModifier = if (state.config.doubleTapNewChatEnabled) {
+                    Modifier.pointerInput(true) {
+                        detectTapGestures(
+                            onDoubleTap = {
+                                viewModel.startNewTemporaryChat()
+                                viewModel.showToast("Started new temporary chat")
+                            }
+                        )
                     }
+                } else {
+                    Modifier
+                }
 
-                    LazyColumn(
-                        state = listState,
-                        modifier = Modifier
-                            .weight(1f)
-                            .fillMaxWidth(),
-                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 16.dp),
-                        verticalArrangement = Arrangement.spacedBy(16.dp)
-                    ) {
-                        itemsIndexed(messages, key = { _, msg -> msg.id }) { index, message ->
-                            val isLastAssistant = message.role == com.novogence.novobot.data.models.MessageRole.assistant &&
-                                index == messages.lastIndex
-                            val hasPhoneSteps = message.toolCalls.any { viewModel.isPhoneUseToolName(it.toolName) }
-                            MessageBubble(
-                                message = message,
-                                isLastAssistant = isLastAssistant,
-                                isSpeaking = state.isSpeakingTTS,
-                                onSpeak = { text -> viewModel.speakMessage(text) },
-                                onStopSpeaking = { viewModel.stopSpeaking() },
-                                canSaveAutomation = hasPhoneSteps && !message.isStreaming,
-                                onSaveAutomation = { saveAutomationMessage = message },
-                                onRegenerate = { viewModel.regenerateLastResponse() },
-                                onPreviewAttachment = { previewAttachment = it }
-                            )
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                        .then(doubleTapNewChatModifier)
+                ) {
+                    if (state.currentConversation.messages.isEmpty()) {
+                        WelcomeView(
+                            state = state,
+                            onConfigureServer = { viewModel.openSettings(SettingsTab.CONNECTIONS) },
+                            onRunAutomation = { viewModel.runSavedAutomation(it) },
+                            onScheduleAutomation = { schedulingAutomation = it },
+                            onRenameAutomation = {
+                                renameAutomationDraft = it.name
+                                renamingAutomation = it
+                            },
+                            onDeleteAutomation = { deletingAutomation = it },
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    } else {
+                        val messages = state.currentConversation.messages
+
+                        LaunchedEffect(messages.size, messages.lastOrNull()?.content?.length, messages.lastOrNull()?.isStreaming) {
+                            if (messages.isNotEmpty()) {
+                                listState.animateScrollToItem(messages.size)
+                            }
                         }
-                        item(key = "chat_bottom_anchor") {
-                            Spacer(modifier = Modifier.height(1.dp))
+
+                        LazyColumn(
+                            state = listState,
+                            modifier = Modifier.fillMaxSize(),
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 16.dp),
+                            verticalArrangement = Arrangement.spacedBy(16.dp)
+                        ) {
+                            itemsIndexed(messages, key = { _, msg -> msg.id }) { index, message ->
+                                val isLastAssistant = message.role == com.novogence.novobot.data.models.MessageRole.assistant &&
+                                    index == messages.lastIndex
+                                val hasPhoneSteps = message.toolCalls.any { viewModel.isPhoneUseToolName(it.toolName) }
+                                MessageBubble(
+                                    message = message,
+                                    isLastAssistant = isLastAssistant,
+                                    isSpeaking = state.isSpeakingTTS,
+                                    onSpeak = { text -> viewModel.speakMessage(text) },
+                                    onStopSpeaking = { viewModel.stopSpeaking() },
+                                    canSaveAutomation = hasPhoneSteps && !message.isStreaming,
+                                    onSaveAutomation = { saveAutomationMessage = message },
+                                    onRegenerate = { viewModel.regenerateLastResponse() },
+                                    onPreviewAttachment = { previewAttachment = it }
+                                )
+                            }
+                            item(key = "chat_bottom_anchor") {
+                                Spacer(modifier = Modifier.height(1.dp))
+                            }
                         }
                     }
                 }

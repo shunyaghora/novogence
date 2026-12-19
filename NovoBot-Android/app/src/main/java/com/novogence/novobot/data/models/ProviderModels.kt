@@ -104,6 +104,7 @@ data class AppConfig(
     val phoneUseVisionScreenshots: Boolean = true,
     val scrollDistanceFraction: Float = 0.6f,
     val webSearchEnabledByDefault: Boolean = false,
+    val doubleTapNewChatEnabled: Boolean = true,
     val useKeystoreForSecrets: Boolean = true,
     val additionalSkillTreeUris: List<String> = emptyList(),
     val defaultEnabledSkillIDs: Set<String> = emptySet()
