@@ -390,7 +390,7 @@ fun ComposerBar(
                     Row(
                         modifier = Modifier
                             .clip(CircleShape)
-                            .background(MaterialTheme.colorScheme.error)
+                            .background(Color(0xFFDC2626))
                             .clickable { viewModel.stopGeneration() }
                             .padding(horizontal = 12.dp, vertical = 7.dp),
                         verticalAlignment = Alignment.CenterVertically,
