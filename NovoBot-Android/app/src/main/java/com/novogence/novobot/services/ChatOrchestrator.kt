@@ -23,6 +23,9 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonPrimitive
+import java.time.ZonedDateTime
+import java.time.format.DateTimeFormatter
+import java.util.Locale
 import java.util.UUID
 
 data class ToolApprovalRequest(
@@ -104,9 +107,10 @@ class ChatOrchestrator(
             )
         }
 
+        val dateTimeContext = formatCurrentDateTimeContext()
         val skillsContext = SkillManager.formatSkillsForSystemPrompt(config.activeSkills)
         val phoneContext = if (phoneUseActive) PhoneUsePrompt.INSTRUCTIONS else null
-        val combinedExtra = listOfNotNull(skillsContext, phoneContext).joinToString("\n\n").ifBlank { null }
+        val combinedExtra = listOfNotNull(dateTimeContext, skillsContext, phoneContext).joinToString("\n\n").ifBlank { null }
 
         val apiMessages = OpenAIClient.buildAPIMessages(
             messages = history,
@@ -570,6 +574,19 @@ class ChatOrchestrator(
         private const val MAX_COMPAT_RETRIES = 3
         private const val MAX_NUDGES = 2
         private const val COMPACT_THRESHOLD_CHARS = 300
+
+        private val DATE_TIME_READABLE_FORMATTER =
+            DateTimeFormatter.ofPattern("EEEE, MMMM d, yyyy 'at' h:mm a z", Locale.ENGLISH)
+        private val DATE_TIME_ISO_FORMATTER =
+            DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss Z", Locale.ENGLISH)
+
+        /**
+         * Formats the current local day, date, time, and time zone so the model always has
+         * accurate temporal context without modifying the visible user prompt.
+         */
+        internal fun formatCurrentDateTimeContext(now: ZonedDateTime = ZonedDateTime.now()): String {
+            return "Current date and time: ${now.format(DATE_TIME_READABLE_FORMATTER)} (${now.format(DATE_TIME_ISO_FORMATTER)})."
+        }
 
         internal val SCREEN_RETURNING_TOOLS = setOf(
             "get_screen", "screenshot", "tap", "long_press", "type_text", "scroll",
