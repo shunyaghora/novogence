@@ -794,7 +794,20 @@ class TaskOverlayManager(private val service: NovoBotAccessibilityService) : Ove
     }
 
     override suspend fun <T> passThrough(starts: List<Pair<Int, Int>>, block: suspend () -> T): T {
-        return block()
+        val view = hudView
+        val wasShowing = isShowing && view != null
+        if (!wasShowing) return block()
+        withContext(Dispatchers.Main) {
+            view?.visibility = View.INVISIBLE
+        }
+        return try {
+            kotlinx.coroutines.delay(40)
+            block()
+        } finally {
+            withContext(Dispatchers.Main) {
+                if (isShowing) view?.visibility = View.VISIBLE
+            }
+        }
     }
 
     override suspend fun <T> hiddenForCapture(block: suspend () -> T): T {

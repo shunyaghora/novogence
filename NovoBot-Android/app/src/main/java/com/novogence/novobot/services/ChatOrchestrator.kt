@@ -461,12 +461,15 @@ class ChatOrchestrator(
                             }
                         }
                     }
+                    val screenDims = NovoBotAccessibilityService.instance?.resources?.displayMetrics?.let { dm ->
+                        " (real screen size for tap(x, y): ${dm.widthPixels}x${dm.heightPixels} px; image is scaled to max 1280px so scale screenshot coordinates to real screen pixels)"
+                    }.orEmpty()
                     apiMessages.add(buildJsonObject {
                         put("role", JsonPrimitive("user"))
                         put("content", buildJsonArray {
                             add(buildJsonObject {
                                 put("type", JsonPrimitive("text"))
-                                put("text", JsonPrimitive("Latest Set-of-Mark annotated phone screenshot:"))
+                                put("text", JsonPrimitive("Latest Set-of-Mark annotated phone screenshot$screenDims:"))
                             })
                             add(buildJsonObject {
                                 put("type", JsonPrimitive("image_url"))

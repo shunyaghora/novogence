@@ -240,13 +240,19 @@ class AccessibilityDeviceController : DeviceController {
     }
 
     override suspend fun tap(x: Int, y: Int): Boolean {
-        overlay?.showTouch(x, y)
-        return passThrough(x, y) { dispatch(point(x, y, TAP_MS), TAP_MS) }
+        val bounds = displayBounds(service())
+        val cx = x.coerceIn(0, (bounds.width() - 1).coerceAtLeast(0))
+        val cy = y.coerceIn(0, (bounds.height() - 1).coerceAtLeast(0))
+        overlay?.showTouch(cx, cy)
+        return passThrough(cx, cy) { dispatch(point(cx, cy, TAP_MS), TAP_MS) }
     }
 
     override suspend fun longPress(x: Int, y: Int): Boolean {
-        overlay?.showTouch(x, y, long = true)
-        return passThrough(x, y) { dispatch(point(x, y, LONG_PRESS_MS), LONG_PRESS_MS) }
+        val bounds = displayBounds(service())
+        val cx = x.coerceIn(0, (bounds.width() - 1).coerceAtLeast(0))
+        val cy = y.coerceIn(0, (bounds.height() - 1).coerceAtLeast(0))
+        overlay?.showTouch(cx, cy, long = true)
+        return passThrough(cx, cy) { dispatch(point(cx, cy, LONG_PRESS_MS), LONG_PRESS_MS) }
     }
 
     override suspend fun click(node: UiNode, long: Boolean): Boolean {
@@ -343,7 +349,12 @@ class AccessibilityDeviceController : DeviceController {
     }
 
     private fun point(x: Int, y: Int, ms: Long): GestureDescription {
-        val path = Path().apply { moveTo(x.toFloat(), y.toFloat()) }
+        // Use a tiny non-zero stroke length so Android gesture dispatch, WebViews, and custom
+        // views reliably register the gesture as a tap rather than dropping a zero-length path.
+        val path = Path().apply {
+            moveTo(x.toFloat(), y.toFloat())
+            lineTo(x.toFloat() + 0.5f, y.toFloat() + 0.5f)
+        }
         return GestureDescription.Builder()
             .addStroke(GestureDescription.StrokeDescription(path, 0, ms.coerceIn(MIN_GESTURE_MS, MAX_GESTURE_MS)))
             .build()
@@ -367,20 +378,27 @@ class AccessibilityDeviceController : DeviceController {
 
     private suspend fun dispatchUnbounded(s: NovoBotAccessibilityService, gesture: GestureDescription): Boolean {
         return suspendCancellableCoroutine { cont ->
-            val accepted = s.dispatchGesture(
-                gesture,
-                object : AccessibilityService.GestureResultCallback() {
-                    override fun onCompleted(gestureDescription: GestureDescription?) {
-                        if (cont.isActive) cont.resume(true)
-                    }
+            mainHandler.post {
+                if (!cont.isActive) return@post
+                val accepted = try {
+                    s.dispatchGesture(
+                        gesture,
+                        object : AccessibilityService.GestureResultCallback() {
+                            override fun onCompleted(gestureDescription: GestureDescription?) {
+                                if (cont.isActive) cont.resume(true)
+                            }
 
-                    override fun onCancelled(gestureDescription: GestureDescription?) {
-                        if (cont.isActive) cont.resume(false)
-                    }
-                },
-                mainHandler,
-            )
-            if (!accepted && cont.isActive) cont.resume(false)
+                            override fun onCancelled(gestureDescription: GestureDescription?) {
+                                if (cont.isActive) cont.resume(false)
+                            }
+                        },
+                        mainHandler,
+                    )
+                } catch (_: Exception) {
+                    false
+                }
+                if (!accepted && cont.isActive) cont.resume(false)
+            }
         }
     }
 
@@ -585,7 +603,7 @@ class AccessibilityDeviceController : DeviceController {
 
     private companion object {
         const val CLICK_PARENT_DEPTH = 3
-        const val TAP_MS = 50L
+        const val TAP_MS = 100L
         const val APP_WINDOW_WAIT_MS = 2000L
         const val APP_WINDOW_POLL_MS = 100L
         const val BLANK_WAIT_MS = 1000L
