@@ -890,7 +890,97 @@ class TaskOverlayManager(private val service: NovoBotAccessibilityService) : Ove
     }
 
     override fun showTouch(x: Int, y: Int, x2: Int?, y2: Int?, long: Boolean) {
-        // Keep HUD minimal and non-blocking; no intrusive touch overlay needed.
+        mainHandler.post {
+            if (!service.isConnectionLive()) return@post
+            val sizePx = dp(48)
+            val half = sizePx / 2
+            val isLong = long
+            val isSwipe = x2 != null && y2 != null
+
+            val dot = View(service).apply {
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.OVAL
+                    setColor(Color.parseColor(if (isLong) "#66F59E0B" else "#5510B981"))
+                    setStroke(dp(3), Color.parseColor(if (isLong) "#FFF59E0B" else "#FF34D399"))
+                }
+                scaleX = 0.45f
+                scaleY = 0.45f
+                alpha = 0.95f
+            }
+
+            val params = WindowManager.LayoutParams(
+                sizePx,
+                sizePx,
+                WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                PixelFormat.TRANSLUCENT
+            ).apply {
+                gravity = Gravity.TOP or Gravity.START
+                this.x = x - half
+                this.y = y - half
+            }
+
+            val added = try {
+                wm.addView(dot, params)
+                true
+            } catch (_: Exception) {
+                false
+            }
+            if (!added) return@post
+
+            var removed = false
+            fun removeSafely() {
+                if (removed) return
+                removed = true
+                runCatching { wm.removeView(dot) }
+            }
+
+            val durationMs = when {
+                isSwipe -> 420L
+                isLong -> 680L
+                else -> 400L
+            }
+
+            if (isSwipe) {
+                val startX = x - half
+                val startY = y - half
+                val endX = x2!! - half
+                val endY = y2!! - half
+                val animator = android.animation.ValueAnimator.ofFloat(0f, 1f).apply {
+                    duration = durationMs
+                    addUpdateListener { anim ->
+                        val f = anim.animatedValue as Float
+                        params.x = (startX + (endX - startX) * f).toInt()
+                        params.y = (startY + (endY - startY) * f).toInt()
+                        dot.scaleX = 0.7f + 0.35f * f
+                        dot.scaleY = 0.7f + 0.35f * f
+                        dot.alpha = 0.95f * (1f - f)
+                        if (!removed) runCatching { wm.updateViewLayout(dot, params) }
+                    }
+                    addListener(object : android.animation.AnimatorListenerAdapter() {
+                        override fun onAnimationEnd(animation: android.animation.Animator) {
+                            removeSafely()
+                        }
+                    })
+                }
+                animator.start()
+            } else {
+                val targetScale = if (isLong) 1.75f else 1.55f
+                dot.animate()
+                    .scaleX(targetScale)
+                    .scaleY(targetScale)
+                    .alpha(0f)
+                    .setDuration(durationMs)
+                    .withEndAction { removeSafely() }
+                    .start()
+            }
+
+            // Safety cleanup in case the animation callback is skipped under heavy load.
+            mainHandler.postDelayed({ removeSafely() }, durationMs + 180L)
+        }
     }
 
     companion object {
