@@ -352,8 +352,8 @@ class PhoneUseToolExecutor(
         if (seen.elements.keys.count { elementKind(it, seen) == kind } != 1) return null
         val moved = now.elements.keys.singleOrNull { elementKind(it, now) == kind } ?: return null
         val b = now.elements.getValue(moved).bounds
-        val sameSize = b.right - b.left == node.bounds.right - node.bounds.left &&
-            b.bottom - b.top == node.bounds.bottom - node.bounds.top
+        val sameSize = kotlin.math.abs((b.right - b.left) - (node.bounds.right - node.bounds.left)) <= 8 &&
+            kotlin.math.abs((b.bottom - b.top) - (node.bounds.bottom - node.bounds.top)) <= 8
         val visible = !b.isEmpty && b.right > 0 && b.bottom > 0 &&
             b.left < now.displayWidth && b.top < now.displayHeight
         return moved.takeIf { sameSize && visible }
@@ -414,12 +414,21 @@ class PhoneUseToolExecutor(
             val liveIdx: Int? = if (hasSelector) {
                 val (resolvedIdx, selectorError) = resolveElementIndex(controller, args)
                 if (selectorError != null) {
-                    return executeManualFocusHandoff(
-                        controller = controller,
-                        targetDescription = describeSelectorArgs(args),
-                        withShot = withShot,
-                        reasonPrefix = selectorError
-                    )
+                    consecutiveTapNoOps += 1
+                    val fresh = captureAndFormatScreen(controller, withScreenshot = withShot)
+                    return if (consecutiveTapNoOps >= 2) {
+                        executeManualFocusHandoff(
+                            controller = controller,
+                            targetDescription = describeSelectorArgs(args),
+                            withShot = withShot,
+                            reasonPrefix = selectorError
+                        )
+                    } else {
+                        fresh.copy(
+                            output = "$selectorError Check the updated screen below (scroll or choose a visible element).\n\n${fresh.output}",
+                            isError = true
+                        )
+                    }
                 }
                 resolvedIdx
             } else {
@@ -427,24 +436,27 @@ class PhoneUseToolExecutor(
                 if (seen == null) {
                     return PhoneUseToolResult("No screen snapshot yet. Call get_screen first.", isError = true)
                 }
-                // OpenPhoneUse sameElement(index, seen, now): match exact element or uniquely moved element.
+                // Match OpenPhoneUse StaleTarget(now): return the fresh live screen instead of
+                // interrupting the user with a manual-focus dialog when dynamic content shifts.
                 sameElement(idx, seen, now)
-                    ?: return executeManualFocusHandoff(
-                        controller = controller,
-                        targetDescription = describeElement(seen.elements[idx], seen.fullLabels[idx]),
-                        withShot = withShot,
-                        reasonPrefix = "Element [$idx] is stale or no longer matches on the live screen."
-                    )
+                    ?: run {
+                        val fresh = captureAndFormatScreen(controller, withScreenshot = withShot)
+                        return fresh.copy(
+                            output = "STOPPED: the screen changed and element [$idx] shifted or is no longer present. Choose the updated element from the fresh screen below.\n\n${fresh.output}",
+                            isError = true
+                        )
+                    }
             }
 
             val currentLive = lastScreen ?: now
             val node = liveIdx?.let { currentLive.elements[it] }
-                ?: return executeManualFocusHandoff(
-                    controller = controller,
-                    targetDescription = describeSelectorArgs(args),
-                    withShot = withShot,
-                    reasonPrefix = "Target element was not found on the live screen."
-                )
+                ?: run {
+                    val fresh = captureAndFormatScreen(controller, withScreenshot = withShot)
+                    return fresh.copy(
+                        output = "Target element was not found on the live screen. Choose from the fresh screen below.\n\n${fresh.output}",
+                        isError = true
+                    )
+                }
 
             targetDesc = describeElement(node, currentLive.fullLabels[liveIdx])
             lastAttemptedTargetDesc = targetDesc
