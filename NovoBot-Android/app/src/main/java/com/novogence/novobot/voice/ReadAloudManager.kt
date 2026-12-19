@@ -138,13 +138,34 @@ class ReadAloudManager(private val appContext: Context) {
     }
 
     companion object {
+        private val CODE_BLOCK_REGEX = Regex("""```[\s\S]*?```""")
+        private val LINK_REGEX = Regex("""!?\[([^\]]*)]\((?:[^()]|\([^()]*\))*\)""")
+        private val MARKDOWN_PREFIX_REGEX = Regex("""(?m)^\s{0,3}(#{1,6}\s+|>\s?|[-*+]\s+|\d+\.\s+)""")
+        private val HTML_TAG_REGEX = Regex("""<[^>]+>""")
+        private val WORD_SEPARATOR_SYMBOLS_REGEX = Regex("""[—–|/•·→←↑↓]""")
+        // Keep letters, decimal digits, whitespace, and basic sentence punctuation used for pauses/contractions.
+        // Strips emojis, pictographs, icons, dingbats, arrows, box-drawing chars, variation selectors,
+        // zero-width joiners, and special symbols so TTS never reads them aloud.
+        private val ALLOWED_SPEECH_CHAR_REGEX = Regex("""[^\p{L}\p{Nd}\s.,?!:;'\u2019-]""")
+        private val SPACE_BEFORE_PUNCT_REGEX = Regex("""\s+([.,?!:;])""")
+        private val REPEATED_PUNCT_REGEX = Regex("""([.,?!:;])\s*[.,?!:;]+""")
+        private val MULTI_SPACE_REGEX = Regex("""[ \t]+""")
+        private val MULTI_NEWLINE_REGEX = Regex("""\n{3,}""")
+
         fun stripMarkdown(markdown: String): String =
             markdown
-                .replace(Regex("""```[\s\S]*?```"""), " code block. ")
-                .replace(Regex("""!?\[([^\]]*)]\((?:[^()]|\([^()]*\))*\)"""), "$1")
-                .replace(Regex("""(?m)^\s{0,3}(#{1,6}\s+|>\s?|[-*+]\s+|\d+\.\s+)"""), "")
-                .replace(Regex("""[*_`~|]"""), "")
-                .replace(Regex("""[ \t]+"""), " ")
+                .replace(CODE_BLOCK_REGEX, " code block. ")
+                .replace(LINK_REGEX, "$1")
+                .replace(MARKDOWN_PREFIX_REGEX, "")
+                .replace(HTML_TAG_REGEX, " ")
+                .replace(WORD_SEPARATOR_SYMBOLS_REGEX, " ")
+                .replace(ALLOWED_SPEECH_CHAR_REGEX, "")
+                .replace(SPACE_BEFORE_PUNCT_REGEX, "$1")
+                .replace(REPEATED_PUNCT_REGEX, "$1")
+                .replace(MULTI_SPACE_REGEX, " ")
+                .replace(MULTI_NEWLINE_REGEX, "\n\n")
+                .lines()
+                .joinToString("\n") { it.trim() }
                 .trim()
     }
 }
