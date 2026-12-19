@@ -622,4 +622,26 @@ class NovoBotUnitTests {
         val decoded = json.decodeFromString(com.novogence.novobot.data.models.AppConfig.serializer(), encoded)
         assertEquals(false, decoded.doubleTapNewChatEnabled)
     }
+
+    @Test
+    fun scrollContainerDetectorRecognizesTopAndBottomBoundaries() {
+        val atBottom = UiNode(
+            windowId = 1, path = listOf(0), className = "androidx.recyclerview.widget.RecyclerView",
+            text = null, contentDescription = null, hint = null, viewId = null,
+            bounds = Bounds(0, 200, 1080, 2200), scrollable = true, moreBefore = true, moreAfter = false
+        )
+        val atTop = atBottom.copy(moreBefore = false, moreAfter = true)
+        val middle = atBottom.copy(moreBefore = true, moreAfter = true)
+        val unknownFlags = atBottom.copy(moreBefore = false, moreAfter = false)
+
+        assertTrue(ScrollContainerDetector.isAtScrollBoundary(atBottom, "down"))
+        assertEquals(false, ScrollContainerDetector.isAtScrollBoundary(atBottom, "up"))
+        assertTrue(ScrollContainerDetector.isAtScrollBoundary(atTop, "up"))
+        assertEquals(false, ScrollContainerDetector.isAtScrollBoundary(atTop, "down"))
+        assertEquals(false, ScrollContainerDetector.isAtScrollBoundary(middle, "down"))
+        assertEquals(false, ScrollContainerDetector.isAtScrollBoundary(middle, "up"))
+        assertEquals(false, ScrollContainerDetector.isAtScrollBoundary(unknownFlags, "down"))
+        assertEquals("bottom", ScrollContainerDetector.boundaryLabel("down"))
+        assertEquals("top", ScrollContainerDetector.boundaryLabel("up"))
+    }
 }

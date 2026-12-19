@@ -115,6 +115,29 @@ object ScrollContainerDetector {
     }
 
     /**
+     * Returns true when a scrollable container explicitly reports it can scroll in the opposite
+     * direction but NOT in the requested [direction] (i.e. definitively at the top, bottom, start,
+     * or end boundary). Returns false if both flags are absent so custom views without semantic
+     * actions can still use gesture fallback.
+     */
+    fun isAtScrollBoundary(node: UiNode?, direction: String): Boolean {
+        if (node == null || !node.scrollable) return false
+        return when (direction.lowercase()) {
+            "down", "right" -> !node.moreAfter && node.moreBefore
+            "up", "left" -> !node.moreBefore && node.moreAfter
+            else -> false
+        }
+    }
+
+    fun boundaryLabel(direction: String): String = when (direction.lowercase()) {
+        "down" -> "bottom"
+        "up" -> "top"
+        "right" -> "end"
+        "left" -> "start"
+        else -> "boundary"
+    }
+
+    /**
      * Returns true if the screen visibly displays an explicit end-of-list or empty footer state.
      */
     fun hasEndOfListFooter(screen: CompressedScreen): Boolean {

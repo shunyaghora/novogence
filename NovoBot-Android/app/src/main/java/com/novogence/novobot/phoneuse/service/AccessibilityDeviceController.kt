@@ -458,13 +458,34 @@ class AccessibilityDeviceController : DeviceController {
             // custom/Compose/Flutter/WebView containers ignore semantic scroll actions.
             val live = AccessibilityTreeReader(s).resolve(node)
             if (live != null) {
+                val acts = live.actionList
+                val isVerticalDir = direction == "up" || direction == "down"
+                val canDirForward = if (isVerticalDir) {
+                    AccessibilityAction.ACTION_SCROLL_DOWN in acts || AccessibilityAction.ACTION_SCROLL_FORWARD in acts
+                } else {
+                    AccessibilityAction.ACTION_SCROLL_RIGHT in acts || AccessibilityAction.ACTION_SCROLL_FORWARD in acts
+                }
+                val canDirBackward = if (isVerticalDir) {
+                    AccessibilityAction.ACTION_SCROLL_UP in acts || AccessibilityAction.ACTION_SCROLL_BACKWARD in acts
+                } else {
+                    AccessibilityAction.ACTION_SCROLL_LEFT in acts || AccessibilityAction.ACTION_SCROLL_BACKWARD in acts
+                }
+                val atBoundary = when (direction) {
+                    "down", "right" -> !canDirForward && canDirBackward
+                    "up", "left" -> !canDirBackward && canDirForward
+                    else -> false
+                }
+                // Stop cleanly at the true top/bottom/start/end instead of falling through to
+                // repeated rubber-band or pull-to-refresh gestures.
+                if (live.isScrollable && atBoundary) return false
+
                 val directional = when (direction) {
                     "up" -> AccessibilityAction.ACTION_SCROLL_UP
                     "down" -> AccessibilityAction.ACTION_SCROLL_DOWN
                     "left" -> AccessibilityAction.ACTION_SCROLL_LEFT
                     else -> AccessibilityAction.ACTION_SCROLL_RIGHT
                 }
-                val done = if (live.actionList.contains(directional)) {
+                val done = if (acts.contains(directional)) {
                     live.performAction(directional.id)
                 } else {
                     val generic = if (direction == "down" || direction == "right") {
