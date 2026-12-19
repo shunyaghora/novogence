@@ -45,7 +45,8 @@ import java.util.Locale
 data class PhoneUseToolResult(
     val output: String,
     val isError: Boolean = false,
-    val screenshotBase64: String? = null
+    val screenshotBase64: String? = null,
+    val replayArgumentsJSON: String? = null
 )
 
 /**
@@ -173,9 +174,12 @@ class PhoneUseToolExecutor(
         }
 
         val args = parseArgs(argumentsJSON)
+        // Capture stable label / resource-id / class selectors BEFORE the action changes the screen,
+        // so saved automations do not depend on ephemeral numeric element indices.
+        val replayArgs = captureReplayArguments(name, args, lastScreen)
         onStatusUpdate?.invoke(displayNameFor(name))
 
-        return try {
+        val result = try {
             when (name) {
                 "get_screen" -> {
                     val wantShot = args["screenshot"]?.jsonPrimitive?.booleanOrNull ?: includeVisionScreenshots
@@ -210,6 +214,11 @@ class PhoneUseToolExecutor(
         } catch (e: Exception) {
             PhoneUseToolResult("Phone-use error ($name): ${e.localizedMessage ?: e.message}", isError = true)
         }
+        return if (replayArgs != null && result.replayArgumentsJSON == null) {
+            result.copy(replayArgumentsJSON = replayArgs)
+        } else {
+            result
+        }
     }
 
     private suspend fun executeTap(
@@ -219,11 +228,22 @@ class PhoneUseToolExecutor(
         withShot: Boolean
     ): PhoneUseToolResult {
         val baseline = lastScreen?.text
-        val idx = args["index"]?.jsonPrimitive?.intOrNull
+        val hasSelector = hasStableSelector(args)
+        val rawIdx = args["index"]?.jsonPrimitive?.intOrNull
         val x = args["x"]?.jsonPrimitive?.intOrNull
         val y = args["y"]?.jsonPrimitive?.intOrNull
 
-        val ok = if (idx != null) {
+        val ok = if (hasSelector || rawIdx != null) {
+            val (resolvedIdx, selectorError) = resolveElementIndex(controller, args)
+            if (selectorError != null) {
+                val fresh = captureAndFormatScreen(controller, withScreenshot = withShot)
+                return fresh.copy(
+                    output = "$selectorError\n\n${fresh.output}",
+                    isError = true
+                )
+            }
+            val idx = resolvedIdx
+                ?: return PhoneUseToolResult("No screen snapshot yet. Call get_screen first.", isError = true)
             val screen = lastScreen
                 ?: return PhoneUseToolResult("No screen snapshot yet. Call get_screen first.", isError = true)
             val node = screen.elements[idx]
@@ -243,7 +263,7 @@ class PhoneUseToolExecutor(
         } else if (x != null && y != null) {
             if (long) controller.longPress(x, y) else controller.tap(x, y)
         } else {
-            return PhoneUseToolResult("Provide either 'index' or both 'x' and 'y'.", isError = true)
+            return PhoneUseToolResult("Provide 'target' label, 'target_id', 'index', or both 'x' and 'y'.", isError = true)
         }
 
         if (!ok) {
@@ -259,11 +279,20 @@ class PhoneUseToolExecutor(
         args: JsonObject,
         withShot: Boolean
     ): PhoneUseToolResult {
-        val idx = args["index"]?.jsonPrimitive?.intOrNull
-            ?: return PhoneUseToolResult("Missing required 'index'.", isError = true)
         val text = args["text"]?.jsonPrimitive?.contentOrNull
             ?: return PhoneUseToolResult("Missing required 'text'.", isError = true)
         val submit = args["submit"]?.jsonPrimitive?.booleanOrNull ?: false
+
+        val (resolvedIdx, selectorError) = resolveElementIndex(controller, args)
+        if (selectorError != null) {
+            val fresh = captureAndFormatScreen(controller, withScreenshot = withShot)
+            return fresh.copy(
+                output = "$selectorError\n\n${fresh.output}",
+                isError = true
+            )
+        }
+        val idx = resolvedIdx
+            ?: return PhoneUseToolResult("Missing required 'target', 'target_id', or 'index'.", isError = true)
 
         val screen = lastScreen
             ?: return PhoneUseToolResult("No screen snapshot yet. Call get_screen first.", isError = true)
@@ -300,8 +329,12 @@ class PhoneUseToolExecutor(
     ): PhoneUseToolResult {
         val direction = args["direction"]?.jsonPrimitive?.contentOrNull?.lowercase()
             ?: return PhoneUseToolResult("Missing required 'direction' (up, down, left, right).", isError = true)
-        val idx = args["index"]?.jsonPrimitive?.intOrNull
-        val node = idx?.let { lastScreen?.elements?.get(it) }
+        val (resolvedIdx, _) = if (hasStableSelector(args) || args["index"]?.jsonPrimitive?.intOrNull != null) {
+            resolveElementIndex(controller, args, timeoutMs = 1500L)
+        } else {
+            Pair(null, null)
+        }
+        val node = resolvedIdx?.let { lastScreen?.elements?.get(it) }
         val baseline = lastScreen?.text
 
         val ok = controller.scroll(node, direction)
@@ -508,19 +541,24 @@ class PhoneUseToolExecutor(
             val tool = stepObj["tool"]?.jsonPrimitive?.contentOrNull ?: continue
             var stepArgs = (stepObj["args"] as? JsonObject) ?: buildJsonObject { }
             val targetLabel = stepArgs["target"]?.jsonPrimitive?.contentOrNull
+            val targetId = stepArgs["target_id"]?.jsonPrimitive?.contentOrNull
+            val targetClass = stepArgs["target_class"]?.jsonPrimitive?.contentOrNull
 
-            // If target label is specified, wait up to 3s for an element matching the label to appear
-            if (!targetLabel.isNullOrBlank()) {
-                val foundIdx = waitForTargetLabel(controller, targetLabel)
+            // If a stable selector is specified, wait up to 4s for a matching element to appear
+            if (!targetLabel.isNullOrBlank() || !targetId.isNullOrBlank()) {
+                val foundIdx = waitForTargetSelector(controller, targetLabel, targetId, targetClass)
                 if (foundIdx == null) {
                     val fresh = captureAndFormatScreen(controller, withScreenshot = withShot)
+                    val desc = targetLabel?.takeIf { it.isNotBlank() } ?: targetId.orEmpty()
                     return fresh.copy(
-                        output = "${log}STOPPED at batch step ${idx + 1}: target \"$targetLabel\" did not appear.\n\n${fresh.output}",
+                        output = "${log}STOPPED at batch step ${idx + 1}: target \"$desc\" did not appear.\n\n${fresh.output}",
                         isError = true
                     )
                 }
                 stepArgs = buildJsonObject {
-                    stepArgs.forEach { (k, v) -> if (k != "target") put(k, v) }
+                    stepArgs.forEach { (k, v) ->
+                        if (k != "target" && k != "target_id" && k != "target_class") put(k, v)
+                    }
                     put("index", JsonPrimitive(foundIdx))
                 }
             }
@@ -544,23 +582,44 @@ class PhoneUseToolExecutor(
         return captureAndFormatScreen(controller, withScreenshot = withShot)
     }
 
-    private suspend fun waitForTargetLabel(controller: DeviceController, target: String): Int? {
-        val deadline = System.currentTimeMillis() + 3000L
-        while (System.currentTimeMillis() <= deadline) {
+    private suspend fun resolveElementIndex(
+        controller: DeviceController,
+        args: JsonObject,
+        timeoutMs: Long = 4000L
+    ): Pair<Int?, String?> {
+        val targetLabel = args["target"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+        val targetId = args["target_id"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+        val targetClass = args["target_class"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+        if (targetLabel != null || targetId != null) {
+            val found = waitForTargetSelector(controller, targetLabel, targetId, targetClass, timeoutMs)
+            if (found != null) return Pair(found, null)
+            val desc = buildString {
+                if (targetLabel != null) append("label \"$targetLabel\"")
+                if (targetLabel != null && targetId != null) append(" / ")
+                if (targetId != null) append("id \"$targetId\"")
+            }
+            return Pair(null, "Could not find element with $desc on the current screen.")
+        }
+        return Pair(args["index"]?.jsonPrimitive?.intOrNull, null)
+    }
+
+    private suspend fun waitForTargetSelector(
+        controller: DeviceController,
+        targetLabel: String?,
+        targetId: String?,
+        targetClass: String?,
+        timeoutMs: Long = 4000L
+    ): Int? {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (true) {
             val snap = controller.snapshot()
             val compressed = TreeCompressor.compress(snap)
             lastScreen = compressed
-            val exact = compressed.fullLabels.entries.firstOrNull {
-                it.value.equals(target, ignoreCase = true)
-            }?.key
-            if (exact != null) return exact
-            val partial = compressed.fullLabels.entries.firstOrNull {
-                it.value.contains(target, ignoreCase = true)
-            }?.key
-            if (partial != null) return partial
+            val match = findElementIndexBySelector(compressed, targetLabel, targetId, targetClass)
+            if (match != null) return match
+            if (System.currentTimeMillis() >= deadline) return null
             delay(150)
         }
-        return null
     }
 
     private suspend fun executeLoginHandoff(
@@ -693,6 +752,126 @@ class PhoneUseToolExecutor(
 
     companion object {
         private const val MAX_MARKS = 120
+
+        private val SELECTOR_TOOLS = setOf("tap", "long_press", "type_text", "scroll")
+
+        internal fun hasStableSelector(args: JsonObject): Boolean {
+            val hasLabel = !args["target"]?.jsonPrimitive?.contentOrNull.isNullOrBlank()
+            val hasId = !args["target_id"]?.jsonPrimitive?.contentOrNull.isNullOrBlank()
+            return hasLabel || hasId
+        }
+
+        /**
+         * Replaces ephemeral screen element indices with stable selectors (label, resource id,
+         * and widget class) so saved automations replay reliably across sessions.
+         */
+        internal fun captureReplayArguments(
+            toolName: String,
+            args: JsonObject,
+            screen: CompressedScreen?
+        ): String? {
+            if (screen == null) return null
+            if (toolName in SELECTOR_TOOLS) {
+                val enriched = enrichSingleActionArgs(args, screen) ?: return null
+                return enriched.toString()
+            }
+            if (toolName == "batch") {
+                val actions = args["actions"] as? JsonArray ?: return null
+                var changed = false
+                val newActions = kotlinx.serialization.json.buildJsonArray {
+                    for (el in actions) {
+                        val stepObj = el as? JsonObject
+                        if (stepObj == null) {
+                            add(el)
+                            continue
+                        }
+                        val subTool = stepObj["tool"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                        val subArgs = stepObj["args"] as? JsonObject
+                        val enrichedSub = if (subTool in SELECTOR_TOOLS && subArgs != null && !hasStableSelector(subArgs)) {
+                            enrichSingleActionArgs(subArgs, screen)
+                        } else null
+                        if (enrichedSub != null) {
+                            changed = true
+                            add(buildJsonObject {
+                                stepObj.forEach { (k, v) ->
+                                    if (k == "args") put(k, enrichedSub) else put(k, v)
+                                }
+                            })
+                        } else {
+                            add(stepObj)
+                        }
+                    }
+                }
+                if (!changed) return null
+                return buildJsonObject {
+                    args.forEach { (k, v) ->
+                        if (k == "actions") put(k, newActions) else put(k, v)
+                    }
+                }.toString()
+            }
+            return null
+        }
+
+        private fun enrichSingleActionArgs(args: JsonObject, screen: CompressedScreen): JsonObject? {
+            if (hasStableSelector(args)) return null
+            val idx = args["index"]?.jsonPrimitive?.intOrNull ?: return null
+            val label = screen.fullLabels[idx]?.trim()?.takeIf { it.isNotEmpty() }
+            val node = screen.elements[idx]
+            val viewId = node?.viewId?.trim()?.takeIf { it.isNotEmpty() }
+            val simpleClass = node?.className?.substringAfterLast('.')?.trim()?.takeIf { it.isNotEmpty() }
+            if (label == null && viewId == null) return null
+            return buildJsonObject {
+                args.forEach { (k, v) ->
+                    if (k != "index") put(k, v)
+                }
+                if (label != null) put("target", JsonPrimitive(label))
+                if (viewId != null) put("target_id", JsonPrimitive(viewId))
+                if (simpleClass != null) put("target_class", JsonPrimitive(simpleClass))
+            }
+        }
+
+        internal fun findElementIndexBySelector(
+            screen: CompressedScreen,
+            targetLabel: String?,
+            targetId: String?,
+            targetClass: String?
+        ): Int? {
+            val cleanLabel = targetLabel?.trim()?.takeIf { it.isNotEmpty() }
+            val cleanId = targetId?.trim()?.takeIf { it.isNotEmpty() }
+            val cleanClass = targetClass?.trim()?.takeIf { it.isNotEmpty() }
+            if (cleanLabel == null && cleanId == null) return null
+
+            var bestIdx: Int? = null
+            var bestScore = 0
+            var bestLabelLen = Int.MAX_VALUE
+
+            for ((idx, node) in screen.elements) {
+                val nodeLabel = screen.fullLabels[idx]?.trim().orEmpty()
+                val nodeId = node.viewId?.trim().orEmpty()
+                val nodeClass = node.className?.substringAfterLast('.')?.trim().orEmpty()
+
+                val idMatch = cleanId != null && nodeId.equals(cleanId, ignoreCase = true)
+                val exactLabel = cleanLabel != null && nodeLabel.equals(cleanLabel, ignoreCase = true)
+                val partialLabel = cleanLabel != null && !exactLabel && nodeLabel.contains(cleanLabel, ignoreCase = true)
+                val classMatch = cleanClass != null && nodeClass.equals(cleanClass, ignoreCase = true)
+
+                val score = when {
+                    idMatch && exactLabel -> 100
+                    exactLabel && classMatch -> 90
+                    exactLabel -> 80
+                    idMatch -> 70
+                    partialLabel && classMatch -> 50
+                    partialLabel -> 40
+                    else -> 0
+                }
+                if (score > 0 && (score > bestScore || (score == bestScore && nodeLabel.length < bestLabelLen))) {
+                    bestScore = score
+                    bestIdx = idx
+                    bestLabelLen = nodeLabel.length
+                }
+            }
+            return bestIdx
+        }
 
         val TOOL_NAMES: Set<String> = setOf(
             "get_screen", "tap", "long_press", "type_text", "scroll", "swipe",

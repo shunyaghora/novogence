@@ -1262,7 +1262,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 SavedAutomationStep(
                     toolName = it.toolName,
                     displayName = it.displayName.ifBlank { phoneUseExecutor.displayNameFor(it.toolName) },
-                    argumentsJSON = it.argumentsJSON
+                    argumentsJSON = it.replayArgumentsJSON ?: it.argumentsJSON
                 )
             }
         if (phoneSteps.isEmpty()) {

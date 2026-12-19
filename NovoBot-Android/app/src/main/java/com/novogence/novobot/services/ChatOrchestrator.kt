@@ -54,6 +54,13 @@ data class ChatRunConfiguration(
     val activeSkills: List<SkillDefinition> = emptyList()
 )
 
+private data class ToolExecResult(
+    val output: String,
+    val isError: Boolean,
+    val screenshotBase64: String? = null,
+    val replayArgumentsJSON: String? = null
+)
+
 private data class PartialToolCall(
     var id: String = "",
     var name: String = "",
@@ -402,7 +409,7 @@ class ChatOrchestrator(
                         onEvent(OrchestratorEvent.UpdateAssistantMessage(assistantMessage))
                     }
 
-                    val (toolOutput, isError, screenshotB64) = executeTool(
+                    val execRes = executeTool(
                         name = toolName,
                         argumentsJSON = argsJSON,
                         withVision = useVision,
@@ -417,6 +424,9 @@ class ChatOrchestrator(
                             }
                         }
                     )
+                    val toolOutput = execRes.output
+                    val isError = execRes.isError
+                    val screenshotB64 = execRes.screenshotBase64
                     if (screenshotB64 != null) {
                         latestScreenshotBase64 = screenshotB64
                     }
@@ -425,7 +435,8 @@ class ChatOrchestrator(
                         output = toolOutput,
                         isError = isError,
                         status = if (isError) ToolCallStatus.failed else ToolCallStatus.completed,
-                        durationMs = (System.currentTimeMillis() - start).toInt()
+                        durationMs = (System.currentTimeMillis() - start).toInt(),
+                        replayArgumentsJSON = execRes.replayArgumentsJSON
                     )
                     assistantMessage = assistantMessage.copy(
                         toolCalls = assistantMessage.toolCalls.map { if (it.id == callID) record else it }
@@ -530,7 +541,7 @@ class ChatOrchestrator(
         argumentsJSON: String,
         withVision: Boolean,
         onOverlayStatus: (String) -> Unit
-    ): Triple<String, Boolean, String?> {
+    ): ToolExecResult {
         if (name == DuckDuckGoSearchService.SEARCH_TOOL_NAME || name == DuckDuckGoSearchService.FETCH_TOOL_NAME) {
             val parsed = try {
                 json.parseToJsonElement(argumentsJSON) as? JsonObject
@@ -542,17 +553,17 @@ class ChatOrchestrator(
                 val maxResults = parsed["max_results"]?.jsonPrimitive?.intOrNull ?: 5
                 try {
                     val results = searchService.search(query, maxResults)
-                    Triple(searchService.formatSearchResults(results, query), false, null)
+                    ToolExecResult(searchService.formatSearchResults(results, query), false, null)
                 } catch (e: Exception) {
-                    Triple("DuckDuckGo search error: ${e.localizedMessage ?: e.message}", true, null)
+                    ToolExecResult("DuckDuckGo search error: ${e.localizedMessage ?: e.message}", true, null)
                 }
             } else {
                 val url = parsed["url"]?.jsonPrimitive?.contentOrNull.orEmpty()
                 val maxChars = parsed["max_chars"]?.jsonPrimitive?.intOrNull ?: 8000
                 try {
-                    Triple(searchService.fetchWebpage(url, maxChars), false, null)
+                    ToolExecResult(searchService.fetchWebpage(url, maxChars), false, null)
                 } catch (e: Exception) {
-                    Triple("Webpage fetch error: ${e.localizedMessage ?: e.message}", true, null)
+                    ToolExecResult("Webpage fetch error: ${e.localizedMessage ?: e.message}", true, null)
                 }
             }
         }
@@ -563,11 +574,16 @@ class ChatOrchestrator(
                 includeVisionScreenshots = withVision,
                 onStatusUpdate = onOverlayStatus
             )
-            return Triple(res.output, res.isError, res.screenshotBase64)
+            return ToolExecResult(
+                output = res.output,
+                isError = res.isError,
+                screenshotBase64 = res.screenshotBase64,
+                replayArgumentsJSON = res.replayArgumentsJSON
+            )
         }
 
         val res = mcpManager.executeTool(name, argumentsJSON)
-        return Triple(res.output, res.isError, null)
+        return ToolExecResult(res.output, res.isError, null)
     }
 
     companion object {

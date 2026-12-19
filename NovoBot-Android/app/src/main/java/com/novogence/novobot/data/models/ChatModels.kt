@@ -72,7 +72,8 @@ data class ToolCallRecord(
     val output: String? = null,
     val isError: Boolean = false,
     val status: ToolCallStatus = ToolCallStatus.running,
-    val durationMs: Int? = null
+    val durationMs: Int? = null,
+    val replayArgumentsJSON: String? = null
 )
 
 @Serializable
