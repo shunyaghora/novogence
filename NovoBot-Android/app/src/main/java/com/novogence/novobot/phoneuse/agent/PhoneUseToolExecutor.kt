@@ -68,12 +68,14 @@ class PhoneUseToolExecutor(
 
     private val loginHandledPackages = mutableSetOf<String>()
 
-    // Tracks tap alternatives attempted on the current unchanged screen to prevent looping
-    // between element-index and (x, y) coordinate taps.
-    private var failedTapScreenKey: String? = null
+    // Tracks tap alternatives attempted without a meaningful screen change (ignores blinking
+    // cursors / minor text churn so the LLM can never loop between index and coordinate taps).
+    private var lastTapPackage: String? = null
+    private var lastTapLabelSet: Set<String> = emptySet()
     private var triedIndexTapOnScreen = false
     private var triedCoordTapOnScreen = false
     private var lastAttemptedTargetDesc: String? = null
+    private var consecutiveTapNoOps = 0
 
     fun resetSession() {
         lastScreen = null
@@ -83,10 +85,38 @@ class PhoneUseToolExecutor(
     }
 
     private fun resetTapAttemptState() {
-        failedTapScreenKey = null
+        lastTapPackage = null
+        lastTapLabelSet = emptySet()
         triedIndexTapOnScreen = false
         triedCoordTapOnScreen = false
         lastAttemptedTargetDesc = null
+        consecutiveTapNoOps = 0
+    }
+
+    private fun normalizedLabelSet(screen: CompressedScreen?): Set<String> {
+        if (screen == null) return emptySet()
+        return screen.fullLabels.values
+            .map { it.trim().lowercase() }
+            .filter { it.length >= 2 }
+            .toSet()
+    }
+
+    /**
+     * Returns true when two screen snapshots represent essentially the same UI state
+     * (same foreground package and high overlap in visible element labels).
+     */
+    private fun isSameScreenState(
+        pkgA: String?,
+        labelsA: Set<String>,
+        pkgB: String?,
+        labelsB: Set<String>
+    ): Boolean {
+        if (pkgA != pkgB) return false
+        if (labelsA == labelsB) return true
+        if (labelsA.isEmpty() || labelsB.isEmpty()) return false
+        val intersection = labelsA.count { it in labelsB }
+        val union = labelsA.size + labelsB.size - intersection
+        return union > 0 && (intersection.toFloat() / union.toFloat()) >= 0.85f
     }
 
     /**
@@ -295,14 +325,13 @@ class PhoneUseToolExecutor(
         withShot: Boolean
     ): PhoneUseToolResult {
         val baseline = lastScreen?.text
-        val baselineHash = lastScreen?.let { it.packageName to it.text }
-        val currentScreenKey = screenKeyFor(lastScreen)
-        if (currentScreenKey != failedTapScreenKey) {
-            failedTapScreenKey = currentScreenKey
-            triedIndexTapOnScreen = false
-            triedCoordTapOnScreen = false
-            lastAttemptedTargetDesc = null
+        val baselinePkg = lastScreen?.packageName
+        val baselineLabels = normalizedLabelSet(lastScreen)
+        if (lastTapPackage != null && !isSameScreenState(lastTapPackage, lastTapLabelSet, baselinePkg, baselineLabels)) {
+            resetTapAttemptState()
         }
+        lastTapPackage = baselinePkg
+        lastTapLabelSet = baselineLabels
 
         val hasSelector = hasStableSelector(args)
         val rawIdx = args["index"]?.jsonPrimitive?.intOrNull
@@ -314,18 +343,27 @@ class PhoneUseToolExecutor(
         val usedIndexBasedTap = hasSelector || rawIdx != null
         val toolName = if (long) "long_press" else "tap"
         var attemptedPoint: Pair<Int, Int>? = null
-        var attemptedIdx: Int? = null
         var targetDesc = lastAttemptedTargetDesc ?: describeSelectorArgs(args)
         var usedClickAction = false
         var usedAutoCoordFallback = false
 
+        // Hard anti-loop guard: if we already tried both methods or had 2+ no-op taps in the
+        // same package/screen state, pause immediately and ask the user to focus the element.
+        if (consecutiveTapNoOps >= 2 || (triedIndexTapOnScreen && triedCoordTapOnScreen)) {
+            return executeManualFocusHandoff(
+                controller = controller,
+                targetDescription = targetDesc,
+                withShot = withShot,
+                reasonPrefix = "Already tried both element-tree and coordinate $toolName for $targetDesc without changing the screen."
+            )
+        }
+
         val ok: Boolean = if (usedIndexBasedTap) {
             val (resolvedIdx, selectorError) = resolveElementIndex(controller, args)
             if (selectorError != null) {
-                val desc = describeSelectorArgs(args)
                 return executeManualFocusHandoff(
                     controller = controller,
-                    targetDescription = desc,
+                    targetDescription = describeSelectorArgs(args),
                     withShot = withShot,
                     reasonPrefix = selectorError
                 )
@@ -345,18 +383,7 @@ class PhoneUseToolExecutor(
             targetDesc = describeElement(node, screen.fullLabels[idx])
             lastAttemptedTargetDesc = targetDesc
             val (tx, ty) = screen.tapPoint(idx)
-            attemptedIdx = idx
             attemptedPoint = tx to ty
-
-            // Enforce single attempt per alternative on an unchanged screen to prevent looping.
-            if (triedIndexTapOnScreen && triedCoordTapOnScreen) {
-                return executeManualFocusHandoff(
-                    controller = controller,
-                    targetDescription = targetDesc,
-                    withShot = withShot,
-                    reasonPrefix = "Already tried both element-tree and coordinate $toolName for $targetDesc without changing the screen."
-                )
-            }
 
             if (!triedIndexTapOnScreen) {
                 val clicked = controller.click(node, long = long)
@@ -372,7 +399,7 @@ class PhoneUseToolExecutor(
                     false
                 }
             } else {
-                // Element-tree tap already failed once on this screen; try coordinates exactly once.
+                // Element-tree tap already failed once; try coordinates exactly once.
                 triedCoordTapOnScreen = true
                 usedAutoCoordFallback = true
                 if (long) controller.longPress(tx, ty) else controller.tap(tx, ty)
@@ -399,6 +426,7 @@ class PhoneUseToolExecutor(
         }
 
         if (!ok) {
+            consecutiveTapNoOps += 1
             return if (!usedIndexBasedTap || triedCoordTapOnScreen) {
                 executeManualFocusHandoff(
                     controller = controller,
@@ -417,11 +445,12 @@ class PhoneUseToolExecutor(
 
         controller.settleAfterAction(baseline, SettleKind.ACTION)
         val pt = attemptedPoint
-        if (usedClickAction && baselineHash != null && pt != null) {
+        if (usedClickAction && pt != null) {
             val checkSnap = controller.snapshot()
             val checkScreen = TreeCompressor.compress(checkSnap)
-            if (checkScreen.packageName == baselineHash.first && checkScreen.text == baselineHash.second) {
-                // Element-tree ACTION_CLICK had no visible effect; try coordinate gesture exactly once.
+            val checkLabels = normalizedLabelSet(checkScreen)
+            if (isSameScreenState(baselinePkg, baselineLabels, checkScreen.packageName, checkLabels)) {
+                // Element-tree ACTION_CLICK had no meaningful effect; try coordinate gesture exactly once.
                 if (!triedCoordTapOnScreen) {
                     triedCoordTapOnScreen = true
                     val (tx, ty) = pt
@@ -435,8 +464,9 @@ class PhoneUseToolExecutor(
         }
 
         val fresh = captureAndFormatScreen(controller, withScreenshot = withShot)
-        val afterHash = lastScreen?.let { it.packageName to it.text }
-        if (baselineHash != null && afterHash != baselineHash) {
+        val afterPkg = lastScreen?.packageName
+        val afterLabels = normalizedLabelSet(lastScreen)
+        if (!isSameScreenState(baselinePkg, baselineLabels, afterPkg, afterLabels)) {
             resetTapAttemptState()
             return if (usedAutoCoordFallback && pt != null) {
                 fresh.copy(
@@ -447,7 +477,8 @@ class PhoneUseToolExecutor(
             }
         }
 
-        // Screen did not change after the attempt(s).
+        // Screen did not meaningfully change after the attempt(s).
+        consecutiveTapNoOps += 1
         if (triedIndexTapOnScreen && triedCoordTapOnScreen) {
             return executeManualFocusHandoff(
                 controller = controller,
