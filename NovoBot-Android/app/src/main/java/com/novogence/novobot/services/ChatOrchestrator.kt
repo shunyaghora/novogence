@@ -61,7 +61,7 @@ private data class ToolExecResult(
     val replayArgumentsJSON: String? = null
 )
 
-private data class PartialToolCall(
+internal data class PartialToolCall(
     var id: String = "",
     var name: String = "",
     var arguments: String = ""
@@ -198,8 +198,9 @@ class ChatOrchestrator(
                                 tc.argumentsChunk?.takeIf { it.isNotEmpty() }?.let { target.arguments += it }
                             }
                         }
+                        val rawDisplay = contentPrefix + turnContent.toString()
                         assistantMessage = assistantMessage.copy(
-                            content = contentPrefix + turnContent.toString(),
+                            content = stripToolCallTags(rawDisplay),
                             reasoning = reasoningPrefix + turnReasoning.toString()
                         )
                         onEvent(OrchestratorEvent.UpdateAssistantMessage(assistantMessage))
@@ -209,7 +210,7 @@ class ChatOrchestrator(
                     turnContent.append(flushedContent)
                     turnReasoning.append(flushedReasoning)
                     assistantMessage = assistantMessage.copy(
-                        content = contentPrefix + turnContent.toString(),
+                        content = stripToolCallTags(contentPrefix + turnContent.toString()),
                         reasoning = reasoningPrefix + turnReasoning.toString()
                     )
                     onEvent(OrchestratorEvent.UpdateAssistantMessage(assistantMessage))
@@ -289,11 +290,19 @@ class ChatOrchestrator(
 
                 if (!currentCoroutineContext().isActive) break
 
-                val orderedCalls = partialCalls.keys.sorted()
+                val nativeCalls = partialCalls.keys.sorted()
                     .mapNotNull { partialCalls[it] }
                     .filter { it.name.isNotEmpty() }
+                val rawTurnText = turnContent.toString()
+                val recoveredCalls = if (nativeCalls.isEmpty() && rawTurnText.contains("<tool_call", ignoreCase = true)) {
+                    extractXmlToolCalls(rawTurnText)
+                } else {
+                    emptyList()
+                }
+                val orderedCalls = nativeCalls.ifEmpty { recoveredCalls }
+                val cleanTurnText = stripToolCallTags(rawTurnText)
                 if (orderedCalls.isEmpty()) {
-                    val emptyReply = turnContent.toString().isBlank()
+                    val emptyReply = cleanTurnText.isBlank()
                     val truncated = lastFinishReason.equals("length", ignoreCase = true)
                     if (ranPhoneToolThisRun && (emptyReply || truncated) && emptyOrTruncatedNudges < MAX_NUDGES) {
                         emptyOrTruncatedNudges += 1
@@ -302,10 +311,10 @@ class ChatOrchestrator(
                         } else {
                             "Continue executing the remaining steps of the user's request using the phone-use tools, or summarize if every step is already complete."
                         }
-                        if (turnContent.isNotEmpty()) {
+                        if (cleanTurnText.isNotEmpty()) {
                             apiMessages.add(buildJsonObject {
                                 put("role", JsonPrimitive("assistant"))
-                                put("content", JsonPrimitive(turnContent.toString()))
+                                put("content", JsonPrimitive(cleanTurnText))
                             })
                         }
                         apiMessages.add(buildJsonObject {
@@ -327,10 +336,10 @@ class ChatOrchestrator(
 
                 apiMessages.add(buildJsonObject {
                     put("role", JsonPrimitive("assistant"))
-                    if (turnContent.isEmpty()) {
+                    if (cleanTurnText.isEmpty()) {
                         put("content", JsonNull)
                     } else {
-                        put("content", JsonPrimitive(turnContent.toString()))
+                        put("content", JsonPrimitive(cleanTurnText))
                     }
                     put("tool_calls", buildJsonArray {
                         for ((callID, name, args) in resolvedCalls) {
@@ -631,6 +640,90 @@ class ChatOrchestrator(
         private const val MAX_COMPAT_RETRIES = 3
         private const val MAX_NUDGES = 2
         private const val COMPACT_THRESHOLD_CHARS = 300
+
+        private val TOOL_CALL_BLOCK_REGEX = Regex(
+            """<tool_call\b[^>]*>([\s\S]*?)</tool_call>""",
+            RegexOption.IGNORE_CASE
+        )
+        private val UNCLOSED_TOOL_CALL_REGEX = Regex(
+            """<tool_call\b[^>]*>[\s\S]*$""",
+            RegexOption.IGNORE_CASE
+        )
+        private val XML_FUNCTION_REGEX = Regex(
+            """<function\s*=\s*([a-zA-Z0-9_.-]+)\s*>?([\s\S]*?)(?:</function>|$)""",
+            RegexOption.IGNORE_CASE
+        )
+        private val XML_PARAM_REGEX = Regex(
+            """<parameter\s*=\s*([a-zA-Z0-9_.-]+)\s*>([\s\S]*?)</parameter>""",
+            RegexOption.IGNORE_CASE
+        )
+
+        /**
+         * Strips raw `<tool_call>...</tool_call>` blocks (including unclosed trailing blocks
+         * during streaming) so malformed local-LLM XML never leaks into the chat window.
+         */
+        internal fun stripToolCallTags(text: String): String {
+            if (!text.contains("<tool_call", ignoreCase = true)) return text
+            return text
+                .replace(TOOL_CALL_BLOCK_REGEX, "")
+                .replace(UNCLOSED_TOOL_CALL_REGEX, "")
+                .replace(Regex("""\n{3,}"""), "\n\n")
+                .trim()
+        }
+
+        /**
+         * Recovers structured tool calls from leaked `<tool_call>` blocks (both Qwen XML format
+         * like `<function=scroll><parameter=direction>down</parameter></function>` — tolerating
+         * missing `>` or stray `</parameter>` tags — and JSON format `{"name":...,"arguments":...}`).
+         */
+        internal fun extractXmlToolCalls(text: String): List<PartialToolCall> {
+            val out = mutableListOf<PartialToolCall>()
+            val parser = kotlinx.serialization.json.Json { ignoreUnknownKeys = true }
+            for (match in TOOL_CALL_BLOCK_REGEX.findAll(text)) {
+                val body = match.groupValues[1].trim()
+                if (body.isEmpty()) continue
+
+                // 1. JSON format inside <tool_call>...</tool_call>
+                if (body.startsWith("{")) {
+                    val parsed = runCatching { parser.parseToJsonElement(body) as? JsonObject }.getOrNull()
+                    val fnName = parsed?.get("name")?.jsonPrimitive?.contentOrNull?.trim()
+                    if (!fnName.isNullOrEmpty()) {
+                        val argsEl = parsed["arguments"] ?: parsed["parameters"]
+                        val argsJson = when (argsEl) {
+                            is JsonObject -> argsEl.toString()
+                            is JsonPrimitive -> argsEl.contentOrNull?.takeIf { it.isNotBlank() } ?: "{}"
+                            else -> "{}"
+                        }
+                        out.add(PartialToolCall(id = "", name = fnName, arguments = argsJson))
+                        continue
+                    }
+                }
+
+                // 2. XML format: <function=name ...><parameter=key>value</parameter></function>
+                for (fnMatch in XML_FUNCTION_REGEX.findAll(body)) {
+                    val fnName = fnMatch.groupValues[1].trim()
+                    if (fnName.isEmpty()) continue
+                    val fnBody = fnMatch.groupValues[2]
+                    val argsObj = buildJsonObject {
+                        for (pMatch in XML_PARAM_REGEX.findAll(fnBody)) {
+                            val key = pMatch.groupValues[1].trim()
+                            val rawVal = pMatch.groupValues[2].trim()
+                            if (key.isEmpty()) continue
+                            val primitive = when {
+                                rawVal.equals("true", ignoreCase = true) -> JsonPrimitive(true)
+                                rawVal.equals("false", ignoreCase = true) -> JsonPrimitive(false)
+                                rawVal.toLongOrNull() != null -> JsonPrimitive(rawVal.toLong())
+                                rawVal.toDoubleOrNull() != null -> JsonPrimitive(rawVal.toDouble())
+                                else -> JsonPrimitive(rawVal)
+                            }
+                            put(key, primitive)
+                        }
+                    }
+                    out.add(PartialToolCall(id = "", name = fnName, arguments = argsObj.toString()))
+                }
+            }
+            return out
+        }
 
         private val DATE_TIME_READABLE_FORMATTER =
             DateTimeFormatter.ofPattern("EEEE, MMMM d, yyyy 'at' h:mm a z", Locale.ENGLISH)
