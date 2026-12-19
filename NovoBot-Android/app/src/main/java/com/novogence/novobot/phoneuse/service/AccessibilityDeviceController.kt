@@ -175,7 +175,8 @@ class AccessibilityDeviceController : DeviceController {
         }
         if (marks.isNotEmpty()) MarkPainter.paint(scaled, marks, scaled.width.toFloat() / bitmap.width)
         val out = ByteArrayOutputStream()
-        scaled.compress(Bitmap.CompressFormat.JPEG, 70, out)
+        val quality = if (longest > 1600) 60 else 70
+        scaled.compress(Bitmap.CompressFormat.JPEG, quality, out)
         if (scaled !== bitmap) scaled.recycle()
         bitmap.recycle()
         return out.toByteArray()
@@ -608,7 +609,7 @@ class AccessibilityDeviceController : DeviceController {
         const val APP_WINDOW_POLL_MS = 100L
         const val BLANK_WAIT_MS = 1000L
         const val LONG_PRESS_MS = 600L
-        const val MAX_EDGE = 1280
+        const val MAX_EDGE = 3200
         const val MIN_GESTURE_MS = 1L
         const val MAX_GESTURE_MS = 10_000L
         const val EDGE_SIDE_DP = 40

@@ -461,8 +461,16 @@ class ChatOrchestrator(
                             }
                         }
                     }
-                    val screenDims = NovoBotAccessibilityService.instance?.resources?.displayMetrics?.let { dm ->
-                        " (real screen size for tap(x, y): ${dm.widthPixels}x${dm.heightPixels} px; image is scaled to max 1280px so scale screenshot coordinates to real screen pixels)"
+                    val screenDims = NovoBotAccessibilityService.instance?.let { svc ->
+                        val (w, h) = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
+                            val wm = svc.getSystemService(android.content.Context.WINDOW_SERVICE) as android.view.WindowManager
+                            val b = wm.currentWindowMetrics.bounds
+                            b.width() to b.height()
+                        } else {
+                            val dm = svc.resources.displayMetrics
+                            dm.widthPixels to dm.heightPixels
+                        }
+                        " (exact 1:1 full-screen coordinates: ${w}x${h} px — use coordinates directly in tap(x, y) with NO scaling)"
                     }.orEmpty()
                     apiMessages.add(buildJsonObject {
                         put("role", JsonPrimitive("user"))
