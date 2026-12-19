@@ -1581,7 +1581,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                             appendLine(trimmedOutput)
                         }
                         appendLine()
-                        appendLine("Full-list rule: Whenever the request involves a list or multiple items (listing, collecting, counting, comparing, summarizing all entries, or finding cheapest/highest/best), ALWAYS call `scroll_and_collect` to scroll the entire page/screen all the way to the end—do NOT stop at the initial screen just because one or more items are already visible.")
+                        appendLine("Full-list rule: Whenever the request involves a list or multiple items (listing, collecting, counting, comparing, summarizing all entries, or finding cheapest/highest/best), ALWAYS call `scroll_and_collect` with `direction=\"down\"` (never `\"up\"` when reading down a list; `\"down\"` reveals items below, not finger swipe direction) to scroll the entire page/screen all the way to the end—do NOT stop at the initial screen just because one or more items are already visible.")
                         appendLine()
                         if (failedStepNote != null) {
                             append("Recover from the failure using phone-use tools if needed and complete the user's original request.")

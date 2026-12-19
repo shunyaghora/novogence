@@ -570,4 +570,22 @@ class NovoBotUnitTests {
             )
         )
     }
+
+    @Test
+    fun scrollCollectDirectionDefaultsToDownAndClarifiesViewportSemantics() {
+        val exec = com.novogence.novobot.phoneuse.agent.PhoneUseToolExecutor.Companion
+        assertEquals("down", exec.resolveScrollCollectDirection(null))
+        assertEquals("down", exec.resolveScrollCollectDirection(""))
+        assertEquals("down", exec.resolveScrollCollectDirection("   "))
+        assertEquals("down", exec.resolveScrollCollectDirection("swipe_up"))
+        assertEquals("down", exec.resolveScrollCollectDirection("DOWN"))
+        assertEquals("up", exec.resolveScrollCollectDirection("up"))
+        assertEquals("right", exec.resolveScrollCollectDirection(" right "))
+        assertEquals("left", exec.resolveScrollCollectDirection("left"))
+
+        val scrollCollectSchema = exec.toolSchemas.first { it.name == "scroll_and_collect" }
+        val dirDesc = scrollCollectSchema.parameters.jsonObject["properties"]!!.jsonObject["direction"]!!.jsonObject["description"]!!.jsonPrimitive.content
+        assertTrue(dirDesc.contains("BELOW"))
+        assertTrue(dirDesc.contains("NOT finger swipe direction"))
+    }
 }

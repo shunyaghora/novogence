@@ -750,7 +750,7 @@ class PhoneUseToolExecutor(
         withShot: Boolean,
         onStatusUpdate: ((String) -> Unit)?
     ): PhoneUseToolResult {
-        val direction = args["direction"]?.jsonPrimitive?.contentOrNull?.lowercase() ?: "down"
+        val direction = resolveScrollCollectDirection(args["direction"]?.jsonPrimitive?.contentOrNull)
         val maxScrolls = (args["max_scrolls"]?.jsonPrimitive?.intOrNull ?: 15).coerceIn(1, 30)
         val findText = args["find_text"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
         val explicitIdx = args["index"]?.jsonPrimitive?.intOrNull
@@ -793,7 +793,7 @@ class PhoneUseToolExecutor(
                 break
             }
             scrollCount += 1
-            onStatusUpdate?.invoke("Collecting list ($scrollCount/$maxScrolls, ${taskMemory.itemCount} items)...")
+            onStatusUpdate?.invoke("Collecting list $direction ($scrollCount/$maxScrolls, ${taskMemory.itemCount} items)...")
             val baseline = currentScreen.text
             val scrolled = controller.scroll(targetContainerNode, direction)
             if (!scrolled) {
@@ -853,7 +853,10 @@ class PhoneUseToolExecutor(
         } ?: "screen"
         val collectedNew = taskMemory.itemCount - startingCount
         val output = buildString {
-            appendLine("scroll_and_collect finished: container=$containerDesc, scrolls=$scrollCount, stop_reason=\"$stopReason\", new_items=$collectedNew, total_unique=${taskMemory.itemCount}")
+            appendLine("scroll_and_collect finished: direction=$direction, container=$containerDesc, scrolls=$scrollCount, stop_reason=\"$stopReason\", new_items=$collectedNew, total_unique=${taskMemory.itemCount}")
+            if (direction == "up" && collectedNew == 0) {
+                appendLine("Note: direction='up' scrolls toward the TOP of the list. To collect items below, call scroll_and_collect with direction='down' (or omit direction).")
+            }
             if (foundTargetMatch != null) {
                 appendLine("Matched target \"$findText\": \"$foundTargetMatch\"")
             }
@@ -1592,6 +1595,12 @@ class PhoneUseToolExecutor(
     companion object {
         private const val MAX_MARKS = 120
         private const val NO_CHANGE_STREAK_LIMIT = 2
+        private val VALID_SCROLL_DIRECTIONS = setOf("down", "up", "right", "left")
+
+        internal fun resolveScrollCollectDirection(raw: String?): String {
+            val cleaned = raw?.trim()?.lowercase()
+            return if (cleaned != null && cleaned in VALID_SCROLL_DIRECTIONS) cleaned else "down"
+        }
 
         private val SELECTOR_TOOLS = setOf("tap", "click_node", "long_press", "type_text", "scroll")
 
@@ -1823,12 +1832,15 @@ class PhoneUseToolExecutor(
             ),
             OpenAIToolSchema(
                 name = "scroll",
-                description = "Scroll a scrollable container by [index], or auto-detect the primary scroll container if index is omitted. Uses semantic ACTION_SCROLL_FORWARD first with bounded gesture fallback.",
+                description = "Scroll a scrollable container by [index], or auto-detect the primary scroll container if index is omitted. Uses semantic scroll actions first with bounded gesture fallback.",
                 parameters = schema(
                     required = listOf("direction"),
                     props = mapOf(
                         "index" to prop("integer", "Optional scrollable element index."),
-                        "direction" to enumProp("Scroll direction.", listOf("up", "down", "left", "right"))
+                        "direction" to enumProp(
+                            "Viewport direction to reveal (NOT finger swipe direction): 'down' reveals content BELOW (finger swipes up), 'up' reveals content ABOVE (finger swipes down), 'right' reveals content to the RIGHT, 'left' reveals content to the LEFT.",
+                            listOf("down", "up", "left", "right")
+                        )
                     )
                 )
             ),
@@ -1837,7 +1849,10 @@ class PhoneUseToolExecutor(
                 description = "Deterministically scroll the primary list/container (RecyclerView, ScrollView, WebView) until the fingerprint stabilizes, an end-of-list footer appears, or find_text is matched. Deduplicates items inside TaskMemory and returns a compact ledger summary plus the current viewport.",
                 parameters = schema(
                     props = mapOf(
-                        "direction" to enumProp("Scroll direction (default down).", listOf("down", "up", "right", "left")),
+                        "direction" to enumProp(
+                            "Viewport direction to reveal (default 'down' = move down to see items BELOW, NOT finger swipe direction). To collect a full list from top to bottom, omit this or use 'down'. Only pass 'up' to move back toward the top.",
+                            listOf("down", "up", "right", "left")
+                        ),
                         "index" to prop("integer", "Optional explicit scrollable container index."),
                         "max_scrolls" to prop("integer", "Max scrolls to perform (default 15, max 30)."),
                         "find_text" to prop("string", "Optional substring to stop early once found."),
