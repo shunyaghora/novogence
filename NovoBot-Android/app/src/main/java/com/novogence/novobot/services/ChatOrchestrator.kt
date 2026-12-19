@@ -470,7 +470,7 @@ class ChatOrchestrator(
                             val dm = svc.resources.displayMetrics
                             dm.widthPixels to dm.heightPixels
                         }
-                        " (exact 1:1 full-screen coordinates: ${w}x${h} px — use coordinates directly in tap(x, y) with NO scaling)"
+                        " (for visual tapping, prefer normalized 0-1000 coordinates nx/ny in tap(nx, ny) where 0=left/top and 1000=right/bottom; real screen is ${w}x${h} px)"
                     }.orEmpty()
                     apiMessages.add(buildJsonObject {
                         put("role", JsonPrimitive("user"))

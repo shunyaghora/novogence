@@ -31,6 +31,7 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -86,6 +87,28 @@ class PhoneUseToolExecutor(
         triedIndexTapOnScreen = false
         triedCoordTapOnScreen = false
         lastAttemptedTargetDesc = null
+    }
+
+    /**
+     * Converts normalized 0..1000 screenshot coordinates (nx, ny) into exact real full-screen pixels.
+     */
+    private fun resolveNormalizedPoint(nx: Double, ny: Double): Pair<Int, Int> {
+        val (w, h) = lastScreen?.let { it.displayWidth to it.displayHeight }
+            ?.takeIf { (dw, dh) -> dw > 0 && dh > 0 }
+            ?: NovoBotAccessibilityService.instance?.let { svc ->
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    val wm = svc.getSystemService(Context.WINDOW_SERVICE) as android.view.WindowManager
+                    val b = wm.currentWindowMetrics.bounds
+                    b.width() to b.height()
+                } else {
+                    val dm = svc.resources.displayMetrics
+                    dm.widthPixels to dm.heightPixels
+                }
+            }
+            ?: (appContext.resources.displayMetrics.widthPixels to appContext.resources.displayMetrics.heightPixels)
+        val px = ((nx.coerceIn(0.0, 1000.0) / 1000.0) * w).toInt().coerceIn(0, (w - 1).coerceAtLeast(0))
+        val py = ((ny.coerceIn(0.0, 1000.0) / 1000.0) * h).toInt().coerceIn(0, (h - 1).coerceAtLeast(0))
+        return px to py
     }
 
     private fun screenKeyFor(screen: CompressedScreen?): String? =
@@ -283,8 +306,11 @@ class PhoneUseToolExecutor(
 
         val hasSelector = hasStableSelector(args)
         val rawIdx = args["index"]?.jsonPrimitive?.intOrNull
+        val nx = args["nx"]?.jsonPrimitive?.doubleOrNull
+        val ny = args["ny"]?.jsonPrimitive?.doubleOrNull
         val x = args["x"]?.jsonPrimitive?.intOrNull
         val y = args["y"]?.jsonPrimitive?.intOrNull
+        val hasNormalized = nx != null && ny != null
         val usedIndexBasedTap = hasSelector || rawIdx != null
         val toolName = if (long) "long_press" else "tap"
         var attemptedPoint: Pair<Int, Int>? = null
@@ -351,8 +377,13 @@ class PhoneUseToolExecutor(
                 usedAutoCoordFallback = true
                 if (long) controller.longPress(tx, ty) else controller.tap(tx, ty)
             }
-        } else if (x != null && y != null) {
-            attemptedPoint = x to y
+        } else if (hasNormalized || (x != null && y != null)) {
+            val (tx, ty) = if (hasNormalized) {
+                resolveNormalizedPoint(nx!!, ny!!)
+            } else {
+                x!! to y!!
+            }
+            attemptedPoint = tx to ty
             if (triedCoordTapOnScreen) {
                 return executeManualFocusHandoff(
                     controller = controller,
@@ -362,9 +393,9 @@ class PhoneUseToolExecutor(
                 )
             }
             triedCoordTapOnScreen = true
-            if (long) controller.longPress(x, y) else controller.tap(x, y)
+            if (long) controller.longPress(tx, ty) else controller.tap(tx, ty)
         } else {
-            return PhoneUseToolResult("Provide 'target' label, 'target_id', 'index', or both 'x' and 'y'.", isError = true)
+            return PhoneUseToolResult("Provide 'target' label, 'target_id', 'index', normalized ('nx', 'ny' in 0..1000), or pixel ('x', 'y').", isError = true)
         }
 
         if (!ok) {
@@ -1145,23 +1176,27 @@ class PhoneUseToolExecutor(
             ),
             OpenAIToolSchema(
                 name = "tap",
-                description = "Tap an element by [index] from the latest screen tree, or tap coordinates (x, y).",
+                description = "Tap an element by [index] from the latest screen tree, by normalized screenshot coordinates (nx, ny in 0..1000 — preferred for visual targeting), or by pixel coordinates (x, y).",
                 parameters = schema(
                     props = mapOf(
                         "index" to prop("integer", "Element number shown as [n] on the screen."),
-                        "x" to prop("integer", "X pixel coordinate."),
-                        "y" to prop("integer", "Y pixel coordinate.")
+                        "nx" to prop("number", "Normalized horizontal coordinate from 0 (left edge) to 1000 (right edge). Preferred when tapping visually from a screenshot."),
+                        "ny" to prop("number", "Normalized vertical coordinate from 0 (top edge) to 1000 (bottom edge). Preferred when tapping visually from a screenshot."),
+                        "x" to prop("integer", "X pixel coordinate (real full-screen pixels)."),
+                        "y" to prop("integer", "Y pixel coordinate (real full-screen pixels).")
                     ) + riskProps
                 )
             ),
             OpenAIToolSchema(
                 name = "long_press",
-                description = "Long-press an element by [index] or at coordinates (x, y).",
+                description = "Long-press an element by [index], by normalized screenshot coordinates (nx, ny in 0..1000), or by pixel coordinates (x, y).",
                 parameters = schema(
                     props = mapOf(
                         "index" to prop("integer", "Element number shown as [n]."),
-                        "x" to prop("integer", "X pixel coordinate."),
-                        "y" to prop("integer", "Y pixel coordinate.")
+                        "nx" to prop("number", "Normalized horizontal coordinate from 0 (left edge) to 1000 (right edge)."),
+                        "ny" to prop("number", "Normalized vertical coordinate from 0 (top edge) to 1000 (bottom edge)."),
+                        "x" to prop("integer", "X pixel coordinate (real full-screen pixels)."),
+                        "y" to prop("integer", "Y pixel coordinate (real full-screen pixels).")
                     ) + riskProps
                 )
             ),
