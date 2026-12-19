@@ -318,21 +318,57 @@ class PhoneUseToolExecutor(
         }
     }
 
+    private data class ElementIdentity(
+        val packageName: String?,
+        val className: String?,
+        val label: String?,
+        val bounds: com.novogence.novobot.phoneuse.screen.Bounds
+    )
+
+    private fun elementIdentity(index: Int, screen: CompressedScreen): ElementIdentity? {
+        val node = screen.elements[index] ?: return null
+        return ElementIdentity(screen.packageName, node.className, screen.fullLabels[index], node.bounds)
+    }
+
+    private fun elementKind(index: Int, screen: CompressedScreen): Pair<String?, String?> =
+        screen.elements[index]?.className to screen.fullLabels[index]
+
+    /**
+     * Exact port of OpenPhoneUse's sameElement(index, seen, now):
+     * Finds the element [index] from [seen] on the freshly read live screen [now]:
+     * - same app, class, label, and bounds: at the same index, else the unique such element;
+     * - else, when it only moved (list scrolled or banner shifted it): same app, non-blank
+     *   class-and-label pair that is unique on both screens, same width/height, and visible now.
+     */
+    private fun sameElement(index: Int, seen: CompressedScreen, now: CompressedScreen): Int? {
+        val want = elementIdentity(index, seen) ?: return null
+        if (elementIdentity(index, now) == want) return index
+        now.elements.keys.singleOrNull { elementIdentity(it, now) == want }?.let { return it }
+
+        if (seen.packageName != now.packageName) return null
+        val node = seen.elements.getValue(index)
+        val kind = elementKind(index, seen)
+        if (kind.second.isNullOrBlank()) return null
+        if (seen.elements.keys.count { elementKind(it, seen) == kind } != 1) return null
+        val moved = now.elements.keys.singleOrNull { elementKind(it, now) == kind } ?: return null
+        val b = now.elements.getValue(moved).bounds
+        val sameSize = b.right - b.left == node.bounds.right - node.bounds.left &&
+            b.bottom - b.top == node.bounds.bottom - node.bounds.top
+        val visible = !b.isEmpty && b.right > 0 && b.bottom > 0 &&
+            b.left < now.displayWidth && b.top < now.displayHeight
+        return moved.takeIf { sameSize && visible }
+    }
+
+    private fun exactPrint(screen: CompressedScreen): Int =
+        (screen.packageName.orEmpty() + "\n" + screen.text).hashCode()
+
     private suspend fun executeTap(
         controller: DeviceController,
         args: JsonObject,
         long: Boolean,
         withShot: Boolean
     ): PhoneUseToolResult {
-        val baseline = lastScreen?.text
-        val baselinePkg = lastScreen?.packageName
-        val baselineLabels = normalizedLabelSet(lastScreen)
-        if (lastTapPackage != null && !isSameScreenState(lastTapPackage, lastTapLabelSet, baselinePkg, baselineLabels)) {
-            resetTapAttemptState()
-        }
-        lastTapPackage = baselinePkg
-        lastTapLabelSet = baselineLabels
-
+        val seen = lastScreen
         val hasSelector = hasStableSelector(args)
         val rawIdx = args["index"]?.jsonPrimitive?.intOrNull
         val nx = args["nx"]?.jsonPrimitive?.doubleOrNull
@@ -342,9 +378,25 @@ class PhoneUseToolExecutor(
         val hasNormalized = nx != null && ny != null
         val usedIndexBasedTap = hasSelector || rawIdx != null
         val toolName = if (long) "long_press" else "tap"
+
+        // Always read the LIVE screen right before acting (OpenPhoneUse liveScreen() pattern).
+        val liveSnap = controller.snapshot()
+        val now = TreeCompressor.compress(liveSnap)
+        lastScreen = now
+        val baseline = now.text
+        val baselinePkg = now.packageName
+        val baselinePrint = exactPrint(now)
+        val baselineLabels = normalizedLabelSet(now)
+
+        if (lastTapPackage != null && !isSameScreenState(lastTapPackage, lastTapLabelSet, baselinePkg, baselineLabels)) {
+            resetTapAttemptState()
+        }
+        lastTapPackage = baselinePkg
+        lastTapLabelSet = baselineLabels
+
         var attemptedPoint: Pair<Int, Int>? = null
         var targetDesc = lastAttemptedTargetDesc ?: describeSelectorArgs(args)
-        var usedClickAction = false
+        var clickFallback: Pair<Int, Int>? = null
         var usedAutoCoordFallback = false
 
         // Hard anti-loop guard: if we already tried both methods or had 2+ no-op taps in the
@@ -359,37 +411,53 @@ class PhoneUseToolExecutor(
         }
 
         val ok: Boolean = if (usedIndexBasedTap) {
-            val (resolvedIdx, selectorError) = resolveElementIndex(controller, args)
-            if (selectorError != null) {
-                return executeManualFocusHandoff(
-                    controller = controller,
-                    targetDescription = describeSelectorArgs(args),
-                    withShot = withShot,
-                    reasonPrefix = selectorError
-                )
+            val liveIdx: Int? = if (hasSelector) {
+                val (resolvedIdx, selectorError) = resolveElementIndex(controller, args)
+                if (selectorError != null) {
+                    return executeManualFocusHandoff(
+                        controller = controller,
+                        targetDescription = describeSelectorArgs(args),
+                        withShot = withShot,
+                        reasonPrefix = selectorError
+                    )
+                }
+                resolvedIdx
+            } else {
+                val idx = rawIdx!!
+                if (seen == null) {
+                    return PhoneUseToolResult("No screen snapshot yet. Call get_screen first.", isError = true)
+                }
+                // OpenPhoneUse sameElement(index, seen, now): match exact element or uniquely moved element.
+                sameElement(idx, seen, now)
+                    ?: return executeManualFocusHandoff(
+                        controller = controller,
+                        targetDescription = describeElement(seen.elements[idx], seen.fullLabels[idx]),
+                        withShot = withShot,
+                        reasonPrefix = "Element [$idx] is stale or no longer matches on the live screen."
+                    )
             }
-            val idx = resolvedIdx
-                ?: return PhoneUseToolResult("No screen snapshot yet. Call get_screen first.", isError = true)
-            val screen = lastScreen
-                ?: return PhoneUseToolResult("No screen snapshot yet. Call get_screen first.", isError = true)
-            val node = screen.elements[idx]
+
+            val currentLive = lastScreen ?: now
+            val node = liveIdx?.let { currentLive.elements[it] }
                 ?: return executeManualFocusHandoff(
                     controller = controller,
                     targetDescription = describeSelectorArgs(args),
                     withShot = withShot,
-                    reasonPrefix = "Element [$idx] was not found on the current screen."
+                    reasonPrefix = "Target element was not found on the live screen."
                 )
 
-            targetDesc = describeElement(node, screen.fullLabels[idx])
+            targetDesc = describeElement(node, currentLive.fullLabels[liveIdx])
             lastAttemptedTargetDesc = targetDesc
-            val (tx, ty) = screen.tapPoint(idx)
+            val (tx, ty) = currentLive.tapPoint(liveIdx)
             attemptedPoint = tx to ty
 
             if (!triedIndexTapOnScreen) {
+                // OpenPhoneUse pattern: click element via accessibility first; if it returns true,
+                // remember clickFallback so we can re-check after settle and touch for real ONCE if ignored.
                 val clicked = controller.click(node, long = long)
                 triedIndexTapOnScreen = true
                 if (clicked) {
-                    usedClickAction = true
+                    if (!long) clickFallback = tx to ty
                     true
                 } else if (!triedCoordTapOnScreen) {
                     triedCoordTapOnScreen = true
@@ -399,7 +467,7 @@ class PhoneUseToolExecutor(
                     false
                 }
             } else {
-                // Element-tree tap already failed once; try coordinates exactly once.
+                // Element-tree tap already failed once; try real touch coordinates exactly once.
                 triedCoordTapOnScreen = true
                 usedAutoCoordFallback = true
                 if (long) controller.longPress(tx, ty) else controller.tap(tx, ty)
@@ -443,22 +511,19 @@ class PhoneUseToolExecutor(
             }
         }
 
+        // OpenPhoneUse settle + one extra look before firing the fallback real touch once.
         controller.settleAfterAction(baseline, SettleKind.ACTION)
-        val pt = attemptedPoint
-        if (usedClickAction && pt != null) {
-            val checkSnap = controller.snapshot()
-            val checkScreen = TreeCompressor.compress(checkSnap)
-            val checkLabels = normalizedLabelSet(checkScreen)
-            if (isSameScreenState(baselinePkg, baselineLabels, checkScreen.packageName, checkLabels)) {
-                // Element-tree ACTION_CLICK had no meaningful effect; try coordinate gesture exactly once.
-                if (!triedCoordTapOnScreen) {
-                    triedCoordTapOnScreen = true
-                    val (tx, ty) = pt
-                    val gestured = if (long) controller.longPress(tx, ty) else controller.tap(tx, ty)
-                    if (gestured) {
-                        usedAutoCoordFallback = true
-                        controller.settleAfterAction(baseline, SettleKind.ACTION)
-                    }
+        var afterScreen = TreeCompressor.compress(controller.snapshot())
+        if (clickFallback != null && exactPrint(afterScreen) == baselinePrint) {
+            // A slow app may still answer after the quick settle, so look once more before touching.
+            controller.settleAfterAction(baseline, SettleKind.ACTION)
+            afterScreen = TreeCompressor.compress(controller.snapshot())
+            if (exactPrint(afterScreen) == baselinePrint && !triedCoordTapOnScreen) {
+                triedCoordTapOnScreen = true
+                val (fx, fy) = clickFallback
+                if (controller.tap(fx, fy)) {
+                    usedAutoCoordFallback = true
+                    controller.settleAfterAction(baseline, SettleKind.ACTION)
                 }
             }
         }
@@ -468,9 +533,10 @@ class PhoneUseToolExecutor(
         val afterLabels = normalizedLabelSet(lastScreen)
         if (!isSameScreenState(baselinePkg, baselineLabels, afterPkg, afterLabels)) {
             resetTapAttemptState()
+            val pt = attemptedPoint
             return if (usedAutoCoordFallback && pt != null) {
                 fresh.copy(
-                    output = "[Auto-fallback: element-tree $toolName had no effect, so NovoBot tapped screen coordinates (${pt.first}, ${pt.second}) once and succeeded.]\n\n${fresh.output}"
+                    output = "[Auto-fallback: element-tree $toolName had no effect, so NovoBot touched (${pt.first}, ${pt.second}) once and succeeded.]\n\n${fresh.output}"
                 )
             } else {
                 fresh
@@ -484,15 +550,15 @@ class PhoneUseToolExecutor(
                 controller = controller,
                 targetDescription = targetDesc,
                 withShot = withShot,
-                reasonPrefix = "Tried both element-tree and coordinate $toolName on $targetDesc without changing the screen."
+                reasonPrefix = "OK (no visible change) after trying both element-tree and coordinate $toolName on $targetDesc."
             )
         }
         return if (!usedIndexBasedTap) {
             fresh.copy(
-                output = "[Note: Coordinate $toolName did not change the screen. Try element index once if listed; if that also fails, pause and ask the user to tap $targetDesc manually.]\n\n${fresh.output}"
+                output = "OK (no visible change). Try element index once if listed; if that also fails, pause and ask the user to tap $targetDesc manually.\n\n${fresh.output}"
             )
         } else {
-            fresh
+            fresh.copy(output = "OK (no visible change)\n\n${fresh.output}")
         }
     }
 
