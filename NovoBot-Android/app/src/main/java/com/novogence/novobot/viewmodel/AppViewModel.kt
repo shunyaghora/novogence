@@ -1206,14 +1206,18 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     fun isPhoneUseToolName(toolName: String): Boolean = phoneUseExecutor.isPhoneUseTool(toolName)
 
-    fun suggestedAutomationName(message: ChatMessage): String {
+    private fun originalPromptForMessage(message: ChatMessage): String {
         val msgs = _uiState.value.currentConversation.messages
         val idx = msgs.indexOfFirst { it.id == message.id }
-        val precedingUser = if (idx > 0) {
+        return if (idx > 0) {
             msgs.take(idx).lastOrNull { it.role == MessageRole.user }?.content?.trim().orEmpty()
         } else {
             msgs.lastOrNull { it.role == MessageRole.user }?.content?.trim().orEmpty()
         }
+    }
+
+    fun suggestedAutomationName(message: ChatMessage): String {
+        val precedingUser = originalPromptForMessage(message)
         return if (precedingUser.isNotBlank()) {
             precedingUser.replace("\n", " ").take(42).trim()
         } else {
@@ -1227,13 +1231,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         val provider = state.activeProvider ?: return fallback
         val model = state.selectedModelID
         if (model.isBlank()) return fallback
-        val msgs = state.currentConversation.messages
-        val idx = msgs.indexOfFirst { it.id == message.id }
-        val userPrompt = if (idx > 0) {
-            msgs.take(idx).lastOrNull { it.role == MessageRole.user }?.content?.trim().orEmpty()
-        } else {
-            msgs.lastOrNull { it.role == MessageRole.user }?.content?.trim().orEmpty()
-        }
+        val userPrompt = originalPromptForMessage(message)
         val stepsSummary = message.toolCalls
             .filter { phoneUseExecutor.isPhoneUseTool(it.toolName) }
             .joinToString("; ") { it.displayName.ifBlank { phoneUseExecutor.displayNameFor(it.toolName) } }
@@ -1275,10 +1273,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             showToast("No phone-use steps found to save")
             return
         }
-        val prompt = suggestedAutomationName(message)
+        val fullPrompt = originalPromptForMessage(message)
         val item = SavedAutomation(
             name = cleaned,
-            prompt = prompt,
+            prompt = fullPrompt,
             steps = phoneSteps
         )
         viewModelScope.launch {
@@ -1416,6 +1414,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             var completedCount = 0
             var failedStepNote: String? = null
             var wasCancelled = false
+            var latestStepOutput = ""
+            var aiTurnRan = false
+            var aiTurnSucceeded = false
+            val replayedToolCalls = mutableListOf<ToolCallRecord>()
 
             try {
                 for ((idx, step) in automation.steps.withIndex()) {
@@ -1513,6 +1515,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                         status = if (res.isError) ToolCallStatus.failed else ToolCallStatus.completed,
                         durationMs = (System.currentTimeMillis() - start).toInt()
                     )
+                    if (res.output.isNotBlank()) {
+                        latestStepOutput = res.output
+                    }
+                    replayedToolCalls.add(record)
                     assistantMsg = assistantMsg.copy(
                         toolCalls = assistantMsg.toolCalls.map { if (it.id == callID) record else it }
                     )
@@ -1524,6 +1530,126 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     }
                     completedCount += 1
                 }
+
+                // After replaying the saved steps, also execute the saved original request/intent
+                // with the LLM so it can summarize/answer/verify or recover if a step failed.
+                val curState = _uiState.value
+                val provider = curState.activeProvider
+                val modelID = curState.selectedModelID
+                if (automation.prompt.isNotBlank() && provider != null && modelID.isNotBlank()) {
+                    aiTurnRan = true
+                    overlay?.updateStatus("Completing: ${automation.name}")
+                    val stepStatusLine = if (failedStepNote != null) {
+                        "Replayed $completedCount/${automation.steps.size} saved steps before hitting an issue: $failedStepNote"
+                    } else {
+                        "All $completedCount/${automation.steps.size} saved steps completed successfully."
+                    }
+                    val trimmedOutput = latestStepOutput.take(6000)
+                    val intentPrompt = buildString {
+                        appendLine("You are completing a saved automation named \"${automation.name}\".")
+                        appendLine("Original user request / intent:")
+                        appendLine(automation.prompt)
+                        appendLine()
+                        appendLine("Step replay status: $stepStatusLine")
+                        if (trimmedOutput.isNotBlank()) {
+                            appendLine()
+                            appendLine("Latest screen / tool output after replaying the steps:")
+                            appendLine(trimmedOutput)
+                        }
+                        appendLine()
+                        if (failedStepNote != null) {
+                            append("Recover from the failure using phone-use tools if needed and complete the user's original request.")
+                        } else {
+                            append("Fulfill the user's original request now based on the latest screen/output. Only call more phone-use tools if further steps are still needed.")
+                        }
+                    }
+                    val runConfig = ChatRunConfiguration(
+                        provider = provider,
+                        apiKey = curState.apiKeys[provider.id],
+                        modelID = modelID,
+                        generation = curState.config.generation,
+                        phoneUseEnabled = true,
+                        phoneUseVisionScreenshots = curState.config.phoneUseVisionScreenshots,
+                        webSearchEnabled = curState.webSearchEnabled,
+                        mcpServerConfigs = curState.config.mcpServers,
+                        activeMCPServerIDs = curState.activeMCPServerIDs,
+                        activeSkills = curState.activeSkills
+                    )
+                    val baseCalls = assistantMsg.toolCalls
+                    val finalMsg = orchestrator.runAssistantTurn(
+                        history = listOf(ChatMessage(role = MessageRole.user, content = intentPrompt)),
+                        config = runConfig,
+                        onEvent = { event ->
+                            val updated = when (event) {
+                                is OrchestratorEvent.UpdateAssistantMessage -> event.message
+                                is OrchestratorEvent.FinishedAssistantMessage -> event.message
+                            }
+                            assistantMsg = assistantMsg.copy(
+                                content = updated.content,
+                                reasoning = updated.reasoning,
+                                toolCalls = baseCalls + updated.toolCalls,
+                                modelID = updated.modelID,
+                                isStreaming = updated.isStreaming
+                            )
+                            updateAssistantMessageInState(assistantMsg)
+                        },
+                        onRequestApproval = { request ->
+                            val deferred = CompletableDeferred<Boolean>()
+                            val useOverlay = overlay != null && NovoBotAccessibilityService.instance?.isConnectionLive() == true
+                            _uiState.update {
+                                it.copy(
+                                    pendingApproval = PendingApprovalPrompt(
+                                        request = request,
+                                        deferred = deferred,
+                                        showingInOverlay = useOverlay
+                                    )
+                                )
+                            }
+                            if (useOverlay) {
+                                overlay.showApprovalModal(
+                                    title = if (request.serverName == "Phone-Use") {
+                                        "Confirm Sensitive Phone Action?"
+                                    } else {
+                                        "Approve Tool Execution?"
+                                    },
+                                    subtitle = "${request.serverName} -> ${request.toolDisplayName}",
+                                    riskSummary = request.riskSummary,
+                                    argumentsJSON = request.argumentsJSON,
+                                    onResult = { approved ->
+                                        _uiState.update { cur ->
+                                            if (cur.pendingApproval?.request?.toolCallID == request.toolCallID) {
+                                                cur.copy(pendingApproval = null)
+                                            } else cur
+                                        }
+                                        deferred.complete(approved)
+                                    },
+                                    onDisplayFailed = {
+                                        _uiState.update { cur ->
+                                            val pending = cur.pendingApproval
+                                            if (pending?.request?.toolCallID == request.toolCallID) {
+                                                cur.copy(pendingApproval = pending.copy(showingInOverlay = false))
+                                            } else cur
+                                        }
+                                    }
+                                )
+                            }
+                            try {
+                                deferred.await()
+                            } finally {
+                                if (useOverlay) overlay.hideApprovalModal()
+                            }
+                        },
+                        onStopRequestedFromOverlay = { stopGeneration() }
+                    )
+                    aiTurnSucceeded = !finalMsg.content.contains("Reached the maximum step limit")
+                    assistantMsg = assistantMsg.copy(
+                        content = finalMsg.content,
+                        reasoning = finalMsg.reasoning,
+                        toolCalls = baseCalls + finalMsg.toolCalls,
+                        isStreaming = false
+                    )
+                    updateAssistantMessageInState(assistantMsg)
+                }
             } catch (e: CancellationException) {
                 wasCancelled = true
                 throw e
@@ -1531,18 +1657,24 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 failedStepNote = "Error running automation: ${e.localizedMessage ?: e.message}"
             } finally {
                 overlay?.hide()
-                val summary = if (failedStepNote != null) {
-                    "Automation **${automation.name}** completed $completedCount/${automation.steps.size} steps.\n\n_$failedStepNote"
+                if (!aiTurnRan) {
+                    val summary = if (failedStepNote != null) {
+                        "Automation **${automation.name}** completed $completedCount/${automation.steps.size} steps.\n\n_${failedStepNote}_"
+                    } else {
+                        "Automation **${automation.name}** finished ($completedCount/${automation.steps.size} steps completed)."
+                    }
+                    assistantMsg = assistantMsg.copy(
+                        content = summary,
+                        isStreaming = false
+                    )
+                    updateAssistantMessageInState(assistantMsg)
                 } else {
-                    "Automation **${automation.name}** finished ($completedCount/${automation.steps.size} steps completed)."
+                    assistantMsg = assistantMsg.copy(isStreaming = false)
+                    updateAssistantMessageInState(assistantMsg)
                 }
-                assistantMsg = assistantMsg.copy(
-                    content = if (failedStepNote != null) summary + "_" else summary,
-                    isStreaming = false
-                )
-                updateAssistantMessageInState(assistantMsg)
+                val succeeded = if (aiTurnRan) aiTurnSucceeded && !wasCancelled else failedStepNote == null && !wasCancelled
                 if (!wasCancelled) {
-                    if (failedStepNote == null) {
+                    if (succeeded) {
                         playCompletionDing()
                     }
                     overlay?.bringNovoBotToFront()
