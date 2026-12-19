@@ -11,7 +11,12 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
+import android.text.SpannableString
+import android.text.Spanned
+import android.text.TextPaint
 import android.text.TextUtils
+import android.text.method.LinkMovementMethod
+import android.text.style.ClickableSpan
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
@@ -23,6 +28,7 @@ import android.widget.TextView
 import com.novogence.novobot.MainActivity
 import com.novogence.novobot.phoneuse.service.NovoBotAccessibilityService
 import com.novogence.novobot.phoneuse.service.OverlayHooks
+import com.novogence.novobot.ui.components.LinkUtils
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -190,14 +196,31 @@ class TaskOverlayManager(private val service: NovoBotAccessibilityService) : Ove
             }
             removeApprovalViewImmediate()
 
+            var backdropRef: View? = null
+            var cardParamsRef: WindowManager.LayoutParams? = null
+            fun switchToNonBlockingBottomCard() {
+                mainHandler.post {
+                    val v = approvalView ?: return@post
+                    val lp = cardParamsRef ?: (v.layoutParams as? WindowManager.LayoutParams) ?: return@post
+                    backdropRef?.setBackgroundColor(Color.TRANSPARENT)
+                    lp.height = WindowManager.LayoutParams.WRAP_CONTENT
+                    lp.gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+                    lp.flags = (lp.flags or WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE) and
+                        WindowManager.LayoutParams.FLAG_DIM_BEHIND.inv()
+                    runCatching { wm.updateViewLayout(v, lp) }
+                }
+            }
+
             val modal = buildApprovalModalView(
                 title = title,
                 subtitle = subtitle,
                 riskSummary = riskSummary,
                 argumentsJSON = argumentsJSON,
                 onApprove = { complete(true) },
-                onDecline = { complete(false) }
+                onDecline = { complete(false) },
+                onLinkOpened = { switchToNonBlockingBottomCard() }
             )
+            backdropRef = modal
             val params = WindowManager.LayoutParams(
                 WindowManager.LayoutParams.MATCH_PARENT,
                 WindowManager.LayoutParams.MATCH_PARENT,
@@ -210,6 +233,7 @@ class TaskOverlayManager(private val service: NovoBotAccessibilityService) : Ove
                 gravity = Gravity.CENTER
                 dimAmount = 0.55f
             }
+            cardParamsRef = params
             try {
                 service.idleWaiter.ownWindowsChanged()
                 wm.addView(modal, params)
@@ -410,13 +434,52 @@ class TaskOverlayManager(private val service: NovoBotAccessibilityService) : Ove
         )
     }
 
+    private fun applyClickableLinks(
+        textView: TextView,
+        rawText: String,
+        linkColor: Int,
+        onLinkOpened: (() -> Unit)? = null
+    ) {
+        val matches = LinkUtils.findHttpUrlMatches(rawText)
+        if (matches.isEmpty()) {
+            textView.text = rawText
+            return
+        }
+        val spannable = SpannableString(rawText)
+        for (match in matches) {
+            if (match.start in 0..rawText.length && match.endExclusive in match.start..rawText.length) {
+                spannable.setSpan(
+                    object : ClickableSpan() {
+                        override fun onClick(widget: View) {
+                            if (LinkUtils.openHttpUrl(service, match.url)) {
+                                onLinkOpened?.invoke()
+                            }
+                        }
+
+                        override fun updateDrawState(ds: TextPaint) {
+                            ds.color = linkColor
+                            ds.isUnderlineText = true
+                        }
+                    },
+                    match.start,
+                    match.endExclusive,
+                    Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+                )
+            }
+        }
+        textView.text = spannable
+        textView.movementMethod = LinkMovementMethod.getInstance()
+        textView.highlightColor = Color.TRANSPARENT
+    }
+
     private fun buildApprovalModalView(
         title: String,
         subtitle: String,
         riskSummary: String?,
         argumentsJSON: String,
         onApprove: () -> Unit,
-        onDecline: () -> Unit
+        onDecline: () -> Unit,
+        onLinkOpened: (() -> Unit)? = null
     ): View {
         val dark = isDarkMode()
         val cardBg = if (dark) Color.parseColor("#FF18181B") else Color.parseColor("#FFFFFFFF")
@@ -502,9 +565,12 @@ class TaskOverlayManager(private val service: NovoBotAccessibilityService) : Ove
         card.addView(headerRow)
 
         // Risk summary banner
+        val linkColor = if (dark) Color.parseColor("#FF60A5FA") else Color.parseColor("#FF2563EB")
+        val detectedUrls = LinkUtils.extractHttpUrls(
+            listOfNotNull(subtitle, riskSummary, argumentsJSON).joinToString("\n")
+        )
         if (!riskSummary.isNullOrBlank()) {
             val riskBox = TextView(service).apply {
-                text = riskSummary
                 setTextColor(riskText)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
                 typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
@@ -521,6 +587,7 @@ class TaskOverlayManager(private val service: NovoBotAccessibilityService) : Ove
                 ).apply {
                     bottomMargin = dp(12)
                 }
+                applyClickableLinks(this, riskSummary, linkColor, onLinkOpened)
             }
             card.addView(riskBox)
         }
@@ -554,16 +621,48 @@ class TaskOverlayManager(private val service: NovoBotAccessibilityService) : Ove
                 bottomMargin = dp(16)
             }
         }
+        val argsText = argumentsJSON.ifBlank { "{}" }
         val argsView = TextView(service).apply {
-            text = argumentsJSON.ifBlank { "{}" }
             setTextColor(textPrimary)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             typeface = Typeface.MONOSPACE
-            maxLines = 8
-            ellipsize = TextUtils.TruncateAt.END
+            maxLines = if (detectedUrls.isNotEmpty()) Int.MAX_VALUE else 8
+            ellipsize = if (detectedUrls.isNotEmpty()) null else TextUtils.TruncateAt.END
+            applyClickableLinks(this, argsText, linkColor, onLinkOpened)
         }
         scrollContainer.addView(argsView)
         card.addView(scrollContainer)
+
+        if (detectedUrls.isNotEmpty()) {
+            detectedUrls.take(3).forEach { url ->
+                val isAuth = LinkUtils.isOAuthOrAuthUrl(url)
+                val openBtn = TextView(service).apply {
+                    text = if (isAuth) "Open OAuth Authentication Link" else "Open Link in Browser"
+                    gravity = Gravity.CENTER
+                    setTextColor(Color.WHITE)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                    typeface = Typeface.DEFAULT_BOLD
+                    setPadding(dp(14), dp(10), dp(14), dp(10))
+                    background = GradientDrawable().apply {
+                        shape = GradientDrawable.RECTANGLE
+                        cornerRadius = dp(10).toFloat()
+                        setColor(Color.parseColor("#FF0284C7"))
+                    }
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    ).apply {
+                        bottomMargin = dp(10)
+                    }
+                    setOnClickListener {
+                        if (LinkUtils.openHttpUrl(service, url)) {
+                            onLinkOpened?.invoke()
+                        }
+                    }
+                }
+                card.addView(openBtn)
+            }
+        }
 
         // Action buttons
         val buttonRow = LinearLayout(service).apply {
@@ -677,11 +776,11 @@ class TaskOverlayManager(private val service: NovoBotAccessibilityService) : Ove
         })
         card.addView(header)
 
+        val handoffUrls = LinkUtils.extractHttpUrls(message)
         card.addView(TextView(service).apply {
-            text = message
             setTextColor(Color.parseColor("#FFE2E8F0"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            maxLines = 5
+            maxLines = if (handoffUrls.isNotEmpty()) 8 else 5
             ellipsize = TextUtils.TruncateAt.END
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
@@ -689,7 +788,32 @@ class TaskOverlayManager(private val service: NovoBotAccessibilityService) : Ove
             ).apply {
                 bottomMargin = dp(10)
             }
+            applyClickableLinks(this, message, Color.parseColor("#FF60A5FA"))
         })
+
+        handoffUrls.take(2).forEach { url ->
+            val isAuth = LinkUtils.isOAuthOrAuthUrl(url)
+            card.addView(TextView(service).apply {
+                text = if (isAuth) "Open OAuth Authentication Link" else "Open Link"
+                gravity = Gravity.CENTER
+                setTextColor(Color.WHITE)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                typeface = Typeface.DEFAULT_BOLD
+                setPadding(dp(12), dp(8), dp(12), dp(8))
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.RECTANGLE
+                    cornerRadius = dp(10).toFloat()
+                    setColor(Color.parseColor("#FF0284C7"))
+                }
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    bottomMargin = dp(8)
+                }
+                setOnClickListener { LinkUtils.openHttpUrl(service, url) }
+            })
+        }
 
         val buttons = LinearLayout(service).apply {
             orientation = LinearLayout.HORIZONTAL

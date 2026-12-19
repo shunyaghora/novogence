@@ -57,6 +57,7 @@ import com.novogence.novobot.data.models.MCPServerConfig
 import com.novogence.novobot.data.models.MCPServerConnectionState
 import com.novogence.novobot.data.models.MCPTransportType
 import com.novogence.novobot.ui.components.BottomAlertDialog
+import com.novogence.novobot.ui.components.LinkUtils
 import com.novogence.novobot.viewmodel.AppUiState
 import com.novogence.novobot.viewmodel.AppViewModel
 
@@ -422,7 +423,10 @@ fun MCPSettingsTab(
                 ) {
                     SelectionContainer {
                         Text(
-                            text = snap!!.logs.joinToString("\n"),
+                            text = LinkUtils.buildLinkifiedAnnotatedString(
+                                text = snap!!.logs.joinToString("\n"),
+                                linkColor = MaterialTheme.colorScheme.primary
+                            ),
                             style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace)
                         )
                     }

@@ -656,4 +656,24 @@ class NovoBotUnitTests {
         val decoded = json.decodeFromString(com.novogence.novobot.data.models.AppConfig.serializer(), encoded)
         assertEquals(true, decoded.manualFocusDialogEnabled)
     }
+
+    @Test
+    fun linkUtilsExtractsPlainAndJsonEscapedOAuthUrls() {
+        val linkUtils = com.novogence.novobot.ui.components.LinkUtils
+        val payload = """
+            {"auth_url":"https:\/\/accounts.example.com\/oauth\/authorize?client_id=novobot\u0026scope=mcp",
+             "docs":"See https://novogence.com/docs.",
+             "bad":"javascript:alert(1)"}
+        """.trimIndent()
+        val urls = linkUtils.extractHttpUrls(payload)
+        assertEquals(
+            listOf(
+                "https://accounts.example.com/oauth/authorize?client_id=novobot&scope=mcp",
+                "https://novogence.com/docs"
+            ),
+            urls
+        )
+        assertTrue(linkUtils.isOAuthOrAuthUrl(urls[0]))
+        assertEquals(false, linkUtils.isOAuthOrAuthUrl(urls[1]))
+    }
 }

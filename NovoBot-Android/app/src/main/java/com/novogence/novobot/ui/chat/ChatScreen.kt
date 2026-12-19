@@ -39,6 +39,7 @@ import androidx.compose.material.icons.filled.Extension
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MicOff
+import androidx.compose.material.icons.filled.OpenInNew
 import androidx.compose.material.icons.filled.PanTool
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Schedule
@@ -94,6 +95,7 @@ import com.novogence.novobot.data.models.ChatMessage
 import com.novogence.novobot.data.models.SavedAutomation
 import com.novogence.novobot.ui.components.AppBrandIcon
 import com.novogence.novobot.ui.components.BottomAlertDialog
+import com.novogence.novobot.ui.components.LinkUtils
 import com.novogence.novobot.viewmodel.AppUiState
 import com.novogence.novobot.viewmodel.AppViewModel
 import com.novogence.novobot.viewmodel.HandsFreePhase
@@ -859,6 +861,13 @@ private fun ApprovalModalDialog(
             )
         },
         text = {
+            val context = LocalContext.current
+            val linkColor = MaterialTheme.colorScheme.primary
+            val riskText = approval.request.riskSummary
+            val argsText = approval.request.argumentsJSON.ifBlank { "{}" }
+            val detectedUrls = remember(approval.request.serverName, riskText, argsText) {
+                LinkUtils.extractHttpUrls(listOfNotNull(riskText, argsText).joinToString("\n"))
+            }
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -870,9 +879,9 @@ private fun ApprovalModalDialog(
                     style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
-                approval.request.riskSummary?.let { risk ->
+                riskText?.let { risk ->
                     Text(
-                        text = risk,
+                        text = LinkUtils.buildLinkifiedAnnotatedString(risk, linkColor),
                         style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold),
                         color = Color(0xFFB45309),
                         modifier = Modifier
@@ -884,16 +893,31 @@ private fun ApprovalModalDialog(
                     )
                 }
                 Text(
-                    text = approval.request.argumentsJSON.ifBlank { "{}" },
+                    text = LinkUtils.buildLinkifiedAnnotatedString(argsText, linkColor),
                     style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
-                    maxLines = 8,
-                    overflow = TextOverflow.Ellipsis,
+                    maxLines = if (detectedUrls.isNotEmpty()) Int.MAX_VALUE else 8,
+                    overflow = if (detectedUrls.isNotEmpty()) TextOverflow.Clip else TextOverflow.Ellipsis,
                     modifier = Modifier
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(8.dp))
                         .background(MaterialTheme.colorScheme.surfaceVariant)
                         .padding(10.dp)
                 )
+                detectedUrls.take(3).forEach { url ->
+                    val isAuth = LinkUtils.isOAuthOrAuthUrl(url)
+                    OutlinedButton(
+                        onClick = { LinkUtils.openHttpUrl(context, url) },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.OpenInNew,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(if (isAuth) "Open OAuth Authentication Link" else "Open Link in Browser")
+                    }
+                }
             }
         },
         dismissButton = {
