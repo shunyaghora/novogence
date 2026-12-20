@@ -358,7 +358,7 @@ private fun AssistantMessageRow(
                                 modifier = Modifier.size(14.dp)
                             )
                             Spacer(modifier = Modifier.width(4.dp))
-                            Text("Regenerate", style = MaterialTheme.typography.labelSmall)
+                            Text("Regen", style = MaterialTheme.typography.labelSmall)
                         }
                     }
 
