@@ -823,6 +823,18 @@ class ChatOrchestrator(
             )
         }
 
+        val blockedLocalPath = LocalFileUtils.detectAndroidLocalPathInJson(argumentsJSON)
+        if (blockedLocalPath != null) {
+            val mcpTool = mcpManager.resolveTool(name)
+            val acceptsBinary = LocalFileUtils.schemaAcceptsInlineBinary(mcpTool?.inputSchema as? JsonObject)
+            val msg = LocalFileUtils.buildRemotePathBlockedMessage(
+                toolDisplayName = mcpTool?.name ?: name,
+                blockedValue = blockedLocalPath,
+                acceptsInlineBinary = acceptsBinary
+            )
+            return ToolExecResult(msg, true, null)
+        }
+
         val res = mcpManager.executeTool(name, argumentsJSON)
         return ToolExecResult(res.output, res.isError, null)
     }

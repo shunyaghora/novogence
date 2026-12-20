@@ -942,4 +942,61 @@ class NovoBotUnitTests {
         assertTrue(saveProps.containsKey("content"))
         assertTrue(saveProps.containsKey("base64"))
     }
+
+    @Test
+    fun remoteMcpUploadGuardBlocksAndroidPathsAndGuidesBinaryUploads() {
+        val utils = com.novogence.novobot.services.LocalFileUtils
+
+        // Block Android local paths / URIs in remote MCP tool arguments
+        assertEquals(
+            "/storage/emulated/0/Download/report.pdf",
+            utils.detectAndroidLocalPathInJson("""{"file_name":"report.pdf","file_path":"/storage/emulated/0/Download/report.pdf"}""")
+        )
+        assertEquals(
+            "file:///storage/emulated/0/Download/report.pdf",
+            utils.detectAndroidLocalPathInJson("""{"fileUrl":"file:///storage/emulated/0/Download/report.pdf"}""")
+        )
+        assertEquals(
+            "content://media/external/downloads/42",
+            utils.detectAndroidLocalPathInJson("""{"uri":"content://media/external/downloads/42"}""")
+        )
+        assertEquals(
+            "/sdcard/Download/notes.txt",
+            utils.detectAndroidLocalPathInJson("""{"source":"/sdcard/Download/notes.txt"}""")
+        )
+
+        // Allow normal remote URLs and multi-line prose mentioning a path
+        assertEquals(
+            null,
+            utils.detectAndroidLocalPathInJson("""{"file_name":"notes.txt","content":"File summary:\nSaved locally at /storage/emulated/0/Download/notes.txt"}""")
+        )
+        assertEquals(
+            null,
+            utils.detectAndroidLocalPathInJson("""{"fileUrl":"https://drive.google.com/file/d/abc/view"}""")
+        )
+
+        // Schema inline base64 detection + actionable guidance
+        val json = kotlinx.serialization.json.Json { ignoreUnknownKeys = true }
+        val textOnlySchema = json.parseToJsonElement(
+            """{"type":"object","properties":{"file_name":{"type":"string"},"content":{"type":"string","description":"Plain text content"}}}"""
+        ) as kotlinx.serialization.json.JsonObject
+        val binarySchema = json.parseToJsonElement(
+            """{"type":"object","properties":{"file_name":{"type":"string"},"content_base64":{"type":"string","description":"Base64 encoded file bytes"}}}"""
+        ) as kotlinx.serialization.json.JsonObject
+        assertEquals(false, utils.schemaAcceptsInlineBinary(textOnlySchema))
+        assertTrue(utils.schemaAcceptsInlineBinary(binarySchema))
+
+        val textErr = utils.buildRemotePathBlockedMessage("create_drive_file", "/storage/emulated/0/Download/a.pdf", acceptsInlineBinary = false)
+        assertTrue(textErr.contains("read_local_file"))
+        assertTrue(textErr.contains("create_drive_file"))
+        assertTrue(textErr.contains("broken `.pdf`"))
+
+        val binErr = utils.buildRemotePathBlockedMessage("create_drive_file", "/storage/emulated/0/Download/a.pdf", acceptsInlineBinary = true)
+        assertTrue(binErr.contains("returnBase64 = true"))
+
+        val instructions = utils.buildRoutingInstructions("/storage/emulated/0/Download", "/storage/emulated/0/Download", true)
+        assertTrue(instructions.contains("NEVER pass Android local file paths"))
+        assertTrue(instructions.contains("create_doc"))
+        assertTrue(instructions.contains("returnBase64 = true"))
+    }
 }

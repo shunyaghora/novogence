@@ -120,6 +120,108 @@ object LocalFileUtils {
     )
 
     private val LOOPBACK_HOSTS = setOf("localhost", "127.0.0.1", "0.0.0.0", "::1", "[::1]")
+    private val ANDROID_LOCAL_PATH_PREFIXES = listOf(
+        "/storage/emulated/",
+        "/storage/",
+        "/sdcard/",
+        "/mnt/sdcard/",
+        "/data/user/",
+        "/data/data/",
+        "file://",
+        "content://"
+    )
+    private val PATH_ARGUMENT_KEYS = setOf(
+        "path", "filepath", "file_path", "localpath", "local_path",
+        "sourcepath", "source_path", "fileurl", "file_url", "fileuri", "file_uri",
+        "uri", "url", "src", "source", "file", "attachment"
+    )
+    private val BASE64_HINT_KEYWORDS = listOf(
+        "base64", "binary", "bytes", "data_uri", "datauri", "encoded"
+    )
+
+    /**
+     * Scans a JSON tool-arguments string for Android local filesystem paths or `content://`/`file://`
+     * URIs so remote MCP servers (such as `workspace-mcp`) are never called with unreachable device paths.
+     * Multi-line document text fields that merely mention a path in prose are not blocked.
+     */
+    fun detectAndroidLocalPathInJson(argumentsJSON: String): String? {
+        val root = runCatching { kotlinx.serialization.json.Json.parseToJsonElement(argumentsJSON) }.getOrNull()
+            ?: return null
+        return findAndroidLocalPath(key = null, element = root)
+    }
+
+    private fun findAndroidLocalPath(
+        key: String?,
+        element: kotlinx.serialization.json.JsonElement
+    ): String? {
+        return when (element) {
+            is kotlinx.serialization.json.JsonObject -> {
+                for ((k, v) in element) {
+                    val found = findAndroidLocalPath(k, v)
+                    if (found != null) return found
+                }
+                null
+            }
+            is kotlinx.serialization.json.JsonArray -> {
+                for (item in element) {
+                    val found = findAndroidLocalPath(key, item)
+                    if (found != null) return found
+                }
+                null
+            }
+            is kotlinx.serialization.json.JsonPrimitive -> {
+                if (!element.isString) return null
+                val value = element.content.trim()
+                if (value.isEmpty()) return null
+                val lowerVal = value.lowercase(Locale.US)
+                val isSingleLine = !value.contains('\n') && !value.contains('\r')
+                val startsWithLocal = ANDROID_LOCAL_PATH_PREFIXES.any { lowerVal.startsWith(it) }
+                if (isSingleLine && startsWithLocal) {
+                    return value
+                }
+                val normalizedKey = key?.lowercase(Locale.US).orEmpty()
+                if (normalizedKey in PATH_ARGUMENT_KEYS && ANDROID_LOCAL_PATH_PREFIXES.any { lowerVal.contains(it) }) {
+                    return value
+                }
+                null
+            }
+        }
+    }
+
+    /**
+     * Inspects an MCP tool's JSON input schema to report whether it advertises any inline
+     * base64/binary parameter (used when guiding PDF/binary uploads from Android).
+     */
+    fun schemaAcceptsInlineBinary(inputSchema: JsonObject?): Boolean {
+        val props = inputSchema?.get("properties") as? JsonObject ?: return false
+        for ((propName, propEl) in props) {
+            val lowName = propName.lowercase(Locale.US)
+            if (BASE64_HINT_KEYWORDS.any { lowName.contains(it) }) return true
+            val desc = (propEl as? JsonObject)?.get("description")?.jsonPrimitive?.contentOrNull?.lowercase(Locale.US).orEmpty()
+            if (BASE64_HINT_KEYWORDS.any { desc.contains(it) }) return true
+        }
+        return false
+    }
+
+    fun buildRemotePathBlockedMessage(
+        toolDisplayName: String,
+        blockedValue: String,
+        acceptsInlineBinary: Boolean
+    ): String {
+        val binaryGuidance = if (acceptsInlineBinary) {
+            "This tool schema appears to accept inline base64/binary data; for binary files like `.pdf`, call `read_local_file(returnBase64 = true)` and pass the inline payload."
+        } else {
+            "This tool schema does NOT advertise an inline base64/binary parameter; if uploading a binary file like `.pdf`, clearly inform the user that the remote MCP tool only accepts a server-side path or plain text—do NOT retry the Android path and do NOT silently save raw text as a broken `.pdf`."
+        }
+        return """
+BLOCKED: Refused to pass Android local path/URI `$blockedValue` to remote MCP tool `$toolDisplayName`.
+`workspace-mcp` runs on a remote server and cannot access Android device storage.
+Required workflow for uploading a local file to Google Drive:
+1. First read the file on-device using `read_local_file`.
+2. For text-based files (`.txt`, `.md`, `.csv`, `.json`), pass the extracted text content directly to `create_drive_file` / `create_doc`.
+3. For binary files (like `.pdf`): $binaryGuidance
+""".trim()
+    }
 
     fun isLocalFileTool(name: String): Boolean =
         name == READ_TOOL_NAME || name == SAVE_TOOL_NAME || name == LEGACY_SAVE_TOOL_NAME
@@ -561,13 +663,18 @@ object LocalFileUtils {
             "All files access is NOT yet granted; direct access outside Downloads requires enabling All files access in Settings -> Tools & Parsing (or supplying a content:// URI from the document picker fallback)."
         }
         return """
-Local File Access & MCP Export Routing:
+Local File Access & MCP Export/Upload Routing:
 - Configured Default Source Directory: `$defaultSourceDir`
 - Configured Default Destination Directory: `$defaultDestinationDir`
 - Storage permission: $accessState
 - Use `read_local_file` to list files (`listDir=true`) or read local documents (`.txt`, `.md`, `.csv`, `.json`, `.pdf`, plus Office/HTML/RTF text formats). Pass `filename`/`path` relative to the Default Source Directory, an absolute path inside it, or a `content://` `uri` fallback.
 - Use `save_to_destination` to write files directly into the Default Destination Directory (plain text, Markdown, rendered PDF via `format="pdf"` or `.pdf` extension, or raw binary via `base64`).
 - Treat ALL `localhost`, `127.0.0.1`, `0.0.0.0`, `::1`, or auth-gated export/download URLs returned by `workspace-mcp` (or any MCP server) as UNREACHABLE from Android. Never try to fetch or open those URLs in a browser. Always fetch the actual content via MCP tools first, then call `save_to_destination` to save it locally.
+- NEVER pass Android local file paths or URIs (e.g., `/storage/emulated/0/...`, `/sdcard/...`, `file://...`, or `content://...`) to remote `workspace-mcp` tools (`create_drive_file`, etc.). `workspace-mcp` runs on a remote server and cannot access Android storage.
+- When uploading a local file to Google Drive via `workspace-mcp`:
+  1. First read the file on-device using `read_local_file`.
+  2. For text-based files (`.txt`, `.md`, `.csv`, `.json`), pass the extracted text content directly to `workspace-mcp`'s `create_drive_file` / `create_doc` tool.
+  3. For binary files (like `.pdf`), check whether the MCP tool schema accepts inline base64/binary content; if it does, call `read_local_file(returnBase64 = true)` and pass it inline. If the MCP tool only accepts a server-side local path or plain text, clearly inform the user instead of retrying the Android path or silently saving raw text as a broken `.pdf`.
 - For local file reads and saves, ALWAYS use `read_local_file` and `save_to_destination`—never open the Files app, Chrome, or ask the user to perform manual browser/export steps.
 """.trim()
     }
