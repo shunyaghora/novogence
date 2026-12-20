@@ -52,7 +52,11 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.sp
+import com.novogence.novobot.data.models.MessageStats
+import java.util.Locale
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.novogence.novobot.data.models.AttachmentKind
@@ -273,6 +277,26 @@ private fun AssistantMessageRow(
                 }
             }
 
+            // Token & speed telemetry (when reported or computable from stream response)
+            if (!message.isStreaming) {
+                val statsLine = message.stats?.let { formatMessageStatsLine(it) }.orEmpty()
+                if (statsLine.isNotEmpty()) {
+                    Text(
+                        text = statsLine,
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 10.sp
+                        ),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.85f),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f))
+                            .padding(horizontal = 8.dp, vertical = 4.dp)
+                    )
+                }
+            }
+
             // Action Bar (Copy / Regenerate)
             if (!message.isStreaming && message.content.isNotEmpty()) {
                 Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -416,4 +440,26 @@ fun AttachmentChip(
         }
         trailingAction?.invoke()
     }
+}
+
+internal fun formatMessageStatsLine(stats: MessageStats): String {
+    val parts = mutableListOf<String>()
+    val prefix = if (stats.tokensEstimated) "~" else ""
+    val rTok = stats.reasoningTokens
+    val oTok = stats.outputTokens
+    if (rTok != null && rTok > 0) {
+        parts.add("Reasoning: $prefix$rTok tok")
+    }
+    if (oTok != null && oTok > 0) {
+        parts.add("Output: $prefix$oTok tok")
+    } else if (rTok == null && stats.completionTokens != null && stats.completionTokens > 0) {
+        parts.add("Output: ${stats.completionTokens} tok")
+    }
+    stats.prefillTokensPerSec?.takeIf { it.isFinite() && it > 0.0 }?.let {
+        parts.add(String.format(Locale.US, "Prefill: %.1f tok/s", it))
+    }
+    stats.decodeTokensPerSec?.takeIf { it.isFinite() && it > 0.0 }?.let {
+        parts.add(String.format(Locale.US, "Decode: %.1f tok/s", it))
+    }
+    return parts.joinToString(" · ")
 }

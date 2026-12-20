@@ -5,6 +5,7 @@ import com.novogence.novobot.data.models.ChatMessage
 import com.novogence.novobot.data.models.GenerationSettings
 import com.novogence.novobot.data.models.MCPServerConfig
 import com.novogence.novobot.data.models.MessageRole
+import com.novogence.novobot.data.models.MessageStats
 import com.novogence.novobot.data.models.ReasoningLevel
 import com.novogence.novobot.data.models.SkillDefinition
 import com.novogence.novobot.data.models.ToolCallRecord
@@ -139,6 +140,7 @@ class ChatOrchestrator(
 
         var useTools = tools.isNotEmpty()
         var useVision = config.phoneUseVisionScreenshots
+        var includeStreamOptions = true
         var activeGeneration = config.generation
         val maxIterations = config.generation.maxToolIterations.coerceAtLeast(1)
         var showedOverlay = false
@@ -147,6 +149,16 @@ class ChatOrchestrator(
         var emptyOrTruncatedNudges = 0
         var ranPhoneToolThisRun = false
         var finishedNormally = false
+        var totalPromptTokens = 0
+        var sawPromptTokens = false
+        var totalCompletionTokens = 0
+        var sawCompletionTokens = false
+        var totalReasoningTokens = 0
+        var totalOutputTokens = 0
+        var anyTokensEstimated = false
+        var latestPrefillTps: Double? = null
+        var latestDecodeTps: Double? = null
+        var latestTtftMs: Long? = null
 
         val overlay = NovoBotAccessibilityService.instance?.overlay
         if (overlay != null && onStopRequestedFromOverlay != null) {
@@ -168,6 +180,10 @@ class ChatOrchestrator(
                 val reasoningPrefix = if (assistantMessage.reasoning.isEmpty()) "" else assistantMessage.reasoning + "\n\n"
 
                 var shouldRetry = false
+                val turnStartNs = System.nanoTime()
+                var firstTokenNs: Long? = null
+                var lastTokenNs: Long? = null
+                var turnUsage: StreamUsageStats? = null
                 try {
                     openAIClient.streamChatCompletion(
                         provider = config.provider,
@@ -175,9 +191,26 @@ class ChatOrchestrator(
                         modelID = config.modelID,
                         apiMessages = apiMessages,
                         tools = if (useTools) tools else emptyList(),
-                        generation = activeGeneration
+                        generation = activeGeneration,
+                        includeStreamOptions = includeStreamOptions
                     ).collect { delta ->
                         if (!currentCoroutineContext().isActive) return@collect
+                        val hasToken = !delta.content.isNullOrEmpty() || !delta.reasoning.isNullOrEmpty() || delta.toolCalls.isNotEmpty()
+                        if (hasToken) {
+                            val nowNs = System.nanoTime()
+                            if (firstTokenNs == null) firstTokenNs = nowNs
+                            lastTokenNs = nowNs
+                        }
+                        delta.usageStats?.let { u ->
+                            turnUsage = StreamUsageStats(
+                                promptTokens = u.promptTokens ?: turnUsage?.promptTokens,
+                                completionTokens = u.completionTokens ?: turnUsage?.completionTokens,
+                                reasoningTokens = u.reasoningTokens ?: turnUsage?.reasoningTokens,
+                                prefillTokensPerSec = u.prefillTokensPerSec ?: turnUsage?.prefillTokensPerSec,
+                                decodeTokensPerSec = u.decodeTokensPerSec ?: turnUsage?.decodeTokensPerSec,
+                                timeToFirstTokenMs = u.timeToFirstTokenMs ?: turnUsage?.timeToFirstTokenMs
+                            )
+                        }
                         delta.finishReason?.takeIf { it.isNotEmpty() }?.let {
                             lastFinishReason = it
                         }
@@ -221,13 +254,85 @@ class ChatOrchestrator(
                     val (flushedContent, flushedReasoning) = thinkSplitter.flush()
                     turnContent.append(flushedContent)
                     turnReasoning.append(flushedReasoning)
+
+                    // Accumulate per-turn token counts & prefill/decode speeds (server-reported first,
+                    // with wall-clock TTFT/decode fallbacks when only `usage` counts are returned).
+                    val u = turnUsage
+                    val ttftMs = u?.timeToFirstTokenMs ?: firstTokenNs?.let { (it - turnStartNs) / 1_000_000L }
+                    val decodeMs = if (firstTokenNs != null && lastTokenNs != null && lastTokenNs!! > firstTokenNs!!) {
+                        (lastTokenNs!! - firstTokenNs!!) / 1_000_000L
+                    } else null
+                    if (ttftMs != null && ttftMs >= 0L) latestTtftMs = ttftMs
+
+                    val turnPrompt = u?.promptTokens
+                    val turnCompletion = u?.completionTokens
+                    if (turnPrompt != null && turnPrompt > 0) {
+                        sawPromptTokens = true
+                        totalPromptTokens += turnPrompt
+                    }
+                    if (turnCompletion != null && turnCompletion > 0) {
+                        sawCompletionTokens = true
+                        totalCompletionTokens += turnCompletion
+                        if (u.reasoningTokens != null) {
+                            val rTok = u.reasoningTokens.coerceIn(0, turnCompletion)
+                            totalReasoningTokens += rTok
+                            totalOutputTokens += (turnCompletion - rTok).coerceAtLeast(0)
+                        } else if (turnReasoning.isNotEmpty()) {
+                            val rLen = turnReasoning.length
+                            val toolLen = partialCalls.values.sumOf { it.name.length + it.arguments.length }
+                            val oLen = turnContent.length + toolLen
+                            val totalLen = (rLen + oLen).coerceAtLeast(1)
+                            val estR = Math.round(turnCompletion * (rLen.toDouble() / totalLen)).toInt().coerceIn(0, turnCompletion)
+                            totalReasoningTokens += estR
+                            totalOutputTokens += (turnCompletion - estR).coerceAtLeast(0)
+                            anyTokensEstimated = true
+                        } else {
+                            totalOutputTokens += turnCompletion
+                        }
+                    }
+
+                    val turnPrefillTps = u?.prefillTokensPerSec
+                        ?: if (turnPrompt != null && turnPrompt > 0 && ttftMs != null && ttftMs >= 10L) {
+                            turnPrompt / (ttftMs / 1000.0)
+                        } else null
+                    val turnDecodeTps = u?.decodeTokensPerSec
+                        ?: if (turnCompletion != null && turnCompletion > 0 && decodeMs != null && decodeMs >= 50L) {
+                            turnCompletion / (decodeMs / 1000.0)
+                        } else null
+                    if (turnPrefillTps != null && turnPrefillTps.isFinite() && turnPrefillTps > 0.0) {
+                        latestPrefillTps = turnPrefillTps
+                    }
+                    if (turnDecodeTps != null && turnDecodeTps.isFinite() && turnDecodeTps > 0.0) {
+                        latestDecodeTps = turnDecodeTps
+                    }
+
+                    val currentStats = if (sawPromptTokens || sawCompletionTokens || latestPrefillTps != null || latestDecodeTps != null) {
+                        MessageStats(
+                            promptTokens = if (sawPromptTokens) totalPromptTokens else null,
+                            reasoningTokens = if (sawCompletionTokens) totalReasoningTokens else null,
+                            outputTokens = if (sawCompletionTokens) totalOutputTokens else null,
+                            completionTokens = if (sawCompletionTokens) totalCompletionTokens else null,
+                            prefillTokensPerSec = latestPrefillTps,
+                            decodeTokensPerSec = latestDecodeTps,
+                            timeToFirstTokenMs = latestTtftMs,
+                            tokensEstimated = anyTokensEstimated
+                        )
+                    } else {
+                        null
+                    }
+
                     assistantMessage = assistantMessage.copy(
                         content = stripToolCallTags(contentPrefix + turnContent.toString()),
-                        reasoning = reasoningPrefix + turnReasoning.toString()
+                        reasoning = reasoningPrefix + turnReasoning.toString(),
+                        stats = currentStats
                     )
                     onEvent(OrchestratorEvent.UpdateAssistantMessage(assistantMessage))
                 } catch (err: OpenAIClientException.HttpError) {
-                    if (retryBudget > 0 && activeGeneration.reasoningLevel != ReasoningLevel.AUTO && err.looksLikeUnsupportedReasoningError) {
+                    if (retryBudget > 0 && includeStreamOptions && err.looksLikeUnsupportedStreamOptionsError) {
+                        retryBudget -= 1
+                        includeStreamOptions = false
+                        shouldRetry = true
+                    } else if (retryBudget > 0 && activeGeneration.reasoningLevel != ReasoningLevel.AUTO && err.looksLikeUnsupportedReasoningError) {
                         retryBudget -= 1
                         activeGeneration = activeGeneration.copy(reasoningLevel = ReasoningLevel.AUTO)
                         shouldRetry = true

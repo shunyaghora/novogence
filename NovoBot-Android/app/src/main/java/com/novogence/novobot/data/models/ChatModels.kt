@@ -77,6 +77,18 @@ data class ToolCallRecord(
 )
 
 @Serializable
+data class MessageStats(
+    val promptTokens: Int? = null,
+    val reasoningTokens: Int? = null,
+    val outputTokens: Int? = null,
+    val completionTokens: Int? = null,
+    val prefillTokensPerSec: Double? = null,
+    val decodeTokensPerSec: Double? = null,
+    val timeToFirstTokenMs: Long? = null,
+    val tokensEstimated: Boolean = false
+)
+
+@Serializable
 data class ChatMessage(
     val id: String = UUID.randomUUID().toString(),
     val role: MessageRole,
@@ -87,6 +99,7 @@ data class ChatMessage(
     val toolCallID: String? = null,
     val toolName: String? = null,
     val modelID: String? = null,
+    val stats: MessageStats? = null,
     val createdAtEpochMs: Long = System.currentTimeMillis(),
     val isStreaming: Boolean = false
 )

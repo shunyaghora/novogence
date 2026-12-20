@@ -977,7 +977,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 )
                 finalAssistantReply = finalMsg.content.trim()
-                if (ranPhoneTool && !finalAssistantReply.contains("Reached the maximum step limit")) {
+                val isHandsFreeActive = _uiState.value.handsFreePhase == HandsFreePhase.THINKING
+                if (!isHandsFreeActive && finalAssistantReply.isNotEmpty() &&
+                    !finalAssistantReply.contains("Reached the maximum step limit")
+                ) {
                     playCompletionDing()
                 }
             } catch (e: CancellationException) {
@@ -1648,6 +1651,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                                 reasoning = updated.reasoning,
                                 toolCalls = baseCalls + updated.toolCalls,
                                 modelID = updated.modelID,
+                                stats = updated.stats,
                                 isStreaming = updated.isStreaming
                             )
                             updateAssistantMessageInState(assistantMsg)
@@ -1705,6 +1709,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                         content = appendFooterOnce(finalMsg.content, skillsFooter),
                         reasoning = finalMsg.reasoning,
                         toolCalls = baseCalls + finalMsg.toolCalls,
+                        stats = finalMsg.stats,
                         isStreaming = false
                     )
                     updateAssistantMessageInState(assistantMsg)

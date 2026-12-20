@@ -22,6 +22,7 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
@@ -58,6 +59,13 @@ sealed class OpenAIClientException(message: String) : Exception(message) {
                 return lower.contains("image") || lower.contains("vision") || lower.contains("multimodal") ||
                     lower.contains("image_url") || lower.contains("content must be a string")
             }
+
+        val looksLikeUnsupportedStreamOptionsError: Boolean
+            get() {
+                if (statusCode !in 400..422) return false
+                val lower = rawBody.lowercase()
+                return lower.contains("stream_options") || lower.contains("include_usage")
+            }
     }
 
     class InvalidResponse(message: String) : OpenAIClientException(message)
@@ -88,16 +96,82 @@ data class StreamToolCallDelta(
     val argumentsChunk: String? = null
 )
 
+data class StreamUsageStats(
+    val promptTokens: Int? = null,
+    val completionTokens: Int? = null,
+    val reasoningTokens: Int? = null,
+    val prefillTokensPerSec: Double? = null,
+    val decodeTokensPerSec: Double? = null,
+    val timeToFirstTokenMs: Long? = null
+)
+
 data class StreamDelta(
     val content: String? = null,
     val reasoning: String? = null,
     val toolCalls: List<StreamToolCallDelta> = emptyList(),
     val finishReason: String? = null,
+    val usageStats: StreamUsageStats? = null,
     val isDone: Boolean = false
 )
 
 object OpenAISSEParser {
     private val json = Json { ignoreUnknownKeys = true }
+
+    private fun JsonObject.optInt(key: String): Int? =
+        this[key]?.let { if (it is JsonNull) null else it.jsonPrimitive.intOrNull }
+
+    private fun JsonObject.optDouble(key: String): Double? =
+        this[key]?.let { if (it is JsonNull) null else it.jsonPrimitive.doubleOrNull }
+
+    private fun parseUsageStats(root: JsonObject): StreamUsageStats? {
+        val usage = root["usage"] as? JsonObject
+        val timings = root["timings"] as? JsonObject
+        val stats = root["stats"] as? JsonObject
+        if (usage == null && timings == null && stats == null) return null
+
+        val details = usage?.get("completion_tokens_details") as? JsonObject
+        val promptTokens = usage?.optInt("prompt_tokens")
+            ?: timings?.optInt("prompt_n")
+            ?: stats?.optInt("input_tokens")
+        val completionTokens = usage?.optInt("completion_tokens")
+            ?: timings?.optInt("predicted_n")
+            ?: stats?.optInt("output_tokens")
+        val reasoningTokens = details?.optInt("reasoning_tokens")
+            ?: usage?.optInt("reasoning_tokens")
+            ?: stats?.optInt("reasoning_tokens")
+
+        val prefillTps = timings?.optDouble("prompt_per_second")
+            ?: stats?.optDouble("prefill_tokens_per_second")
+            ?: stats?.optDouble("prompt_tokens_per_second")
+            ?: run {
+                val ms = timings?.optDouble("prompt_ms")
+                if (promptTokens != null && ms != null && ms > 0.0) promptTokens / (ms / 1000.0) else null
+            }
+
+        val decodeTps = timings?.optDouble("predicted_per_second")
+            ?: stats?.optDouble("tokens_per_second")
+            ?: run {
+                val ms = timings?.optDouble("predicted_ms")
+                if (completionTokens != null && ms != null && ms > 0.0) completionTokens / (ms / 1000.0) else null
+            }
+
+        val ttftMs = stats?.optDouble("time_to_first_token")?.let { (it * 1000.0).toLong() }
+            ?: timings?.optDouble("prompt_ms")?.toLong()
+
+        if (promptTokens == null && completionTokens == null && reasoningTokens == null &&
+            prefillTps == null && decodeTps == null && ttftMs == null
+        ) {
+            return null
+        }
+        return StreamUsageStats(
+            promptTokens = promptTokens,
+            completionTokens = completionTokens,
+            reasoningTokens = reasoningTokens,
+            prefillTokensPerSec = prefillTps?.takeIf { it.isFinite() && it > 0.0 },
+            decodeTokensPerSec = decodeTps?.takeIf { it.isFinite() && it > 0.0 },
+            timeToFirstTokenMs = ttftMs?.takeIf { it >= 0L }
+        )
+    }
 
     fun parseLine(rawLine: String): StreamDelta? {
         val line = rawLine.trim()
@@ -112,7 +186,12 @@ object OpenAISSEParser {
             return null
         }
 
-        val firstChoice = (root["choices"] as? JsonArray)?.firstOrNull() as? JsonObject ?: return null
+        val usageStats = parseUsageStats(root)
+        val firstChoice = (root["choices"] as? JsonArray)?.firstOrNull() as? JsonObject
+        if (firstChoice == null) {
+            return if (usageStats != null) StreamDelta(usageStats = usageStats) else null
+        }
+
         val delta = firstChoice["delta"] as? JsonObject
         val content = delta?.get("content")?.let { if (it is JsonNull) null else it.jsonPrimitive.contentOrNull }
         val reasoning = delta?.get("reasoning_content")?.let { if (it is JsonNull) null else it.jsonPrimitive.contentOrNull }
@@ -131,7 +210,7 @@ object OpenAISSEParser {
             toolCallDeltas.add(StreamToolCallDelta(index = idx, id = id, name = name, argumentsChunk = args))
         }
 
-        if (content == null && reasoning == null && toolCallDeltas.isEmpty() && finishReason == null) {
+        if (content == null && reasoning == null && toolCallDeltas.isEmpty() && finishReason == null && usageStats == null) {
             return null
         }
 
@@ -140,6 +219,7 @@ object OpenAISSEParser {
             reasoning = reasoning,
             toolCalls = toolCallDeltas,
             finishReason = finishReason,
+            usageStats = usageStats,
             isDone = false
         )
     }
@@ -310,7 +390,8 @@ class OpenAIClient {
         modelID: String,
         apiMessages: List<JsonObject>,
         tools: List<OpenAIToolSchema>,
-        generation: GenerationSettings
+        generation: GenerationSettings,
+        includeStreamOptions: Boolean = true
     ): Flow<StreamDelta> = flow {
         val cleanModel = modelID.trim()
         if (cleanModel.isEmpty()) throw OpenAIClientException.EmptyModelSelection()
@@ -321,6 +402,11 @@ class OpenAIClient {
             put("model", JsonPrimitive(cleanModel))
             put("messages", JsonArray(apiMessages))
             put("stream", JsonPrimitive(true))
+            if (includeStreamOptions) {
+                put("stream_options", buildJsonObject {
+                    put("include_usage", JsonPrimitive(true))
+                })
+            }
             put("temperature", JsonPrimitive(generation.temperature))
             put("top_p", JsonPrimitive(generation.topP))
             generation.maxTokens?.takeIf { it > 0 }?.let {

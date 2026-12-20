@@ -719,4 +719,32 @@ class NovoBotUnitTests {
         assertEquals("content://media/internal/audio/media/42", decoded.completionSoundUri)
         assertEquals("Chime", decoded.completionSoundTitle)
     }
+
+    @Test
+    fun sseParserAndStatsLineParseUsageTimingsAndSeparatedTokens() {
+        val usageLine = """data: {"id":"1","choices":[],"usage":{"prompt_tokens":120,"completion_tokens":200,"completion_tokens_details":{"reasoning_tokens":130}}}"""
+        val usageDelta = OpenAISSEParser.parseLine(usageLine)
+        assertNotNull(usageDelta)
+        assertEquals(120, usageDelta!!.usageStats?.promptTokens)
+        assertEquals(200, usageDelta.usageStats?.completionTokens)
+        assertEquals(130, usageDelta.usageStats?.reasoningTokens)
+
+        val timingLine = """data: {"id":"2","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"timings":{"prompt_n":120,"prompt_per_second":512.4,"predicted_n":200,"predicted_per_second":48.6}}"""
+        val timingDelta = OpenAISSEParser.parseLine(timingLine)
+        assertNotNull(timingDelta)
+        assertEquals(512.4, timingDelta!!.usageStats!!.prefillTokensPerSec!!, 0.01)
+        assertEquals(48.6, timingDelta.usageStats!!.decodeTokensPerSec!!, 0.01)
+
+        val stats = com.novogence.novobot.data.models.MessageStats(
+            promptTokens = 120,
+            reasoningTokens = 130,
+            outputTokens = 70,
+            completionTokens = 200,
+            prefillTokensPerSec = 512.4,
+            decodeTokensPerSec = 48.6,
+            tokensEstimated = false
+        )
+        val line = com.novogence.novobot.ui.chat.formatMessageStatsLine(stats)
+        assertEquals("Reasoning: 130 tok · Output: 70 tok · Prefill: 512.4 tok/s · Decode: 48.6 tok/s", line)
+    }
 }
