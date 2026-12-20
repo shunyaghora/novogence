@@ -7,6 +7,13 @@
 -keepclasseswithmembers class kotlinx.serialization.json.** {
     kotlinx.serialization.KSerializer serializer(...);
 }
+-keep,includedescriptorclasses class com.novogence.novoring.ble.**$$serializer { *; }
+-keepclassmembers class com.novogence.novoring.ble.** {
+    *** Companion;
+}
+-keepclasseswithmembers class com.novogence.novoring.ble.** {
+    kotlinx.serialization.KSerializer serializer(...);
+}
 -keep,includedescriptorclasses class com.novogence.novoring.data.**$$serializer { *; }
 -keepclassmembers class com.novogence.novoring.data.** {
     *** Companion;
