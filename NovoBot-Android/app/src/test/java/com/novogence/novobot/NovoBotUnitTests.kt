@@ -697,5 +697,9 @@ class NovoBotUnitTests {
         val formatted = """{"url":"https://auth.example.com/oauth?a=1\u0026b=2\u0022} **https://example.com/login**""".trimIndent()
         val extracted = linkUtils.extractHttpUrls(formatted)
         assertEquals(listOf("https://auth.example.com/oauth?a=1&b=2", "https://example.com/login"), extracted)
+
+        val rpcErr = """{"code":-32001,"message":"Authentication required","data":{"auth_url":"https://accounts.google.com/o/oauth2/v2/auth?client_id=abc&scope=drive"}}"""
+        val preserved = HTTPMCPTransport.appendPreservedAuthUrls("Authentication required", listOf(rpcErr))
+        assertTrue(preserved.contains("Auth URL: https://accounts.google.com/o/oauth2/v2/auth?client_id=abc&scope=drive"))
     }
 }

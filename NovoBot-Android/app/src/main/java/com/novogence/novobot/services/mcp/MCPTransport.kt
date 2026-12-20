@@ -2,6 +2,7 @@ package com.novogence.novobot.services.mcp
 
 import com.novogence.novobot.data.models.MCPServerConfig
 import com.novogence.novobot.services.ApiErrorFormatter
+import com.novogence.novobot.ui.components.LinkUtils
 import com.novogence.novobot.services.HttpClientFactory
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -116,7 +117,15 @@ class HTTPMCPTransport(private val config: MCPServerConfig) : MCPTransport {
             val contentType = response.header("Content-Type")
             val body = response.body?.string().orEmpty()
             if (!response.isSuccessful) {
-                val friendly = ApiErrorFormatter.formatHttpError(response.code, body, contentType)
+                val friendlyBase = ApiErrorFormatter.formatHttpError(response.code, body, contentType)
+                val friendly = appendPreservedAuthUrls(
+                    friendlyBase,
+                    listOfNotNull(
+                        response.header("WWW-Authenticate"),
+                        response.header("Location"),
+                        body
+                    )
+                )
                 mutex.withLock { appendLog("[error] $friendly") }
                 throw MCPTransportException.HttpError(response.code, friendly)
             }
@@ -135,7 +144,8 @@ class HTTPMCPTransport(private val config: MCPServerConfig) : MCPTransport {
             val errObj = rpcObj["error"] as? JsonObject
             if (errObj != null) {
                 val code = errObj["code"]?.jsonPrimitive?.intOrNull ?: -1
-                val msg = errObj["message"]?.jsonPrimitive?.contentOrNull ?: errObj.toString()
+                val msgBase = errObj["message"]?.jsonPrimitive?.contentOrNull ?: errObj.toString()
+                val msg = appendPreservedAuthUrls(msgBase, listOf(errObj.toString()))
                 throw MCPTransportException.RpcError(code, msg)
             }
             rpcObj["result"] ?: buildJsonObject { }
@@ -186,6 +196,19 @@ class HTTPMCPTransport(private val config: MCPServerConfig) : MCPTransport {
 
     companion object {
         private val sseJson = Json { ignoreUnknownKeys = true }
+
+        /**
+         * Preserves full untruncated OAuth/HTTP URLs from MCP HTTP headers, error bodies, and
+         * JSON-RPC `error.data` objects even when the summary error message is truncated.
+         */
+        internal fun appendPreservedAuthUrls(baseMessage: String, rawSources: List<String>): String {
+            val urls = rawSources
+                .flatMap { LinkUtils.extractHttpUrls(it) }
+                .filterNot { LinkUtils.isDocumentationUrl(it) }
+                .distinct()
+                .filterNot { baseMessage.contains(it) }
+            return if (urls.isEmpty()) baseMessage else "$baseMessage\nAuth URL: ${urls.joinToString("\n")}"
+        }
 
         fun extractRPCMessageFromSSE(sseText: String, expectedID: Long): JsonObject? {
             var lastCandidate: JsonObject? = null
