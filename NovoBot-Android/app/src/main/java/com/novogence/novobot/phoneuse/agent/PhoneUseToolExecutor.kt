@@ -101,13 +101,16 @@ class PhoneUseToolExecutor(
      * the URL from its `reason` string.
      */
     fun recordObservedAuthUrlsFromText(text: String, includeAnyHttpUrl: Boolean = false) {
-        val urls = com.novogence.novobot.ui.components.LinkUtils.extractHttpUrls(text)
+        val linkUtils = com.novogence.novobot.ui.components.LinkUtils
+        val urls = linkUtils.extractHttpUrls(text)
+            .filterNot { linkUtils.isDocumentationUrl(it) }
         if (urls.isEmpty()) return
         val relevant = urls.filter { url ->
-            includeAnyHttpUrl || com.novogence.novobot.ui.components.LinkUtils.isOAuthOrAuthUrl(url)
-        }
+            includeAnyHttpUrl || linkUtils.isOAuthOrAuthUrl(url)
+        }.sortedByDescending { linkUtils.isOAuthOrAuthUrl(it) }
         if (relevant.isEmpty()) return
-        for (url in relevant) {
+        // Insert in reverse order so the first (primary) auth link stays at index 0.
+        for (url in relevant.asReversed()) {
             lastObservedAuthUrls.remove(url)
             lastObservedAuthUrls.add(0, url)
         }
@@ -1908,13 +1911,27 @@ class PhoneUseToolExecutor(
             explicitUrl: String?,
             observedAuthUrls: List<String>
         ): List<String> {
-            val inlineUrls = com.novogence.novobot.ui.components.LinkUtils.extractHttpUrls(reason)
+            val linkUtils = com.novogence.novobot.ui.components.LinkUtils
+            val validObserved = observedAuthUrls
+                .map { linkUtils.normalizeJsonUrl(it.trim()) }
+                .filter { linkUtils.isAllowedHttpUrl(it) && !linkUtils.isDocumentationUrl(it) }
+            val inlineUrls = linkUtils.extractHttpUrls(reason)
+                .filter { linkUtils.isOAuthOrAuthUrl(it) }
             val explicit = explicitUrl?.trim()
-                ?.let { com.novogence.novobot.ui.components.LinkUtils.normalizeJsonUrl(it) }
-                ?.takeIf { com.novogence.novobot.ui.components.LinkUtils.isAllowedHttpUrl(it) }
-            return (listOfNotNull(explicit) + inlineUrls + observedAuthUrls)
-                .filter { com.novogence.novobot.ui.components.LinkUtils.isAllowedHttpUrl(it) }
+                ?.let { linkUtils.normalizeJsonUrl(it) }
+                ?.takeIf { linkUtils.isAllowedHttpUrl(it) && linkUtils.isOAuthOrAuthUrl(it) }
+            // Prefer verbatim MCP/tool output URLs over model-supplied URLs to avoid hallucinated
+            // or truncated links (such as developers.google.com documentation URLs returning 404).
+            return (validObserved + listOfNotNull(explicit) + inlineUrls)
                 .distinct()
+                .sortedByDescending {
+                    val low = it.lowercase()
+                    when {
+                        low.contains("client_id=") || low.contains("oauth2") -> 3
+                        linkUtils.isOAuthOrAuthUrl(it) -> 2
+                        else -> 1
+                    }
+                }
                 .take(2)
         }
 
@@ -2347,11 +2364,11 @@ class PhoneUseToolExecutor(
             ),
             OpenAIToolSchema(
                 name = "request_user_login",
-                description = "Pause automation and ask the user to complete login, OAuth authorization, password entry, 2FA, biometric auth, or CAPTCHA. Resumes automatically with a fresh screen after the user taps Resume. If an MCP server or previous tool output provided an OAuth/authentication URL, ALWAYS pass that exact full URL in 'url' or include it in 'reason' so it appears as a clickable link.",
+                description = "Pause automation and ask the user to complete login, OAuth authorization, password entry, 2FA, biometric auth, or CAPTCHA. Resumes automatically with a fresh screen after the user taps Resume. If an MCP server or previous tool output explicitly returned an OAuth/authentication URL verbatim, pass that exact URL in 'url'. NEVER invent, guess, truncate, or pass documentation links (like developers.google.com).",
                 parameters = schema(
                     props = mapOf(
-                        "reason" to prop("string", "Short instruction telling the user what to complete before tapping Resume. Include the full OAuth/auth URL if available."),
-                        "url" to prop("string", "Optional exact OAuth/authentication HTTP(S) URL to display as a clickable link/button in the dialog.")
+                        "reason" to prop("string", "Short instruction telling the user what to complete before tapping Resume. Include the exact verbatim OAuth URL only if a tool returned one."),
+                        "url" to prop("string", "Optional exact verbatim OAuth/authentication HTTP(S) URL returned by a tool (never invent or pass docs URLs).")
                     )
                 )
             ),

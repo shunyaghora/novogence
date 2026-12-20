@@ -17,10 +17,22 @@ import androidx.compose.ui.text.style.TextDecoration
  */
 object LinkUtils {
     private val RAW_URL_REGEX = Regex("""https?(?::\/\/|:\\/\\/)\S+""", RegexOption.IGNORE_CASE)
-    private val TRAILING_TRIM_CHARS = charArrayOf('"', '\'', ',', '.', ';', ':', ')', ']', '}', '>', '`', '\\')
+    private val TRAILING_TRIM_CHARS = charArrayOf('"', '\'', ',', '.', ';', ':', ')', ']', '}', '>', '`', '\\', '*', '|')
     private val AUTH_KEYWORDS = listOf(
         "oauth", "authorize", "authorization", "login", "signin", "sign-in",
-        "auth", "consent", "device/code", "accounts.google.com", "openid", "sso"
+        "auth", "consent", "device/code", "accounts.google.com", "openid", "sso",
+        "client_id="
+    )
+    private val DOC_HOST_PREFIXES = listOf(
+        "https://developers.",
+        "http://developers.",
+        "https://support.google.com",
+        "http://support.google.com",
+        "https://docs.github.com",
+        "https://cloud.google.com/docs",
+        "https://developer.android.com",
+        "https://developer.mozilla.org",
+        "https://en.wikipedia.org"
     )
 
     data class UrlMatch(val start: Int, val endExclusive: Int, val url: String)
@@ -31,6 +43,7 @@ object LinkUtils {
         .replace("\\u0026", "&", ignoreCase = true)
         .replace("\\u003d", "=", ignoreCase = true)
         .replace("\\u003f", "?", ignoreCase = true)
+        .replace("&amp;", "&", ignoreCase = true)
 
     fun findHttpUrlMatches(text: String): List<UrlMatch> {
         if (text.isEmpty() || !text.contains("http", ignoreCase = true)) return emptyList()
@@ -39,8 +52,8 @@ object LinkUtils {
             val raw = m.value
             val cutAtJson = raw.indexOfFirst { it == '"' || it == '\'' || it == '\n' || it == '\r' }
             var trimmed = if (cutAtJson >= 0) raw.substring(0, cutAtJson) else raw
-            val escapedBreak = listOf("\\n", "\\r", "\\t")
-                .mapNotNull { seq -> trimmed.indexOf(seq).takeIf { it >= 0 } }
+            val escapedBreak = listOf("\\n", "\\r", "\\t", "\\u0022", "\\u0027")
+                .mapNotNull { seq -> trimmed.indexOf(seq, ignoreCase = true).takeIf { it >= 0 } }
                 .minOrNull()
             if (escapedBreak != null) {
                 trimmed = trimmed.substring(0, escapedBreak)
@@ -64,7 +77,14 @@ object LinkUtils {
         return (low.startsWith("https://") || low.startsWith("http://")) && url.length > 10
     }
 
+    fun isDocumentationUrl(url: String): Boolean {
+        val low = url.lowercase()
+        if (DOC_HOST_PREFIXES.any { low.startsWith(it) }) return true
+        return low.contains("/docs/") || low.contains("/documentation/") || low.contains("…")
+    }
+
     fun isOAuthOrAuthUrl(url: String): Boolean {
+        if (isDocumentationUrl(url)) return false
         val low = url.lowercase()
         return AUTH_KEYWORDS.any { low.contains(it) }
     }

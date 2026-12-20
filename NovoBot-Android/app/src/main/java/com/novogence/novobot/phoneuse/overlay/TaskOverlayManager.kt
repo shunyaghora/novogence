@@ -819,7 +819,7 @@ class TaskOverlayManager(private val service: NovoBotAccessibilityService) : Ove
         })
         card.addView(header)
 
-        val handoffUrls = (actionUrls + LinkUtils.extractHttpUrls(message)).distinct()
+        val handoffUrls = (actionUrls + LinkUtils.extractHttpUrls(message).filterNot { LinkUtils.isDocumentationUrl(it) }).distinct()
         card.addView(TextView(service).apply {
             setTextColor(Color.parseColor("#FFE2E8F0"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)

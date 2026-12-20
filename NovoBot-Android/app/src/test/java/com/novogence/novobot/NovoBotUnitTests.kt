@@ -681,10 +681,21 @@ class NovoBotUnitTests {
 
         val merged = com.novogence.novobot.phoneuse.agent.PhoneUseToolExecutor.resolveLoginAuthUrls(
             reason = "Google authentication is required to access Google Drive.",
-            explicitUrl = null,
-            observedAuthUrls = listOf("https://accounts.google.com/o/oauth2/v2/auth?client_id=123")
+            explicitUrl = "https://developers.google.com/identity/sign-in/web",
+            observedAuthUrls = listOf("https://accounts.google.com/o/oauth2/v2/auth?client_id=123&amp;scope=drive")
         )
-        assertEquals(listOf("https://accounts.google.com/o/oauth2/v2/auth?client_id=123"), merged)
+        assertEquals(listOf("https://accounts.google.com/o/oauth2/v2/auth?client_id=123&scope=drive"), merged)
         assertTrue(linkUtils.isOAuthOrAuthUrl(merged[0]))
+
+        val docsOnly = com.novogence.novobot.phoneuse.agent.PhoneUseToolExecutor.resolveLoginAuthUrls(
+            reason = "Sign in (https://developers.google.com/identity/scopes).",
+            explicitUrl = "https://developers.google.com/identity/sign-in",
+            observedAuthUrls = emptyList()
+        )
+        assertEquals(emptyList<String>(), docsOnly)
+
+        val formatted = """{"url":"https://auth.example.com/oauth?a=1\u0026b=2\u0022} **https://example.com/login**""".trimIndent()
+        val extracted = linkUtils.extractHttpUrls(formatted)
+        assertEquals(listOf("https://auth.example.com/oauth?a=1&b=2", "https://example.com/login"), extracted)
     }
 }
