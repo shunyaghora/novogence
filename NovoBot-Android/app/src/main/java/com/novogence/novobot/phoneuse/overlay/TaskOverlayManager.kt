@@ -270,6 +270,7 @@ class TaskOverlayManager(private val service: NovoBotAccessibilityService) : Ove
     fun showLoginHandoffPrompt(
         message: String = "Please complete login in the app, then tap Resume.",
         title: String = "Login Required — Automation Paused",
+        actionUrls: List<String> = emptyList(),
         autoResumeAfterSeconds: Int? = null,
         onAutoResume: (() -> Unit)? = null,
         onResume: () -> Unit,
@@ -325,6 +326,7 @@ class TaskOverlayManager(private val service: NovoBotAccessibilityService) : Ove
             val (banner, resumeBtn) = buildLoginHandoffView(
                 title = title,
                 message = displayMessage,
+                actionUrls = actionUrls,
                 resumeLabel = if (effectiveAutoResume != null) "Resume (${effectiveAutoResume}s)" else "Resume",
                 onResume = { complete(resume = true, isAutoResume = false) },
                 onStop = { complete(resume = false, isAutoResume = false) }
@@ -769,6 +771,7 @@ class TaskOverlayManager(private val service: NovoBotAccessibilityService) : Ove
     private fun buildLoginHandoffView(
         title: String = "Login Required — Automation Paused",
         message: String,
+        actionUrls: List<String> = emptyList(),
         resumeLabel: String = "Resume",
         onResume: () -> Unit,
         onStop: () -> Unit
@@ -816,11 +819,11 @@ class TaskOverlayManager(private val service: NovoBotAccessibilityService) : Ove
         })
         card.addView(header)
 
-        val handoffUrls = LinkUtils.extractHttpUrls(message)
+        val handoffUrls = (actionUrls + LinkUtils.extractHttpUrls(message)).distinct()
         card.addView(TextView(service).apply {
             setTextColor(Color.parseColor("#FFE2E8F0"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            maxLines = if (handoffUrls.isNotEmpty()) 8 else 5
+            maxLines = if (handoffUrls.isNotEmpty()) 4 else 5
             ellipsize = TextUtils.TruncateAt.END
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,

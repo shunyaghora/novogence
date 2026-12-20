@@ -71,6 +71,7 @@ class PhoneUseToolExecutor(
     private var lastScreen: CompressedScreen? = null
 
     private val loginHandledPackages = mutableSetOf<String>()
+    private val lastObservedAuthUrls = mutableListOf<String>()
 
     // Tracks tap alternatives attempted without a meaningful screen change (ignores blinking
     // cursors / minor text churn so the LLM can never loop between index and coordinate taps).
@@ -88,9 +89,31 @@ class PhoneUseToolExecutor(
     fun resetSession() {
         lastScreen = null
         loginHandledPackages.clear()
+        lastObservedAuthUrls.clear()
         resetTapAttemptState()
         journal.reset()
         taskMemory.reset()
+    }
+
+    /**
+     * Records OAuth/authentication URLs observed in MCP tool outputs or assistant turns so
+     * `request_user_login` can always render a visible, clickable link even if the model omits
+     * the URL from its `reason` string.
+     */
+    fun recordObservedAuthUrlsFromText(text: String, includeAnyHttpUrl: Boolean = false) {
+        val urls = com.novogence.novobot.ui.components.LinkUtils.extractHttpUrls(text)
+        if (urls.isEmpty()) return
+        val relevant = urls.filter { url ->
+            includeAnyHttpUrl || com.novogence.novobot.ui.components.LinkUtils.isOAuthOrAuthUrl(url)
+        }
+        if (relevant.isEmpty()) return
+        for (url in relevant) {
+            lastObservedAuthUrls.remove(url)
+            lastObservedAuthUrls.add(0, url)
+        }
+        while (lastObservedAuthUrls.size > 3) {
+            lastObservedAuthUrls.removeAt(lastObservedAuthUrls.lastIndex)
+        }
     }
 
     fun compactLedgerSummary(): String = taskMemory.compactLedgerSummary()
@@ -333,7 +356,8 @@ class PhoneUseToolExecutor(
                 "request_user_login" -> {
                     val reason = args["reason"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
                         ?: "Please complete login in the app, then tap Resume."
-                    executeLoginHandoff(controller, reason, includeVisionScreenshots)
+                    val explicitUrl = args["url"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+                    executeLoginHandoff(controller, reason, includeVisionScreenshots, explicitUrl = explicitUrl)
                 }
                 else -> PhoneUseToolResult("Unknown phone-use tool: $name", isError = true)
             }
@@ -1607,16 +1631,19 @@ class PhoneUseToolExecutor(
     private suspend fun executeLoginHandoff(
         controller: DeviceController,
         reason: String,
-        withShot: Boolean
+        withShot: Boolean,
+        explicitUrl: String? = null
     ): PhoneUseToolResult {
         val overlay = NovoBotAccessibilityService.instance?.overlay
         val pkg = lastScreen?.packageName
         if (!pkg.isNullOrBlank()) {
             loginHandledPackages.add(pkg)
         }
+        val authUrls = resolveLoginAuthUrls(reason, explicitUrl, lastObservedAuthUrls)
         if (overlay == null) {
+            val linkSuffix = if (authUrls.isNotEmpty()) "\nAuthentication link(s):\n${authUrls.joinToString("\n")}" else ""
             return PhoneUseToolResult(
-                output = "Login required: $reason. Please complete login in the app manually, then tell me to continue.",
+                output = "Login required: $reason.$linkSuffix Please complete login manually, then tell me to continue.",
                 isError = false
             )
         }
@@ -1628,6 +1655,7 @@ class PhoneUseToolExecutor(
         }
         overlay.showLoginHandoffPrompt(
             message = reason,
+            actionUrls = authUrls,
             onResume = { resumedDeferred.complete(true) },
             onStop = {
                 overlay.onStopRequested?.invoke()
@@ -1642,6 +1670,9 @@ class PhoneUseToolExecutor(
         }
         if (!shouldResume) {
             return PhoneUseToolResult("Automation stopped by user during login.", isError = true)
+        }
+        if (authUrls.isNotEmpty()) {
+            lastObservedAuthUrls.clear()
         }
         delay(300)
         val fresh = captureAndFormatScreen(controller, withScreenshot = withShot, checkLogin = false)
@@ -1871,6 +1902,21 @@ class PhoneUseToolExecutor(
         internal const val MANUAL_FOCUS_RETRY_LIMIT = 3
         internal const val MANUAL_FOCUS_AUTO_RESUME_SECONDS = 15
         private val VALID_SCROLL_DIRECTIONS = setOf("down", "up", "right", "left")
+
+        internal fun resolveLoginAuthUrls(
+            reason: String,
+            explicitUrl: String?,
+            observedAuthUrls: List<String>
+        ): List<String> {
+            val inlineUrls = com.novogence.novobot.ui.components.LinkUtils.extractHttpUrls(reason)
+            val explicit = explicitUrl?.trim()
+                ?.let { com.novogence.novobot.ui.components.LinkUtils.normalizeJsonUrl(it) }
+                ?.takeIf { com.novogence.novobot.ui.components.LinkUtils.isAllowedHttpUrl(it) }
+            return (listOfNotNull(explicit) + inlineUrls + observedAuthUrls)
+                .filter { com.novogence.novobot.ui.components.LinkUtils.isAllowedHttpUrl(it) }
+                .distinct()
+                .take(2)
+        }
 
         internal fun resolveScrollCollectDirection(raw: String?): String {
             val cleaned = raw?.trim()?.lowercase()
@@ -2301,9 +2347,12 @@ class PhoneUseToolExecutor(
             ),
             OpenAIToolSchema(
                 name = "request_user_login",
-                description = "Pause automation and ask the user to complete login, password entry, 2FA, biometric auth, or CAPTCHA in the current app. Resumes automatically with a fresh screen after the user taps Resume.",
+                description = "Pause automation and ask the user to complete login, OAuth authorization, password entry, 2FA, biometric auth, or CAPTCHA. Resumes automatically with a fresh screen after the user taps Resume. If an MCP server or previous tool output provided an OAuth/authentication URL, ALWAYS pass that exact full URL in 'url' or include it in 'reason' so it appears as a clickable link.",
                 parameters = schema(
-                    props = mapOf("reason" to prop("string", "Short instruction telling the user what to complete before tapping Resume."))
+                    props = mapOf(
+                        "reason" to prop("string", "Short instruction telling the user what to complete before tapping Resume. Include the full OAuth/auth URL if available."),
+                        "url" to prop("string", "Optional exact OAuth/authentication HTTP(S) URL to display as a clickable link/button in the dialog.")
+                    )
                 )
             ),
             OpenAIToolSchema(

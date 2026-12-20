@@ -678,5 +678,13 @@ class NovoBotUnitTests {
         assertTrue(linkUtils.isOAuthOrAuthUrl(urls[0]))
         assertTrue(linkUtils.isOAuthOrAuthUrl(urls[1]))
         assertEquals(false, linkUtils.isOAuthOrAuthUrl(urls[2]))
+
+        val merged = com.novogence.novobot.phoneuse.agent.PhoneUseToolExecutor.resolveLoginAuthUrls(
+            reason = "Google authentication is required to access Google Drive.",
+            explicitUrl = null,
+            observedAuthUrls = listOf("https://accounts.google.com/o/oauth2/v2/auth?client_id=123")
+        )
+        assertEquals(listOf("https://accounts.google.com/o/oauth2/v2/auth?client_id=123"), merged)
+        assertTrue(linkUtils.isOAuthOrAuthUrl(merged[0]))
     }
 }

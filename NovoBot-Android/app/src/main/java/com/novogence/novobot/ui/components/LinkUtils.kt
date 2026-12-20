@@ -18,7 +18,10 @@ import androidx.compose.ui.text.style.TextDecoration
 object LinkUtils {
     private val RAW_URL_REGEX = Regex("""https?(?::\/\/|:\\/\\/)\S+""", RegexOption.IGNORE_CASE)
     private val TRAILING_TRIM_CHARS = charArrayOf('"', '\'', ',', '.', ';', ':', ')', ']', '}', '>', '`', '\\')
-    private val AUTH_KEYWORDS = listOf("oauth", "authorize", "authorization", "login", "signin", "sign-in", "auth", "consent", "device/code")
+    private val AUTH_KEYWORDS = listOf(
+        "oauth", "authorize", "authorization", "login", "signin", "sign-in",
+        "auth", "consent", "device/code", "accounts.google.com", "openid", "sso"
+    )
 
     data class UrlMatch(val start: Int, val endExclusive: Int, val url: String)
 

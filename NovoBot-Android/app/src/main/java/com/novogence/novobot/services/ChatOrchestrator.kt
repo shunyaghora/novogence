@@ -98,6 +98,18 @@ class ChatOrchestrator(
         val phoneUseActive = config.phoneUseEnabled && phoneUseExecutor != null
         if (phoneUseActive) {
             phoneUseExecutor?.resetSession()
+            // Preserve OAuth/auth URLs returned by MCP tools in recent history messages so a
+            // follow-up `request_user_login` call still displays a clickable link.
+            history.takeLast(4).forEach { msg ->
+                msg.toolCalls.forEach { tc ->
+                    tc.output?.takeIf { it.isNotBlank() }?.let { out ->
+                        phoneUseExecutor?.recordObservedAuthUrlsFromText(out, includeAnyHttpUrl = false)
+                    }
+                }
+                if (msg.role == MessageRole.assistant && msg.content.isNotBlank()) {
+                    phoneUseExecutor?.recordObservedAuthUrlsFromText(msg.content, includeAnyHttpUrl = false)
+                }
+            }
             tools.addAll(PhoneUseToolExecutor.toolSchemas)
         }
         val mcpTools = mcpManager.enabledToolDefinitions(
@@ -449,6 +461,10 @@ class ChatOrchestrator(
                         onEvent(OrchestratorEvent.UpdateAssistantMessage(assistantMessage))
                     }
 
+                    if (toolName == "request_user_login" && rawTurnText.isNotBlank()) {
+                        phoneUseExecutor?.recordObservedAuthUrlsFromText(rawTurnText, includeAnyHttpUrl = false)
+                    }
+
                     val execRes = executeTool(
                         name = toolName,
                         argumentsJSON = argsJSON,
@@ -466,6 +482,19 @@ class ChatOrchestrator(
                     )
                     val toolOutput = execRes.output
                     val isError = execRes.isError
+                    val isMcpTool = phoneUseExecutor?.isPhoneUseTool(toolName) != true &&
+                        toolName != DuckDuckGoSearchService.SEARCH_TOOL_NAME &&
+                        toolName != DuckDuckGoSearchService.FETCH_TOOL_NAME
+                    if (toolOutput.isNotBlank()) {
+                        val mentionsAuth = toolOutput.contains("auth", ignoreCase = true) ||
+                            toolOutput.contains("login", ignoreCase = true) ||
+                            toolOutput.contains("sign in", ignoreCase = true) ||
+                            toolOutput.contains("oauth", ignoreCase = true)
+                        phoneUseExecutor?.recordObservedAuthUrlsFromText(
+                            text = toolOutput,
+                            includeAnyHttpUrl = isMcpTool && (isError || mentionsAuth)
+                        )
+                    }
                     val screenshotB64 = execRes.screenshotBase64
                     if (screenshotB64 != null) {
                         latestScreenshotBase64 = screenshotB64
