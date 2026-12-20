@@ -823,19 +823,35 @@ class ChatOrchestrator(
             )
         }
 
+        val mcpTool = mcpManager.resolveTool(name)
+        val effectiveMcpToolName = mcpTool?.name ?: name
+        var effectiveArgsJSON = argumentsJSON
         val blockedLocalPath = LocalFileUtils.detectAndroidLocalPathInJson(argumentsJSON)
         if (blockedLocalPath != null) {
-            val mcpTool = mcpManager.resolveTool(name)
             val acceptsBinary = LocalFileUtils.schemaAcceptsInlineBinary(mcpTool?.inputSchema as? JsonObject)
             val msg = LocalFileUtils.buildRemotePathBlockedMessage(
-                toolDisplayName = mcpTool?.name ?: name,
+                toolDisplayName = effectiveMcpToolName,
                 blockedValue = blockedLocalPath,
                 acceptsInlineBinary = acceptsBinary
             )
             return ToolExecResult(msg, true, null)
         }
 
-        val res = mcpManager.executeTool(name, argumentsJSON)
+        val isCreateDriveFile = LocalFileUtils.isCreateDriveFileTool(effectiveMcpToolName) ||
+            LocalFileUtils.isCreateDriveFileTool(name)
+        if (isCreateDriveFile) {
+            val validation = LocalFileUtils.validateAndSanitizeCreateDriveFileArgs(argumentsJSON)
+            if (validation.blockedError != null) {
+                return ToolExecResult(validation.blockedError, true, null)
+            }
+            effectiveArgsJSON = validation.sanitizedArgumentsJSON
+        }
+
+        val res = mcpManager.executeTool(name, effectiveArgsJSON)
+        if (isCreateDriveFile) {
+            val (failed, checkedOutput) = LocalFileUtils.evaluateCreateDriveFileResponse(res.output, res.isError)
+            return ToolExecResult(checkedOutput, failed, null)
+        }
         return ToolExecResult(res.output, res.isError, null)
     }
 

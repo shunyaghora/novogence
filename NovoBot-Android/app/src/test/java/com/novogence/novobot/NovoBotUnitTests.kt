@@ -998,5 +998,70 @@ class NovoBotUnitTests {
         assertTrue(instructions.contains("NEVER pass Android local file paths"))
         assertTrue(instructions.contains("create_doc"))
         assertTrue(instructions.contains("returnBase64 = true"))
+        assertTrue(instructions.contains("content_mime_type"))
+        assertTrue(instructions.contains("NEVER claim upload success"))
+    }
+
+    @Test
+    fun createDriveFileValidatorEnforcesMimeTypeStripsDataPrefixAndFlagsPartialErrors() {
+        val utils = com.novogence.novobot.services.LocalFileUtils
+        val json = kotlinx.serialization.json.Json { ignoreUnknownKeys = true }
+
+        // Tool name matching
+        assertTrue(utils.isCreateDriveFileTool("create_drive_file"))
+        assertTrue(utils.isCreateDriveFileTool("workspace_mcp__create_drive_file"))
+        assertEquals(false, utils.isCreateDriveFileTool("read_local_file"))
+
+        // Block base64_content when content_mime_type is missing or empty
+        val missingMime = utils.validateAndSanitizeCreateDriveFileArgs(
+            """{"file_name":"report.pdf","base64_content":"data:application/pdf;base64,JVBERi0xLjQ="}"""
+        )
+        assertNotNull(missingMime.blockedError)
+        assertTrue(missingMime.blockedError!!.contains("application/pdf"))
+
+        val blankMime = utils.validateAndSanitizeCreateDriveFileArgs(
+            """{"file_name":"notes.md","base64_content":"IyBUaXRsZQ==","content_mime_type":"   "}"""
+        )
+        assertNotNull(blankMime.blockedError)
+        assertTrue(blankMime.blockedError!!.contains("text/markdown"))
+
+        // Allow when content_mime_type is non-empty and strip data:*;base64, prefix
+        val validWithPrefix = utils.validateAndSanitizeCreateDriveFileArgs(
+            """{"file_name":"report.pdf","base64_content":"data:application/pdf;base64,JVBERi0xLjQ=","content_mime_type":"application/pdf"}"""
+        )
+        assertEquals(null, validWithPrefix.blockedError)
+        assertTrue(validWithPrefix.strippedDataUriPrefix)
+        val sanitizedObj = json.parseToJsonElement(validWithPrefix.sanitizedArgumentsJSON).jsonObject
+        assertEquals("JVBERi0xLjQ=", sanitizedObj["base64_content"]!!.jsonPrimitive.content)
+        assertEquals("application/pdf", sanitizedObj["content_mime_type"]!!.jsonPrimitive.content)
+
+        // Plain text calls without base64_content pass through untouched
+        val textCall = utils.validateAndSanitizeCreateDriveFileArgs(
+            """{"file_name":"notes.txt","content":"Hello"}"""
+        )
+        assertEquals(null, textCall.blockedError)
+
+        // Partial/error responses clearly flagged as failed
+        val (partialFailed, partialMsg) = utils.evaluateCreateDriveFileResponse(
+            output = "Created file ID 1abc123 but failed to upload content: Error: invalid base64",
+            isError = false
+        )
+        assertTrue(partialFailed)
+        assertTrue(partialMsg.contains("UPLOAD FAILED"))
+        assertTrue(partialMsg.contains("partial"))
+
+        val (explicitErr, explicitMsg) = utils.evaluateCreateDriveFileResponse(
+            output = "HTTP 500 writing file contents",
+            isError = true
+        )
+        assertTrue(explicitErr)
+        assertTrue(explicitMsg.contains("do NOT claim upload success"))
+
+        val (ok, okMsg) = utils.evaluateCreateDriveFileResponse(
+            output = "Successfully created file 'report.pdf' (id: 1abc123).",
+            isError = false
+        )
+        assertEquals(false, ok)
+        assertEquals("Successfully created file 'report.pdf' (id: 1abc123).", okMsg)
     }
 }

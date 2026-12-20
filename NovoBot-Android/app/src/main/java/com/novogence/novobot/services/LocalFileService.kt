@@ -209,7 +209,7 @@ object LocalFileUtils {
         acceptsInlineBinary: Boolean
     ): String {
         val binaryGuidance = if (acceptsInlineBinary) {
-            "This tool schema appears to accept inline base64/binary data; for binary files like `.pdf`, call `read_local_file(returnBase64 = true)` and pass the inline payload."
+            "This tool schema appears to accept inline base64/binary data; for binary files like `.pdf`, call `read_local_file(returnBase64 = true)` and pass the raw payload in `base64_content` (strip any `data:*;base64,` prefix) together with a non-empty `content_mime_type` (e.g., `application/pdf`)."
         } else {
             "This tool schema does NOT advertise an inline base64/binary parameter; if uploading a binary file like `.pdf`, clearly inform the user that the remote MCP tool only accepts a server-side path or plain text—do NOT retry the Android path and do NOT silently save raw text as a broken `.pdf`."
         }
@@ -221,6 +221,129 @@ Required workflow for uploading a local file to Google Drive:
 2. For text-based files (`.txt`, `.md`, `.csv`, `.json`), pass the extracted text content directly to `create_drive_file` / `create_doc`.
 3. For binary files (like `.pdf`): $binaryGuidance
 """.trim()
+    }
+
+    private val DATA_URI_BASE64_PREFIX_REGEX = Regex("""^data:[^;,]+;base64,""", RegexOption.IGNORE_CASE)
+    private val DRIVE_UPLOAD_ERROR_PATTERNS = listOf(
+        Regex("""\btraceback\b""", RegexOption.IGNORE_CASE),
+        Regex("""\bexception\b""", RegexOption.IGNORE_CASE),
+        Regex("""\bhttp\s*[45]\d\d\b""", RegexOption.IGNORE_CASE),
+        Regex("""\berror\s*:""", RegexOption.IGNORE_CASE),
+        Regex("""\"error\"\s*:""", RegexOption.IGNORE_CASE),
+        Regex("""\"isError\"\s*:\s*true""", RegexOption.IGNORE_CASE),
+        Regex("""\bfailed\s+to\s+(upload|write|update|set|decode|convert)""", RegexOption.IGNORE_CASE),
+        Regex("""\bcould\s+not\s+(upload|write|update|decode|convert)""", RegexOption.IGNORE_CASE),
+        Regex("""\binvalid\s+(base64|mime|content_mime_type)""", RegexOption.IGNORE_CASE),
+        Regex("""\bcontent_mime_type\b.*\b(required|missing|empty)""", RegexOption.IGNORE_CASE),
+        Regex("""\bpartial(?:ly)?\s+(created|uploaded|written)""", RegexOption.IGNORE_CASE),
+        Regex("""\b(0\s+bytes|empty\s+file|empty\s+content)\b""", RegexOption.IGNORE_CASE)
+    )
+
+    data class CreateDriveFileValidation(
+        val blockedError: String? = null,
+        val sanitizedArgumentsJSON: String,
+        val strippedDataUriPrefix: Boolean = false
+    )
+
+    fun isCreateDriveFileTool(name: String): Boolean =
+        name.equals("create_drive_file", ignoreCase = true) ||
+            name.endsWith("__create_drive_file", ignoreCase = true) ||
+            name.endsWith("_create_drive_file", ignoreCase = true)
+
+    fun stripDataUriBase64Prefix(raw: String): Pair<String, Boolean> {
+        val trimmed = raw.trim()
+        val match = DATA_URI_BASE64_PREFIX_REGEX.find(trimmed)
+        return if (match != null) {
+            trimmed.substring(match.range.last + 1).trim() to true
+        } else {
+            val generic = if (trimmed.startsWith("data:", ignoreCase = true) && trimmed.contains(";base64,", ignoreCase = true)) {
+                trimmed.substringAfter(";base64,").trim()
+            } else {
+                trimmed
+            }
+            generic to (generic != trimmed)
+        }
+    }
+
+    /**
+     * Validates and normalizes arguments for `workspace-mcp`'s `create_drive_file`:
+     * - Blocks calls that supply non-empty `base64_content` without a non-empty `content_mime_type`.
+     * - Strips any `data:*;base64,` prefix from `base64_content` before sending to the MCP server.
+     */
+    fun validateAndSanitizeCreateDriveFileArgs(argumentsJSON: String): CreateDriveFileValidation {
+        val parsed = runCatching {
+            kotlinx.serialization.json.Json.parseToJsonElement(argumentsJSON) as? JsonObject
+        }.getOrNull() ?: return CreateDriveFileValidation(sanitizedArgumentsJSON = argumentsJSON)
+
+        val rawBase64 = parsed["base64_content"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+        if (rawBase64.isEmpty()) {
+            return CreateDriveFileValidation(sanitizedArgumentsJSON = argumentsJSON)
+        }
+
+        val mime = parsed["content_mime_type"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+        val (cleanBase64, stripped) = stripDataUriBase64Prefix(rawBase64)
+        if (mime.isEmpty()) {
+            val fileNameHint = parsed["file_name"]?.jsonPrimitive?.contentOrNull
+                ?: parsed["filename"]?.jsonPrimitive?.contentOrNull
+                ?: parsed["name"]?.jsonPrimitive?.contentOrNull
+                ?: ""
+            val suggestedMime = parsed["mime_type"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+                ?: rawBase64.takeIf { it.startsWith("data:", ignoreCase = true) }
+                    ?.substringAfter("data:")?.substringBefore(";")?.substringBefore(",")
+                    ?.trim()?.takeIf { it.contains("/") }
+                ?: fileNameHint.takeIf { it.contains(".") }?.let { guessMimeType(it) }
+                    ?.takeIf { it != "application/octet-stream" }
+                ?: "application/pdf"
+            val msg = buildString {
+                appendLine("BLOCKED: `create_drive_file` was called with `base64_content` but `content_mime_type` is missing or empty.")
+                appendLine("Always include a non-empty `content_mime_type` (e.g., `application/pdf` for `.pdf`, `text/markdown` for `.md`, `text/plain` for `.txt`).")
+                appendLine("Suggested value for this call: `content_mime_type`: \"$suggestedMime\".")
+                if (stripped) {
+                    append("Also strip the `data:*;base64,` prefix from `base64_content` and pass raw base64 bytes only.")
+                } else {
+                    append("Ensure `base64_content` contains raw base64 only with no `data:*;base64,` prefix.")
+                }
+            }
+            return CreateDriveFileValidation(
+                blockedError = msg,
+                sanitizedArgumentsJSON = argumentsJSON,
+                strippedDataUriPrefix = stripped
+            )
+        }
+
+        if (!stripped && cleanBase64 == parsed["base64_content"]?.jsonPrimitive?.contentOrNull) {
+            return CreateDriveFileValidation(sanitizedArgumentsJSON = argumentsJSON)
+        }
+
+        val updated = buildJsonObject {
+            for ((k, v) in parsed) {
+                if (k == "base64_content") {
+                    put(k, JsonPrimitive(cleanBase64))
+                } else {
+                    put(k, v)
+                }
+            }
+        }
+        return CreateDriveFileValidation(
+            sanitizedArgumentsJSON = updated.toString(),
+            strippedDataUriPrefix = stripped
+        )
+    }
+
+    /**
+     * Ensures `create_drive_file` errors—including partial creations that still echo a file ID or
+     * return an error message inside a non-error MCP payload—are flagged unambiguously as failures.
+     */
+    fun evaluateCreateDriveFileResponse(output: String, isError: Boolean): Pair<Boolean, String> {
+        val text = output.trim()
+        val looksFailed = isError || DRIVE_UPLOAD_ERROR_PATTERNS.any { it.containsMatchIn(text) }
+        if (!looksFailed) {
+            return false to output
+        }
+        val banner = "UPLOAD FAILED (do NOT claim upload success to the user): `create_drive_file` returned an error. " +
+            "A partial or empty file may have been created on Google Drive—report the failure clearly and mention checking/cleaning up any partial file before retrying."
+        val combined = if (text.isEmpty()) banner else "$banner\n\n$output"
+        return true to combined
     }
 
     fun isLocalFileTool(name: String): Boolean =
@@ -675,6 +798,8 @@ Local File Access & MCP Export/Upload Routing:
   1. First read the file on-device using `read_local_file`.
   2. For text-based files (`.txt`, `.md`, `.csv`, `.json`), pass the extracted text content directly to `workspace-mcp`'s `create_drive_file` / `create_doc` tool.
   3. For binary files (like `.pdf`), check whether the MCP tool schema accepts inline base64/binary content; if it does, call `read_local_file(returnBase64 = true)` and pass it inline. If the MCP tool only accepts a server-side local path or plain text, clearly inform the user instead of retrying the Android path or silently saving raw text as a broken `.pdf`.
+  4. Whenever calling `create_drive_file` with `base64_content`, ALWAYS include a non-empty `content_mime_type` (e.g., `application/pdf` for `.pdf`, `text/markdown` for `.md`, `text/plain` for `.txt`) and strip any `data:*;base64,` prefix from `base64_content` (send raw base64 only). Calls missing `content_mime_type` are blocked by NovoBot's validator.
+  5. If `create_drive_file` returns an error—even after partially creating a file or returning a file ID—report the failure clearly and warn that a partial file may exist on Google Drive; NEVER claim upload success.
 - For local file reads and saves, ALWAYS use `read_local_file` and `save_to_destination`—never open the Files app, Chrome, or ask the user to perform manual browser/export steps.
 """.trim()
     }
