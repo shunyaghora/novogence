@@ -167,6 +167,9 @@ class ChatOrchestrator(
         var emptyOrTruncatedNudges = 0
         var ranPhoneToolThisRun = false
         var finishedNormally = false
+        var lastKnownUserGoogleEmail: String? = history.asReversed()
+            .flatMap { it.toolCalls.asReversed() }
+            .firstNotNullOfOrNull { LocalFileUtils.extractUserGoogleEmailFromJson(it.argumentsJSON) }
         var totalPromptTokens = 0
         var sawPromptTokens = false
         var totalCompletionTokens = 0
@@ -534,7 +537,7 @@ class ChatOrchestrator(
                     if (phoneUseExecutor?.isPhoneUseTool(toolName) == true) {
                         ranPhoneToolThisRun = true
                     }
-                    val meta = describeTool(toolName, argsJSON, config.mcpServerConfigs)
+                    val meta = describeTool(toolName, argsJSON, config.mcpServerConfigs, config.activeMCPServerIDs)
                     var record = ToolCallRecord(
                         id = callID,
                         toolName = toolName,
@@ -587,11 +590,17 @@ class ChatOrchestrator(
                     if (toolName == "request_user_login" && rawTurnText.isNotBlank()) {
                         phoneUseExecutor?.recordObservedAuthUrlsFromText(rawTurnText, includeAnyHttpUrl = false)
                     }
+                    LocalFileUtils.extractUserGoogleEmailFromJson(argsJSON)?.let {
+                        lastKnownUserGoogleEmail = it
+                    }
 
                     val execRes = executeTool(
                         name = toolName,
                         argumentsJSON = argsJSON,
                         withVision = useVision,
+                        mcpConfigs = config.mcpServerConfigs,
+                        activeMCPServerIDs = config.activeMCPServerIDs,
+                        inferredUserGoogleEmail = lastKnownUserGoogleEmail,
                         onOverlayStatus = { status ->
                             if (overlay != null) {
                                 if (!showedOverlay) {
@@ -733,12 +742,29 @@ class ChatOrchestrator(
         val riskSummary: String? = null
     )
 
-    private suspend fun describeTool(name: String, argsJSON: String, mcpConfigs: List<MCPServerConfig>): ToolMeta {
+    private suspend fun describeTool(
+        name: String,
+        argsJSON: String,
+        mcpConfigs: List<MCPServerConfig>,
+        activeMCPServerIDs: Set<String>
+    ): ToolMeta {
         if (name == DuckDuckGoSearchService.SEARCH_TOOL_NAME) {
             return ToolMeta("Web Search", "DuckDuckGo", false)
         }
         if (name == DuckDuckGoSearchService.FETCH_TOOL_NAME) {
             return ToolMeta("Fetch Webpage", "DuckDuckGo", false)
+        }
+        if (localFileService != null && name == LocalFileUtils.UPLOAD_TO_DRIVE_TOOL_NAME) {
+            val targetTool = mcpManager.findEnabledToolByName(mcpConfigs, activeMCPServerIDs, "create_drive_file")
+            val needsApproval = targetTool?.let { t ->
+                mcpConfigs.firstOrNull { it.id == t.serverID }?.requireApproval ?: false
+            } ?: false
+            return ToolMeta(
+                displayName = LocalFileUtils.displayNameFor(name),
+                source = "Local Files",
+                requiresApproval = needsApproval,
+                riskSummary = if (needsApproval) "Uploads local file directly to ${targetTool?.serverName ?: "Google Drive"}" else null
+            )
         }
         if (localFileService != null && LocalFileUtils.isLocalFileTool(name)) {
             return ToolMeta(LocalFileUtils.displayNameFor(name), "Local Files", false)
@@ -764,6 +790,9 @@ class ChatOrchestrator(
         name: String,
         argumentsJSON: String,
         withVision: Boolean,
+        mcpConfigs: List<MCPServerConfig>,
+        activeMCPServerIDs: Set<String>,
+        inferredUserGoogleEmail: String?,
         onOverlayStatus: (String) -> Unit
     ): ToolExecResult {
         if (name == DuckDuckGoSearchService.SEARCH_TOOL_NAME || name == DuckDuckGoSearchService.FETCH_TOOL_NAME) {
@@ -798,6 +827,21 @@ class ChatOrchestrator(
                     ToolExecResult("Webpage fetch error: ${e.localizedMessage ?: e.message}", true, null)
                 }
             }
+        }
+        if (localFileService != null && name == LocalFileUtils.UPLOAD_TO_DRIVE_TOOL_NAME) {
+            val res = localFileService.executeUploadLocalFileToDrive(
+                argumentsJSON = argumentsJSON,
+                mcpManager = mcpManager,
+                mcpConfigs = mcpConfigs,
+                activeMcpServerIDs = activeMCPServerIDs,
+                inferredUserGoogleEmail = inferredUserGoogleEmail
+            )
+            return ToolExecResult(
+                output = res.output,
+                isError = res.isError,
+                screenshotBase64 = null,
+                fileRef = res.fileRef
+            )
         }
         if (localFileService != null && LocalFileUtils.isLocalFileTool(name)) {
             val res = localFileService.execute(name, argumentsJSON)

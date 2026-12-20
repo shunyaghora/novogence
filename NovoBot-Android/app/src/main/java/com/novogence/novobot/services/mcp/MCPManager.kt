@@ -143,6 +143,17 @@ class MCPManager {
         null
     }
 
+    suspend fun findEnabledToolByName(
+        configs: List<MCPServerConfig>,
+        selectedServerIDs: Set<String>?,
+        toolName: String
+    ): MCPToolDefinition? {
+        val matches = enabledToolDefinitions(configs, selectedServerIDs)
+            .filter { it.name.equals(toolName, ignoreCase = true) }
+        return matches.firstOrNull { it.serverName.contains("workspace", ignoreCase = true) }
+            ?: matches.firstOrNull()
+    }
+
     suspend fun executeTool(qualifiedName: String, argumentsJSON: String): MCPToolCallResult {
         val (tool, client) = mutex.withLock {
             val resolved = toolsByServer.values.flatten().firstOrNull { it.qualifiedName == qualifiedName }

@@ -15,6 +15,8 @@ import android.provider.OpenableColumns
 import android.provider.Settings
 import androidx.core.content.FileProvider
 import com.novogence.novobot.data.models.AppConfig
+import com.novogence.novobot.data.models.MCPServerConfig
+import com.novogence.novobot.services.mcp.MCPManager
 import com.novogence.novobot.services.parsers.OfficeDocumentParser
 import com.novogence.novobot.services.parsers.PDFParser
 import kotlinx.coroutines.Dispatchers
@@ -105,6 +107,7 @@ object LocalFileUtils {
     const val READ_TOOL_NAME = "read_local_file"
     const val SAVE_TOOL_NAME = "save_to_destination"
     const val LEGACY_SAVE_TOOL_NAME = "save_to_downloads"
+    const val UPLOAD_TO_DRIVE_TOOL_NAME = "upload_local_file_to_drive"
     const val DEFAULT_SOURCE_DIR = AppConfig.DEFAULT_SOURCE_DIR
     const val DEFAULT_DESTINATION_DIR = AppConfig.DEFAULT_DESTINATION_DIR
     const val DEFAULT_MAX_CHARS = 50_000
@@ -112,6 +115,7 @@ object LocalFileUtils {
     const val MAX_ALLOWED_CHARS = 200_000
     const val MAX_READ_BYTES = 25 * 1024 * 1024
     const val MAX_BASE64_BYTES = 5 * 1024 * 1024
+    const val MAX_DIRECT_UPLOAD_BYTES = 10 * 1024 * 1024
     const val MAX_DIR_ENTRIES = 200
 
     private val PLAIN_TEXT_EXTENSIONS = setOf(
@@ -209,17 +213,17 @@ object LocalFileUtils {
         acceptsInlineBinary: Boolean
     ): String {
         val binaryGuidance = if (acceptsInlineBinary) {
-            "This tool schema appears to accept inline base64/binary data; for binary files like `.pdf`, call `read_local_file(returnBase64 = true)` and pass the raw payload in `base64_content` (strip any `data:*;base64,` prefix) together with a non-empty `content_mime_type` (e.g., `application/pdf`)."
+            "Use `upload_local_file_to_drive` so NovoBot reads, base64-encodes, and dispatches the file directly in Kotlin without passing `base64_content` through the LLM."
         } else {
-            "This tool schema does NOT advertise an inline base64/binary parameter; if uploading a binary file like `.pdf`, clearly inform the user that the remote MCP tool only accepts a server-side path or plain text—do NOT retry the Android path and do NOT silently save raw text as a broken `.pdf`."
+            "For Google Drive uploads, call `upload_local_file_to_drive` instead. If the remote MCP tool does not support inline binary uploads, clearly inform the user—do NOT retry the Android path and do NOT silently save raw text as a broken `.pdf`."
         }
         return """
 BLOCKED: Refused to pass Android local path/URI `$blockedValue` to remote MCP tool `$toolDisplayName`.
 `workspace-mcp` runs on a remote server and cannot access Android device storage.
 Required workflow for uploading a local file to Google Drive:
-1. First read the file on-device using `read_local_file`.
-2. For text-based files (`.txt`, `.md`, `.csv`, `.json`), pass the extracted text content directly to `create_drive_file` / `create_doc`.
-3. For binary files (like `.pdf`): $binaryGuidance
+1. Call `upload_local_file_to_drive` directly with `path`/`filename` (or `uri`), optional `driveFileName`, and optional `mimeType`.
+2. Never pass `base64_content` through the LLM or call `create_drive_file` directly for local Android files.
+3. Additional guidance: $binaryGuidance
 """.trim()
     }
 
@@ -414,12 +418,149 @@ Required workflow for uploading a local file to Google Drive:
         return true to combined
     }
 
+    private val DRIVE_ID_REGEX = Regex(
+        """(?:file\s*id\s*(?:[:=]|\s+)\s*|["']?(?:file_id|fileId|id)["']?\s*[:=]\s*)["']?([A-Za-z0-9_-]{12,})["']?""",
+        RegexOption.IGNORE_CASE
+    )
+    private val DRIVE_LINK_REGEX = Regex(
+        """https://drive\.google\.com/[^\s"'<>)]+""",
+        RegexOption.IGNORE_CASE
+    )
+
+    fun extractUserGoogleEmailFromJson(argumentsJSON: String): String? {
+        val parsed = runCatching {
+            kotlinx.serialization.json.Json.parseToJsonElement(argumentsJSON) as? JsonObject
+        }.getOrNull() ?: return null
+        val raw = parsed["user_google_email"]?.jsonPrimitive?.contentOrNull?.trim()
+            ?: parsed["userGoogleEmail"]?.jsonPrimitive?.contentOrNull?.trim()
+            ?: return null
+        return raw.takeIf { it.contains('@') && !it.contains(' ') }
+    }
+
+    fun schemaDefaultString(inputSchema: JsonObject?, propertyName: String): String? {
+        val props = inputSchema?.get("properties") as? JsonObject ?: return null
+        val prop = props[propertyName] as? JsonObject ?: return null
+        return prop["default"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+    }
+
+    fun schemaRequiresField(inputSchema: JsonObject?, propertyName: String): Boolean {
+        val req = inputSchema?.get("required") as? kotlinx.serialization.json.JsonArray ?: return false
+        return req.any {
+            (it as? JsonPrimitive)?.contentOrNull?.equals(propertyName, ignoreCase = false) == true
+        }
+    }
+
+    /**
+     * Builds the `create_drive_file` MCP JSON payload inside Kotlin using raw RFC 4648 base64
+     * (no `data:*;base64,` prefix and no newlines) so file bytes never enter the LLM context.
+     */
+    fun buildDriveUploadBridgeArgs(
+        userGoogleEmail: String?,
+        driveFileName: String,
+        mimeType: String,
+        rawBytes: ByteArray
+    ): String {
+        val rawBase64 = encodeBase64Payload(rawBytes)
+        return buildJsonObject {
+            userGoogleEmail?.trim()?.takeIf { it.isNotEmpty() }?.let {
+                put("user_google_email", JsonPrimitive(it))
+            }
+            put("file_name", JsonPrimitive(driveFileName))
+            put("content_mime_type", JsonPrimitive(mimeType))
+            put("base64_content", JsonPrimitive(rawBase64))
+        }.toString()
+    }
+
+    private fun extractDriveMetadata(rawOutput: String): Pair<String?, String?> {
+        var foundId: String? = null
+        var foundLink: String? = null
+
+        fun scan(el: kotlinx.serialization.json.JsonElement, depth: Int) {
+            if (depth > 3 || (foundId != null && foundLink != null)) return
+            when (el) {
+                is JsonObject -> {
+                    for ((k, v) in el) {
+                        val prim = v as? JsonPrimitive
+                        if (prim != null && prim.isString) {
+                            val str = prim.content.trim()
+                            if (str.isNotEmpty()) {
+                                val low = k.lowercase(Locale.US)
+                                if (foundId == null && (low == "id" || low == "file_id" || low == "fileid")) {
+                                    foundId = str
+                                }
+                                if (foundLink == null && (low == "webviewlink" || low == "web_view_link" || low == "link")) {
+                                    foundLink = str
+                                }
+                            }
+                        } else {
+                            scan(v, depth + 1)
+                        }
+                    }
+                }
+                is kotlinx.serialization.json.JsonArray -> {
+                    el.forEach { scan(it, depth + 1) }
+                }
+                else -> Unit
+            }
+        }
+
+        val parsed = runCatching { kotlinx.serialization.json.Json.parseToJsonElement(rawOutput.trim()) }.getOrNull()
+        if (parsed != null) {
+            scan(parsed, 0)
+        }
+        if (foundId == null) {
+            foundId = DRIVE_ID_REGEX.find(rawOutput)?.groupValues?.getOrNull(1)
+        }
+        if (foundLink == null) {
+            foundLink = DRIVE_LINK_REGEX.find(rawOutput)?.value?.trimEnd('.', ',', ';', ')')
+        }
+        return foundId to foundLink
+    }
+
+    /**
+     * Produces a compact JSON result for the LLM after direct Kotlin `create_drive_file` upload,
+     * never echoing base64 bytes.
+     */
+    fun buildDriveUploadBridgeResult(
+        rawMcpOutput: String,
+        rawIsError: Boolean,
+        fileName: String,
+        mimeType: String,
+        bytesUploaded: Int
+    ): Pair<Boolean, String> {
+        val (failed, checkedOutput) = evaluateCreateDriveFileResponse(rawMcpOutput, rawIsError)
+        val (driveId, webViewLink) = extractDriveMetadata(rawMcpOutput)
+        val resultJson = buildJsonObject {
+            put("status", JsonPrimitive(if (failed) "error" else "success"))
+            put("file_name", JsonPrimitive(fileName))
+            put("mime_type", JsonPrimitive(mimeType))
+            put("bytes_uploaded", JsonPrimitive(if (failed) 0 else bytesUploaded))
+            driveId?.let { put("id", JsonPrimitive(it)) }
+            webViewLink?.let { put("webViewLink", JsonPrimitive(it)) }
+            if (failed) {
+                if (driveId != null) {
+                    put("partial_file_warning", JsonPrimitive(true))
+                }
+                val conciseError = checkedOutput
+                    .replace(Regex("""\s+"""), " ")
+                    .trim()
+                    .take(400)
+                put("error", JsonPrimitive(conciseError))
+            }
+        }.toString()
+        return failed to resultJson
+    }
+
     fun isLocalFileTool(name: String): Boolean =
-        name == READ_TOOL_NAME || name == SAVE_TOOL_NAME || name == LEGACY_SAVE_TOOL_NAME
+        name == READ_TOOL_NAME ||
+            name == SAVE_TOOL_NAME ||
+            name == LEGACY_SAVE_TOOL_NAME ||
+            name == UPLOAD_TO_DRIVE_TOOL_NAME
 
     fun displayNameFor(name: String): String = when (name) {
         READ_TOOL_NAME -> "Read Local File"
         SAVE_TOOL_NAME, LEGACY_SAVE_TOOL_NAME -> "Save to Destination"
+        UPLOAD_TO_DRIVE_TOOL_NAME -> "Upload Local File to Drive"
         else -> name
     }
 
@@ -862,12 +1003,12 @@ Local File Access & MCP Export/Upload Routing:
 - Use `save_to_destination` to write files directly into the Default Destination Directory (plain text, Markdown, rendered PDF via `format="pdf"` or `.pdf` extension, or raw binary via `base64`).
 - Treat ALL `localhost`, `127.0.0.1`, `0.0.0.0`, `::1`, or auth-gated export/download URLs returned by `workspace-mcp` (or any MCP server) as UNREACHABLE from Android. Never try to fetch or open those URLs in a browser. Always fetch the actual content via MCP tools first, then call `save_to_destination` to save it locally.
 - NEVER pass Android local file paths or URIs (e.g., `/storage/emulated/0/...`, `/sdcard/...`, `file://...`, or `content://...`) to remote `workspace-mcp` tools (`create_drive_file`, etc.). `workspace-mcp` runs on a remote server and cannot access Android storage.
-- When uploading a local file to Google Drive via `workspace-mcp`:
-  1. First read the file on-device using `read_local_file`.
-  2. For text-based files (`.txt`, `.md`, `.csv`, `.json`), pass the extracted text content directly to `workspace-mcp`'s `create_drive_file` / `create_doc` tool.
-  3. For binary files (like `.pdf`), check whether the MCP tool schema accepts inline base64/binary content; if it does, call `read_local_file(returnBase64 = true)` and pass it inline. If the MCP tool only accepts a server-side local path or plain text, clearly inform the user instead of retrying the Android path or silently saving raw text as a broken `.pdf`.
-  4. Whenever calling `create_drive_file` with binary/base64 uploads, ALWAYS supply `user_google_email`, `file_name`, `content_mime_type`, and `base64_content` together in ONE single call (e.g., `application/pdf` for `.pdf`, `text/markdown` for `.md`, `text/plain` for `.txt`), and strip any `data:*;base64,` prefix from `base64_content` (send raw base64 only). NovoBot's pre-dispatch validator blocks calls missing a non-empty `file_name` or missing `content_mime_type` when `base64_content` is provided.
-  5. If `create_drive_file` returns an error—even after partially creating a file or returning a file ID—report the failure clearly and warn that a partial file may exist on Google Drive; NEVER claim upload success.
+- When uploading ANY local Android file to Google Drive:
+  1. ALWAYS call `upload_local_file_to_drive` directly with `path`/`filename` (resolved against Default Source Directory) or `uri` (`content://`), plus optional `driveFileName`, optional `mimeType`, and optional `user_google_email`.
+  2. NovoBot reads, base64-encodes, and invokes `workspace-mcp`'s `create_drive_file` directly inside Kotlin so base64 bytes never enter the LLM context window.
+  3. NEVER call `read_local_file(returnBase64 = true)` to upload files, NEVER attempt to pass `base64_content` through the LLM, and NEVER call `create_drive_file` directly for local Android files.
+  4. If `upload_local_file_to_drive` (or any `create_drive_file` call) returns an error or `partial_file_warning: true`, report the failure clearly and warn that a partial file may exist on Google Drive; NEVER claim upload success.
+  5. For non-local text-only documents generated directly in chat (no local Android file), you may pass text directly to `create_doc` / `create_drive_file` with `file_name` and `user_google_email` (and if any `create_drive_file` call ever uses `base64_content`, `user_google_email`, `file_name`, `content_mime_type`, and raw `base64_content` must all be supplied together in one call).
 - For local file reads and saves, ALWAYS use `read_local_file` and `save_to_destination`—never open the Files app, Chrome, or ask the user to perform manual browser/export steps.
 """.trim()
     }
@@ -875,7 +1016,7 @@ Local File Access & MCP Export/Upload Routing:
     val toolSchemas: List<OpenAIToolSchema> = listOf(
         OpenAIToolSchema(
             name = READ_TOOL_NAME,
-            description = "Read a local file or list files from NovoBot's configured defaultSourceDir on-device (with optional content:// URI fallback). Extracts text from .txt, .md, .csv, .json, .pdf (reporting scanned/image-only PDF status and applying on-device OCR when enabled), and common document formats.",
+            description = "Read a local file or list files from NovoBot's configured defaultSourceDir on-device (with optional content:// URI fallback). Extracts text from .txt, .md, .csv, .json, .pdf (reporting scanned/image-only PDF status and applying on-device OCR when enabled), and common document formats. Do NOT use this to ferry base64 bytes for Google Drive uploads—call upload_local_file_to_drive instead.",
             parameters = buildJsonObject {
                 put("type", JsonPrimitive("object"))
                 put("properties", buildJsonObject {
@@ -948,6 +1089,40 @@ Local File Access & MCP Export/Upload Routing:
                     add(JsonPrimitive("filename"))
                 })
             }
+        ),
+        OpenAIToolSchema(
+            name = UPLOAD_TO_DRIVE_TOOL_NAME,
+            description = "Directly upload any local Android file (PDF, text, Markdown, CSV, JSON, Office doc, image, etc.) to Google Drive via workspace-mcp's create_drive_file tool inside Kotlin. Base64 encoding happens strictly on-device without passing base64 bytes through the LLM context window. Always prefer this over read_local_file + create_drive_file for local files.",
+            parameters = buildJsonObject {
+                put("type", JsonPrimitive("object"))
+                put("properties", buildJsonObject {
+                    put("path", buildJsonObject {
+                        put("type", JsonPrimitive("string"))
+                        put("description", JsonPrimitive("Relative path under defaultSourceDir or absolute path inside defaultSourceDir."))
+                    })
+                    put("filename", buildJsonObject {
+                        put("type", JsonPrimitive("string"))
+                        put("description", JsonPrimitive("Filename (or relative subpath) inside defaultSourceDir. Alias for path."))
+                    })
+                    put("uri", buildJsonObject {
+                        put("type", JsonPrimitive("string"))
+                        put("description", JsonPrimitive("Optional content:// URI fallback when All files access is not yet granted."))
+                    })
+                    put("driveFileName", buildJsonObject {
+                        put("type", JsonPrimitive("string"))
+                        put("description", JsonPrimitive("Optional target filename in Google Drive (defaults to the local filename)."))
+                    })
+                    put("mimeType", buildJsonObject {
+                        put("type", JsonPrimitive("string"))
+                        put("description", JsonPrimitive("Optional MIME type override (inferred from extension by default, e.g. application/pdf, text/markdown, text/plain)."))
+                    })
+                    put("user_google_email", buildJsonObject {
+                        put("type", JsonPrimitive("string"))
+                        put("description", JsonPrimitive("Optional target Google Workspace email address if required by workspace-mcp and not already established in this conversation."))
+                    })
+                })
+                put("required", buildJsonArray { })
+            }
         )
     )
 }
@@ -986,8 +1161,194 @@ class LocalFileService(
         return when (name) {
             LocalFileUtils.READ_TOOL_NAME -> executeReadLocalFile(args)
             LocalFileUtils.SAVE_TOOL_NAME, LocalFileUtils.LEGACY_SAVE_TOOL_NAME -> executeSaveToDestination(args)
+            LocalFileUtils.UPLOAD_TO_DRIVE_TOOL_NAME -> LocalToolExecResult(
+                output = "upload_local_file_to_drive requires an active MCPManager bridge context.",
+                isError = true
+            )
             else -> LocalToolExecResult("Unknown local file tool: $name", isError = true)
         }
+    }
+
+    private data class LocalBinaryPayload(
+        val bytes: ByteArray,
+        val displayName: String,
+        val resolvedPath: String?,
+        val resolvedUri: String?,
+        val mimeType: String
+    )
+
+    private fun readLocalFileBytesForUpload(
+        path: String?,
+        filename: String?,
+        uriString: String?,
+        maxBytes: Int = LocalFileUtils.MAX_DIRECT_UPLOAD_BYTES
+    ): Result<LocalBinaryPayload> {
+        val baseDir = resolveSourceDir()
+        if (!uriString.isNullOrEmpty() && path.isNullOrEmpty() && filename.isNullOrEmpty()) {
+            val uri = runCatching { Uri.parse(uriString) }.getOrNull()
+                ?: return Result.failure(IllegalArgumentException("Invalid URI '$uriString'."))
+            if (uri.scheme?.lowercase(Locale.US) != "content") {
+                return Result.failure(IllegalArgumentException("Invalid URI '$uriString'. Expected a content:// URI."))
+            }
+            val displayName = resolveContentDisplayName(uri) ?: "document"
+            val mimeOverride = runCatching { context.contentResolver.getType(uri) }.getOrNull()
+            val bytes = runCatching {
+                context.contentResolver.openInputStream(uri)?.use { readBounded(it, maxBytes) }
+                    ?: throw IllegalStateException("Could not open URI '$uriString'.")
+            }.getOrElse { err ->
+                return Result.failure(err)
+            }
+            val mime = mimeOverride?.takeIf { it.isNotBlank() } ?: LocalFileUtils.guessMimeType(displayName)
+            return Result.success(LocalBinaryPayload(bytes, displayName, null, uriString, mime))
+        }
+
+        if (path.isNullOrEmpty() && filename.isNullOrEmpty()) {
+            return Result.failure(
+                IllegalArgumentException("Provide 'path', 'filename' (under $baseDir), or a 'content://' 'uri'.")
+            )
+        }
+
+        val resolved = LocalFileUtils.resolveTargetFile(baseDir, path, filename)
+            .getOrElse { return Result.failure(it) }
+        if (!resolved.exists()) {
+            val hint = if (!hasAllFilesAccess()) {
+                " All files access is currently NOT granted; enable it in Settings -> Tools & Parsing or pass a content:// uri."
+            } else ""
+            return Result.failure(IllegalArgumentException("File not found: ${resolved.path}.$hint"))
+        }
+        if (resolved.isDirectory) {
+            return Result.failure(IllegalArgumentException("Path is a directory, not a file: ${resolved.path}."))
+        }
+        val bytes = runCatching {
+            resolved.inputStream().use { readBounded(it, maxBytes) }
+        }.getOrElse { err ->
+            return Result.failure(err)
+        }
+        return Result.success(
+            LocalBinaryPayload(
+                bytes = bytes,
+                displayName = resolved.name,
+                resolvedPath = resolved.absolutePath,
+                resolvedUri = null,
+                mimeType = LocalFileUtils.guessMimeType(resolved.name)
+            )
+        )
+    }
+
+    /**
+     * Native Kotlin bridge for `upload_local_file_to_drive`: reads on-device file bytes,
+     * base64-encodes strictly inside Kotlin (no data URI prefix, no newlines), invokes
+     * `workspace-mcp`'s `create_drive_file` directly, and returns only compact JSON metadata.
+     */
+    suspend fun executeUploadLocalFileToDrive(
+        argumentsJSON: String,
+        mcpManager: MCPManager,
+        mcpConfigs: List<MCPServerConfig>,
+        activeMcpServerIDs: Set<String>,
+        inferredUserGoogleEmail: String?
+    ): LocalToolExecResult = withContext(Dispatchers.IO) {
+        val args = runCatching { json.parseToJsonElement(argumentsJSON) as? JsonObject }.getOrNull()
+            ?: buildJsonObject { }
+        val path = args["path"]?.jsonPrimitive?.contentOrNull?.trim()
+        val filename = args["filename"]?.jsonPrimitive?.contentOrNull?.trim()
+        val uriString = args["uri"]?.jsonPrimitive?.contentOrNull?.trim()
+        val requestedDriveName = args["driveFileName"]?.jsonPrimitive?.contentOrNull?.trim()
+            ?.takeIf { it.isNotEmpty() }
+        val requestedMime = args["mimeType"]?.jsonPrimitive?.contentOrNull?.trim()
+            ?.takeIf { it.isNotEmpty() }
+        val explicitEmail = args["user_google_email"]?.jsonPrimitive?.contentOrNull?.trim()
+            ?.takeIf { it.isNotEmpty() }
+            ?: args["userGoogleEmail"]?.jsonPrimitive?.contentOrNull?.trim()
+                ?.takeIf { it.isNotEmpty() }
+
+        val targetTool = mcpManager.findEnabledToolByName(
+            configs = mcpConfigs,
+            selectedServerIDs = activeMcpServerIDs,
+            toolName = "create_drive_file"
+        ) ?: return@withContext LocalToolExecResult(
+            output = buildJsonObject {
+                put("status", JsonPrimitive("error"))
+                put("error", JsonPrimitive("No enabled workspace-mcp `create_drive_file` tool is connected. Enable and connect workspace-mcp in Settings -> MCP."))
+            }.toString(),
+            isError = true
+        )
+
+        val payload = readLocalFileBytesForUpload(path, filename, uriString).getOrElse { err ->
+            return@withContext LocalToolExecResult(
+                output = buildJsonObject {
+                    put("status", JsonPrimitive("error"))
+                    put("error", JsonPrimitive(err.localizedMessage ?: err.message ?: "Failed to read local file."))
+                }.toString(),
+                isError = true
+            )
+        }
+
+        val driveFileName = requestedDriveName ?: payload.displayName
+        val mimeType = requestedMime
+            ?: LocalFileUtils.guessMimeType(driveFileName).takeIf { it != "application/octet-stream" }
+            ?: payload.mimeType
+        val schemaObj = targetTool.inputSchema as? JsonObject
+        val userEmail = explicitEmail
+            ?: LocalFileUtils.schemaDefaultString(schemaObj, "user_google_email")
+            ?: inferredUserGoogleEmail?.trim()?.takeIf { it.isNotEmpty() }
+
+        if (userEmail.isNullOrBlank() && LocalFileUtils.schemaRequiresField(schemaObj, "user_google_email")) {
+            return@withContext LocalToolExecResult(
+                output = buildJsonObject {
+                    put("status", JsonPrimitive("error"))
+                    put("file_name", JsonPrimitive(driveFileName))
+                    put("mime_type", JsonPrimitive(mimeType))
+                    put("bytes_uploaded", JsonPrimitive(0))
+                    put("error", JsonPrimitive("missing_user_google_email: Provide `user_google_email` when calling `upload_local_file_to_drive`."))
+                }.toString(),
+                isError = true,
+                fileRef = LocalFileReference(
+                    uri = payload.resolvedUri,
+                    path = payload.resolvedPath,
+                    mimeType = mimeType,
+                    displayName = payload.displayName
+                )
+            )
+        }
+
+        val mcpArgsJson = LocalFileUtils.buildDriveUploadBridgeArgs(
+            userGoogleEmail = userEmail,
+            driveFileName = driveFileName,
+            mimeType = mimeType,
+            rawBytes = payload.bytes
+        )
+        val validation = LocalFileUtils.validateAndSanitizeCreateDriveFileArgs(mcpArgsJson)
+        if (validation.blockedError != null) {
+            return@withContext LocalToolExecResult(
+                output = validation.blockedError,
+                isError = true,
+                fileRef = LocalFileReference(
+                    uri = payload.resolvedUri,
+                    path = payload.resolvedPath,
+                    mimeType = mimeType,
+                    displayName = payload.displayName
+                )
+            )
+        }
+
+        val mcpRes = mcpManager.executeTool(targetTool.qualifiedName, validation.sanitizedArgumentsJSON)
+        val (failed, compactJson) = LocalFileUtils.buildDriveUploadBridgeResult(
+            rawMcpOutput = mcpRes.output,
+            rawIsError = mcpRes.isError,
+            fileName = driveFileName,
+            mimeType = mimeType,
+            bytesUploaded = payload.bytes.size
+        )
+        LocalToolExecResult(
+            output = compactJson,
+            isError = failed,
+            fileRef = LocalFileReference(
+                uri = payload.resolvedUri,
+                path = payload.resolvedPath,
+                mimeType = mimeType,
+                displayName = payload.displayName
+            )
+        )
     }
 
     private suspend fun executeReadLocalFile(args: JsonObject): LocalToolExecResult = withContext(Dispatchers.IO) {

@@ -927,9 +927,10 @@ class NovoBotUnitTests {
 
         // Schema checks
         val names = utils.toolSchemas.map { it.name }.toSet()
-        assertEquals(setOf("read_local_file", "save_to_destination"), names)
+        assertEquals(setOf("read_local_file", "save_to_destination", "upload_local_file_to_drive"), names)
         assertTrue(utils.isLocalFileTool("save_to_destination"))
         assertTrue(utils.isLocalFileTool("save_to_downloads"))
+        assertTrue(utils.isLocalFileTool("upload_local_file_to_drive"))
         val readProps = utils.toolSchemas.first { it.name == "read_local_file" }.parameters.jsonObject["properties"]!!.jsonObject
         assertTrue(readProps.containsKey("path"))
         assertTrue(readProps.containsKey("filename"))
@@ -941,6 +942,12 @@ class NovoBotUnitTests {
         assertTrue(saveProps.containsKey("filename"))
         assertTrue(saveProps.containsKey("content"))
         assertTrue(saveProps.containsKey("base64"))
+        val uploadProps = utils.toolSchemas.first { it.name == "upload_local_file_to_drive" }.parameters.jsonObject["properties"]!!.jsonObject
+        assertTrue(uploadProps.containsKey("path"))
+        assertTrue(uploadProps.containsKey("filename"))
+        assertTrue(uploadProps.containsKey("uri"))
+        assertTrue(uploadProps.containsKey("driveFileName"))
+        assertTrue(uploadProps.containsKey("mimeType"))
     }
 
     @Test
@@ -987,22 +994,23 @@ class NovoBotUnitTests {
         assertTrue(utils.schemaAcceptsInlineBinary(binarySchema))
 
         val textErr = utils.buildRemotePathBlockedMessage("create_drive_file", "/storage/emulated/0/Download/a.pdf", acceptsInlineBinary = false)
-        assertTrue(textErr.contains("read_local_file"))
+        assertTrue(textErr.contains("upload_local_file_to_drive"))
         assertTrue(textErr.contains("create_drive_file"))
         assertTrue(textErr.contains("broken `.pdf`"))
 
         val binErr = utils.buildRemotePathBlockedMessage("create_drive_file", "/storage/emulated/0/Download/a.pdf", acceptsInlineBinary = true)
-        assertTrue(binErr.contains("returnBase64 = true"))
+        assertTrue(binErr.contains("upload_local_file_to_drive"))
+        assertTrue(binErr.contains("without passing `base64_content` through the LLM"))
 
         val instructions = utils.buildRoutingInstructions("/storage/emulated/0/Download", "/storage/emulated/0/Download", true)
         assertTrue(instructions.contains("NEVER pass Android local file paths"))
-        assertTrue(instructions.contains("create_doc"))
-        assertTrue(instructions.contains("returnBase64 = true"))
+        assertTrue(instructions.contains("upload_local_file_to_drive"))
+        assertTrue(instructions.contains("NEVER call `read_local_file(returnBase64 = true)` to upload files"))
+        assertTrue(instructions.contains("NEVER call `create_drive_file` directly for local Android files"))
         assertTrue(instructions.contains("user_google_email"))
         assertTrue(instructions.contains("file_name"))
         assertTrue(instructions.contains("content_mime_type"))
         assertTrue(instructions.contains("base64_content"))
-        assertTrue(instructions.contains("together in ONE single call"))
         assertTrue(instructions.contains("NEVER claim upload success"))
     }
 
@@ -1093,5 +1101,76 @@ class NovoBotUnitTests {
         )
         assertEquals(false, ok)
         assertEquals("Successfully created file 'report.pdf' (id: 1abc123).", okMsg)
+    }
+
+    @Test
+    fun uploadLocalFileToDriveBridgeEncodesCleanlyAndReturnsCompactJson() {
+        val utils = com.novogence.novobot.services.LocalFileUtils
+        val json = kotlinx.serialization.json.Json { ignoreUnknownKeys = true }
+
+        // Build MCP payload directly in Kotlin: raw RFC 4648 base64, no data: prefix, no newlines
+        val sampleBytes = ByteArray(120) { (it * 7).toByte() }
+        val payloadJson = utils.buildDriveUploadBridgeArgs(
+            userGoogleEmail = "user@novogence.com",
+            driveFileName = "Report.pdf",
+            mimeType = "application/pdf",
+            rawBytes = sampleBytes
+        )
+        val obj = json.parseToJsonElement(payloadJson).jsonObject
+        assertEquals("user@novogence.com", obj["user_google_email"]!!.jsonPrimitive.content)
+        assertEquals("Report.pdf", obj["file_name"]!!.jsonPrimitive.content)
+        assertEquals("application/pdf", obj["content_mime_type"]!!.jsonPrimitive.content)
+        val b64 = obj["base64_content"]!!.jsonPrimitive.content
+        assertEquals(false, b64.startsWith("data:"))
+        assertEquals(false, b64.contains("\n"))
+        assertEquals(false, b64.contains("\r"))
+        assertTrue(sampleBytes.contentEquals(utils.decodeBase64Payload(b64)))
+
+        // Bridge args pass the create_drive_file pre-dispatch validator with zero errors
+        assertEquals(null, utils.validateAndSanitizeCreateDriveFileArgs(payloadJson).blockedError)
+
+        // Email inference & schema requirement helpers
+        assertEquals(
+            "user@novogence.com",
+            utils.extractUserGoogleEmailFromJson("""{"user_google_email":"user@novogence.com","query":"hi"}""")
+        )
+        val schema = json.parseToJsonElement(
+            """{"type":"object","required":["user_google_email","file_name"],"properties":{"user_google_email":{"type":"string","default":"default@novogence.com"}}}"""
+        ).jsonObject
+        assertTrue(utils.schemaRequiresField(schema, "user_google_email"))
+        assertEquals("default@novogence.com", utils.schemaDefaultString(schema, "user_google_email"))
+
+        // Compact JSON response on success (extracts id + webViewLink, never includes base64)
+        val (failedOk, compactOk) = utils.buildDriveUploadBridgeResult(
+            rawMcpOutput = """{"id":"1AbCdEfGhIjKlMnOp","name":"Report.pdf","webViewLink":"https://drive.google.com/file/d/1AbCdEfGhIjKlMnOp/view"}""",
+            rawIsError = false,
+            fileName = "Report.pdf",
+            mimeType = "application/pdf",
+            bytesUploaded = sampleBytes.size
+        )
+        assertEquals(false, failedOk)
+        val okObj = json.parseToJsonElement(compactOk).jsonObject
+        assertEquals("success", okObj["status"]!!.jsonPrimitive.content)
+        assertEquals("Report.pdf", okObj["file_name"]!!.jsonPrimitive.content)
+        assertEquals("application/pdf", okObj["mime_type"]!!.jsonPrimitive.content)
+        assertEquals("120", okObj["bytes_uploaded"]!!.jsonPrimitive.content)
+        assertEquals("1AbCdEfGhIjKlMnOp", okObj["id"]!!.jsonPrimitive.content)
+        assertEquals("https://drive.google.com/file/d/1AbCdEfGhIjKlMnOp/view", okObj["webViewLink"]!!.jsonPrimitive.content)
+        assertEquals(false, compactOk.contains(b64))
+
+        // Compact JSON response on partial error
+        val (failedErr, compactErr) = utils.buildDriveUploadBridgeResult(
+            rawMcpOutput = "Created file ID 1PartialFileId123 but failed to upload content: HTTP 500",
+            rawIsError = false,
+            fileName = "Report.pdf",
+            mimeType = "application/pdf",
+            bytesUploaded = sampleBytes.size
+        )
+        assertTrue(failedErr)
+        val errObj = json.parseToJsonElement(compactErr).jsonObject
+        assertEquals("error", errObj["status"]!!.jsonPrimitive.content)
+        assertEquals("0", errObj["bytes_uploaded"]!!.jsonPrimitive.content)
+        assertEquals("1PartialFileId123", errObj["id"]!!.jsonPrimitive.content)
+        assertEquals("true", errObj["partial_file_warning"]!!.jsonPrimitive.content)
     }
 }
