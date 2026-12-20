@@ -1,0 +1,19 @@
+Creative Commons Attribution 4.0 International (CC BY 4.0)
+
+NovoRing for Android includes BLE transport logic, GATT framing helpers, and ring
+UUID definitions adapted from PulseLoop Android:
+  https://github.com/foureight84/PulseLoopAndroid
+which is ported from PulseLoop iOS by Saksham Bhutani:
+  https://github.com/saksham2001/PulseLoopiOS
+
+Modifications made for NovoRing:
+- Removed all health/vitals, database, networking, AI coach, MQTT, Strava, workout,
+  Health Connect, barcode, and widget components.
+- Added Colmi 0xA1 raw accelerometer streaming/decoding, Jring 0x07 shutter event
+  handling, and Generic BLE raw accelerometer driver support.
+- Added API 33+ BLE characteristic/descriptor compatibility overloads.
+- Added signal processing, gesture recognition, phone action execution (Accessibility,
+  Media, App Launch/Close), foreground service, and Jetpack Compose UI.
+
+Full license text:
+  https://creativecommons.org/licenses/by/4.0/legalcode

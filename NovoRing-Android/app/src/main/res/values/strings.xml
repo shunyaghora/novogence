@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">NovoRing</string>
+    <string name="accessibility_service_label">NovoRing Gesture Control</string>
+    <string name="accessibility_service_description">Lets your smart ring perform touch and navigation gestures (scroll, tap, back, home, recents, open/close apps) when you trigger a configured finger movement. NovoRing does not read screen contents and makes no network connections.</string>
+</resources>
