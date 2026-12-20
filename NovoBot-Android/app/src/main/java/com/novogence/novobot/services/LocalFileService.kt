@@ -1,0 +1,1225 @@
+package com.novogence.novobot.services
+
+import android.content.ContentValues
+import android.content.Context
+import android.content.Intent
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.Typeface
+import android.graphics.pdf.PdfDocument
+import android.net.Uri
+import android.os.Build
+import android.os.Environment
+import android.provider.MediaStore
+import android.provider.OpenableColumns
+import android.provider.Settings
+import androidx.core.content.FileProvider
+import com.novogence.novobot.data.models.AppConfig
+import com.novogence.novobot.services.parsers.OfficeDocumentParser
+import com.novogence.novobot.services.parsers.PDFParser
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.jsonPrimitive
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.InputStream
+import java.net.URI
+import java.nio.ByteBuffer
+import java.nio.charset.CodingErrorAction
+import java.text.SimpleDateFormat
+import java.util.Base64
+import java.util.Date
+import java.util.Locale
+
+data class LocalFileReference(
+    val uri: String? = null,
+    val path: String? = null,
+    val mimeType: String? = null,
+    val displayName: String? = null
+)
+
+data class LocalToolExecResult(
+    val output: String,
+    val isError: Boolean,
+    val fileRef: LocalFileReference? = null
+)
+
+data class LocalDirEntry(
+    val name: String,
+    val relativePath: String,
+    val isDirectory: Boolean,
+    val sizeBytes: Long,
+    val lastModifiedEpochMs: Long,
+    val extension: String
+)
+
+data class DirectoryListing(
+    val directoryPath: String,
+    val entries: List<LocalDirEntry>,
+    val truncated: Boolean
+)
+
+data class PdfReadResult(
+    val text: String,
+    val pageCount: Int,
+    val rawTextLength: Int = text.length,
+    val scannedPageCount: Int = if (pageCount > 0 && rawTextLength < 25) pageCount else 0,
+    val ocrApplied: Boolean = false
+)
+
+data class ExtractedFileContent(
+    val text: String,
+    val mimeType: String,
+    val pageCount: Int? = null,
+    val isScannedOrImageOnly: Boolean = false,
+    val pdfStatus: String? = null,
+    val truncated: Boolean = false,
+    val originalCharCount: Int = text.length,
+    val supportedText: Boolean = true
+)
+
+enum class PdfLineStyle {
+    H1, H2, H3, BODY, BULLET, CODE, RULE, BLANK
+}
+
+data class PdfStyledLine(
+    val style: PdfLineStyle,
+    val text: String
+)
+
+/**
+ * Pure-JVM helpers for local path resolution, directory listing, text/PDF content
+ * normalization, Markdown-to-PDF line layout, and loopback URL checks.
+ */
+object LocalFileUtils {
+    const val READ_TOOL_NAME = "read_local_file"
+    const val SAVE_TOOL_NAME = "save_to_downloads"
+    const val DEFAULT_SOURCE_DIR = AppConfig.DEFAULT_SOURCE_DIR
+    const val DEFAULT_MAX_CHARS = 50_000
+    const val MIN_MAX_CHARS = 500
+    const val MAX_ALLOWED_CHARS = 200_000
+    const val MAX_READ_BYTES = 25 * 1024 * 1024
+    const val MAX_BASE64_BYTES = 5 * 1024 * 1024
+    const val MAX_DIR_ENTRIES = 200
+
+    private val PLAIN_TEXT_EXTENSIONS = setOf(
+        "txt", "md", "markdown", "json", "xml", "yaml", "yml",
+        "log", "ini", "cfg", "conf", "sql", "sh", "kt", "java", "py", "js", "ts"
+    )
+
+    private val LOOPBACK_HOSTS = setOf("localhost", "127.0.0.1", "0.0.0.0", "::1", "[::1]")
+
+    fun isLocalFileTool(name: String): Boolean =
+        name == READ_TOOL_NAME || name == SAVE_TOOL_NAME
+
+    fun displayNameFor(name: String): String = when (name) {
+        READ_TOOL_NAME -> "Read Local File"
+        SAVE_TOOL_NAME -> "Save to Downloads"
+        else -> name
+    }
+
+    fun normalizeSourceDir(raw: String?, fallback: String = DEFAULT_SOURCE_DIR): String {
+        val candidate = raw?.trim().orEmpty()
+        if (candidate.isEmpty()) return fallback
+        return if (candidate == "/") "/" else candidate.trimEnd('/')
+    }
+
+    /**
+     * Resolves a relative filename/subpath or direct absolute path inside [baseDir].
+     * Rejects path traversal (`..`) and absolute paths outside [baseDir] to keep reads
+     * strictly bounded to the user-configured source directory.
+     */
+    fun resolveTargetFile(baseDir: String, path: String?, filename: String?): Result<File> {
+        val baseCanonical = runCatching {
+            File(normalizeSourceDir(baseDir)).canonicalFile
+        }.getOrElse { err ->
+            return Result.failure(IllegalArgumentException("Invalid default source directory: ${err.message}"))
+        }
+
+        val rawCandidate = path?.trim()?.takeIf { it.isNotEmpty() }
+            ?: filename?.trim()?.takeIf { it.isNotEmpty() }
+            ?: return Result.success(baseCanonical)
+
+        val candidateFile = File(rawCandidate)
+        val targetCanonical = runCatching {
+            if (candidateFile.isAbsolute) candidateFile.canonicalFile
+            else File(baseCanonical, rawCandidate).canonicalFile
+        }.getOrElse { err ->
+            return Result.failure(IllegalArgumentException("Invalid path '$rawCandidate': ${err.message}"))
+        }
+
+        val basePrefix = if (baseCanonical.path.endsWith(File.separator)) {
+            baseCanonical.path
+        } else {
+            baseCanonical.path + File.separator
+        }
+        val inside = targetCanonical.path == baseCanonical.path || targetCanonical.path.startsWith(basePrefix)
+        if (!inside) {
+            return Result.failure(
+                SecurityException(
+                    "Path '$rawCandidate' is outside defaultSourceDir (${baseCanonical.path}). " +
+                        "Move the file into that directory or update Default Source Directory in Settings -> Tools & Parsing."
+                )
+            )
+        }
+        return Result.success(targetCanonical)
+    }
+
+    fun sanitizeSubfolder(raw: String?): String? {
+        val trimmed = raw?.trim()?.replace('\\', '/')?.trim('/') ?: return null
+        if (trimmed.isEmpty()) return null
+        val segments = trimmed.split('/')
+            .map { seg -> seg.trim() }
+            .filter { it.isNotEmpty() && it != "." }
+        if (segments.isEmpty()) return null
+        if (segments.any { it == ".." }) {
+            throw SecurityException("Subfolder cannot contain '..' path traversal segments.")
+        }
+        val cleaned = segments.map { seg ->
+            seg.replace(Regex("""[<>:"|?*\x00-\x1F]"""), "_").trim().trimEnd('.')
+        }.filter { it.isNotEmpty() }
+        return cleaned.takeIf { it.isNotEmpty() }?.joinToString("/")
+    }
+
+    fun sanitizeDownloadFilename(raw: String, format: String = "auto"): String {
+        val base = raw.trim()
+            .replace('\\', '/')
+            .substringAfterLast('/')
+            .replace(Regex("""[<>:"|?*\x00-\x1F]"""), "_")
+            .trim()
+            .trimEnd('.')
+        val nonEmpty = base.ifEmpty { "novobot_output" }
+        val fmt = format.trim().lowercase(Locale.US)
+        val hasExt = nonEmpty.contains('.') && nonEmpty.substringAfterLast('.').isNotEmpty()
+        return when {
+            fmt == "pdf" && !nonEmpty.lowercase(Locale.US).endsWith(".pdf") -> "$nonEmpty.pdf"
+            (fmt == "markdown" || fmt == "md") && !hasExt -> "$nonEmpty.md"
+            (fmt == "text" || fmt == "txt") && !hasExt -> "$nonEmpty.txt"
+            else -> nonEmpty
+        }
+    }
+
+    fun listDirectory(
+        dir: File,
+        baseDir: File? = null,
+        maxEntries: Int = MAX_DIR_ENTRIES
+    ): Result<DirectoryListing> {
+        if (!dir.exists()) {
+            return Result.failure(IllegalArgumentException("Directory does not exist: ${dir.path}"))
+        }
+        if (!dir.isDirectory) {
+            return Result.failure(IllegalArgumentException("Path is not a directory: ${dir.path}"))
+        }
+        val children = dir.listFiles()
+            ?: return Result.failure(
+                SecurityException(
+                    "Unable to list directory '${dir.path}'. Ensure All files access is granted in Settings -> Tools & Parsing."
+                )
+            )
+        val baseCanonical = (baseDir ?: dir).canonicalFile
+        val sorted = children.sortedWith(
+            compareBy<File> { !it.isDirectory }.thenBy { it.name.lowercase(Locale.US) }
+        )
+        val limit = maxEntries.coerceIn(1, 1000)
+        val truncated = sorted.size > limit
+        val entries = sorted.take(limit).map { f ->
+            val rel = runCatching {
+                f.canonicalFile.relativeTo(baseCanonical).path.replace(File.separatorChar, '/')
+            }.getOrDefault(f.name)
+            LocalDirEntry(
+                name = f.name,
+                relativePath = rel.ifEmpty { f.name },
+                isDirectory = f.isDirectory,
+                sizeBytes = if (f.isFile) f.length() else 0L,
+                lastModifiedEpochMs = f.lastModified(),
+                extension = if (f.isFile) f.name.substringAfterLast('.', "").lowercase(Locale.US) else ""
+            )
+        }
+        return Result.success(
+            DirectoryListing(
+                directoryPath = dir.canonicalPath,
+                entries = entries,
+                truncated = truncated
+            )
+        )
+    }
+
+    fun formatDirectoryListing(listing: DirectoryListing): String {
+        val dateFmt = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US)
+        val lines = mutableListOf(
+            "Directory: ${listing.directoryPath}",
+            "Entries: ${listing.entries.size}${if (listing.truncated) " (truncated)" else ""}"
+        )
+        if (listing.entries.isEmpty()) {
+            lines.add("(Empty directory)")
+            return lines.joinToString("\n")
+        }
+        lines.add("")
+        for (entry in listing.entries) {
+            val modified = if (entry.lastModifiedEpochMs > 0L) dateFmt.format(Date(entry.lastModifiedEpochMs)) else "unknown"
+            if (entry.isDirectory) {
+                lines.add("[DIR]  ${entry.relativePath}/  (modified $modified)")
+            } else {
+                lines.add("[FILE] ${entry.relativePath}  (${formatBytes(entry.sizeBytes)}, modified $modified)")
+            }
+        }
+        return lines.joinToString("\n")
+    }
+
+    fun formatBytes(bytes: Long): String = when {
+        bytes < 1024L -> "$bytes B"
+        bytes < 1024L * 1024L -> String.format(Locale.US, "%.1f KB", bytes / 1024.0)
+        else -> String.format(Locale.US, "%.1f MB", bytes / (1024.0 * 1024.0))
+    }
+
+    fun decodeText(bytes: ByteArray): String {
+        if (bytes.isEmpty()) return ""
+        val decoded = try {
+            val decoder = Charsets.UTF_8.newDecoder()
+                .onMalformedInput(CodingErrorAction.REPORT)
+                .onUnmappableCharacter(CodingErrorAction.REPORT)
+            decoder.decode(ByteBuffer.wrap(bytes)).toString()
+        } catch (_: Exception) {
+            String(bytes, Charsets.ISO_8859_1)
+        }
+        return if (decoded.startsWith('\uFEFF')) decoded.substring(1) else decoded
+    }
+
+    fun looksBinary(bytes: ByteArray): Boolean {
+        val probeLen = minOf(bytes.size, 1024)
+        for (i in 0 until probeLen) {
+            if (bytes[i].toInt() == 0) return true
+        }
+        return false
+    }
+
+    fun extractContent(
+        filename: String,
+        bytes: ByteArray,
+        mimeTypeOverride: String? = null,
+        maxChars: Int = DEFAULT_MAX_CHARS,
+        pdfExtractor: (ByteArray) -> PdfReadResult
+    ): ExtractedFileContent {
+        val ext = filename.substringAfterLast('.', "").lowercase(Locale.US)
+        val mime = mimeTypeOverride?.takeIf { it.isNotBlank() } ?: guessMimeType(filename)
+        val isPdf = ext == "pdf" || mime.equals("application/pdf", ignoreCase = true)
+        val limit = maxChars.coerceIn(MIN_MAX_CHARS, MAX_ALLOWED_CHARS)
+
+        if (isPdf) {
+            val res = pdfExtractor(bytes)
+            val trimmed = res.text.trim()
+            val scanned = res.pageCount > 0 && res.rawTextLength < 25
+            val status = when {
+                res.pageCount == 0 -> "empty_pdf (0 pages)"
+                scanned && trimmed.isEmpty() ->
+                    "scanned_or_image_only (no embedded text across ${res.pageCount} page(s); OCR returned no readable text)"
+                scanned && res.ocrApplied ->
+                    "scanned_or_image_only (${res.scannedPageCount}/${res.pageCount} page(s) lacked embedded text; on-device OCR applied)"
+                res.scannedPageCount > 0 && res.ocrApplied ->
+                    "mixed_text_and_scanned (${res.scannedPageCount}/${res.pageCount} page(s) used on-device OCR)"
+                res.scannedPageCount > 0 ->
+                    "partial_scanned (${res.scannedPageCount}/${res.pageCount} page(s) had little or no embedded text)"
+                else -> "text_pdf (${res.pageCount} page(s) with embedded text)"
+            }
+            val truncated = trimmed.length > limit
+            val finalText = if (truncated) {
+                trimmed.take(limit) + "\n\n[... Truncated at $limit of ${trimmed.length} characters ...]"
+            } else {
+                trimmed
+            }
+            return ExtractedFileContent(
+                text = finalText,
+                mimeType = mime,
+                pageCount = res.pageCount,
+                isScannedOrImageOnly = scanned,
+                pdfStatus = status,
+                truncated = truncated,
+                originalCharCount = trimmed.length,
+                supportedText = trimmed.isNotEmpty()
+            )
+        }
+
+        val extracted = when {
+            ext == "csv" -> OfficeDocumentParser.parseDelimitedText(decodeText(bytes), ',')
+            ext == "tsv" -> OfficeDocumentParser.parseDelimitedText(decodeText(bytes), '\t')
+            ext == "html" || ext == "htm" -> OfficeDocumentParser.stripHTMLToText(decodeText(bytes))
+            ext == "rtf" -> OfficeDocumentParser.parseRTF(decodeText(bytes))
+            ext == "docx" -> OfficeDocumentParser.parseDOCX(ByteArrayInputStream(bytes))
+            ext == "xlsx" -> OfficeDocumentParser.parseXLSX(ByteArrayInputStream(bytes))
+            ext == "pptx" -> OfficeDocumentParser.parsePPTX(ByteArrayInputStream(bytes))
+            ext == "odt" -> OfficeDocumentParser.parseODT(ByteArrayInputStream(bytes))
+            ext in PLAIN_TEXT_EXTENSIONS || mime.startsWith("text/") || mime == "application/json" -> decodeText(bytes)
+            !looksBinary(bytes) -> decodeText(bytes)
+            else -> return ExtractedFileContent(
+                text = "",
+                mimeType = mime,
+                supportedText = false
+            )
+        }
+
+        val originalCount = extracted.length
+        val truncated = originalCount > limit
+        val finalText = if (truncated) {
+            extracted.take(limit) + "\n\n[... Truncated at $limit of $originalCount characters ...]"
+        } else {
+            extracted
+        }
+        return ExtractedFileContent(
+            text = finalText,
+            mimeType = mime,
+            truncated = truncated,
+            originalCharCount = originalCount,
+            supportedText = true
+        )
+    }
+
+    fun decodeBase64Payload(raw: String): ByteArray {
+        val cleaned = if (raw.startsWith("data:", ignoreCase = true) && raw.contains(",")) {
+            raw.substringAfter(",")
+        } else {
+            raw
+        }.trim()
+        return Base64.getMimeDecoder().decode(cleaned)
+    }
+
+    fun encodeBase64Payload(bytes: ByteArray): String =
+        Base64.getEncoder().encodeToString(bytes)
+
+    fun guessMimeType(filename: String): String = when (filename.substringAfterLast('.', "").lowercase(Locale.US)) {
+        "pdf" -> "application/pdf"
+        "txt", "log", "ini", "cfg", "conf" -> "text/plain"
+        "md", "markdown" -> "text/markdown"
+        "csv" -> "text/csv"
+        "tsv" -> "text/tab-separated-values"
+        "json" -> "application/json"
+        "xml" -> "application/xml"
+        "yaml", "yml" -> "application/yaml"
+        "html", "htm" -> "text/html"
+        "rtf" -> "application/rtf"
+        "docx" -> "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        "xlsx" -> "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        "pptx" -> "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+        "odt" -> "application/vnd.oasis.opendocument.text"
+        "png" -> "image/png"
+        "jpg", "jpeg" -> "image/jpeg"
+        "webp" -> "image/webp"
+        else -> "application/octet-stream"
+    }
+
+    /**
+     * Returns true when [url] points at a loopback address (`localhost`, `127.0.0.1`, `0.0.0.0`,
+     * `::1`, or `127.x.x.x`) that is unreachable from the Android device.
+     */
+    fun isLoopbackOrUnreachableUrl(url: String): Boolean {
+        val host = runCatching { URI(url.trim()).host?.lowercase(Locale.US) }.getOrNull() ?: return false
+        return host in LOOPBACK_HOSTS || host.startsWith("127.") || host.endsWith(".localhost")
+    }
+
+    fun stripInlineMarkdown(raw: String): String = raw
+        .replace(Regex("""\*\*(.+?)\*\*"""), "$1")
+        .replace(Regex("""__(.+?)__"""), "$1")
+        .replace(Regex("""(?<!\*)\*(?!\*)(.+?)(?<!\*)\*(?!\*)"""), "$1")
+        .replace(Regex("""`([^`]+)`"""), "$1")
+        .replace(Regex("""\[([^\]]+)]\(([^)]+)\)"""), "$1 ($2)")
+
+    fun wrapLine(text: String, maxChars: Int): List<String> {
+        val limit = maxChars.coerceAtLeast(16)
+        if (text.length <= limit) return listOf(text)
+        val out = mutableListOf<String>()
+        var remaining = text
+        while (remaining.length > limit) {
+            val splitAt = remaining.lastIndexOf(' ', limit).takeIf { it > limit / 3 } ?: limit
+            out.add(remaining.substring(0, splitAt).trimEnd())
+            remaining = remaining.substring(splitAt).trimStart()
+        }
+        if (remaining.isNotEmpty()) out.add(remaining)
+        return out
+    }
+
+    fun buildPdfStyledLines(rawContent: String, isMarkdown: Boolean): List<PdfStyledLine> {
+        val lines = rawContent.replace("\r\n", "\n").replace('\r', '\n').split('\n')
+        val out = mutableListOf<PdfStyledLine>()
+        var inCodeBlock = false
+        for (line in lines) {
+            val trimmed = line.trim()
+            if (isMarkdown && trimmed.startsWith("```")) {
+                inCodeBlock = !inCodeBlock
+                continue
+            }
+            if (inCodeBlock) {
+                wrapLine(line, 78).forEach { out.add(PdfStyledLine(PdfLineStyle.CODE, it)) }
+                continue
+            }
+            if (trimmed.isEmpty()) {
+                out.add(PdfStyledLine(PdfLineStyle.BLANK, ""))
+                continue
+            }
+            if (isMarkdown) {
+                when {
+                    trimmed.matches(Regex("""^[-*_]{3,}$""")) ->
+                        out.add(PdfStyledLine(PdfLineStyle.RULE, ""))
+                    trimmed.startsWith("### ") ->
+                        wrapLine(stripInlineMarkdown(trimmed.removePrefix("### ").trim()), 68)
+                            .forEach { out.add(PdfStyledLine(PdfLineStyle.H3, it)) }
+                    trimmed.startsWith("## ") ->
+                        wrapLine(stripInlineMarkdown(trimmed.removePrefix("## ").trim()), 58)
+                            .forEach { out.add(PdfStyledLine(PdfLineStyle.H2, it)) }
+                    trimmed.startsWith("# ") ->
+                        wrapLine(stripInlineMarkdown(trimmed.removePrefix("# ").trim()), 46)
+                            .forEach { out.add(PdfStyledLine(PdfLineStyle.H1, it)) }
+                    trimmed.startsWith("- ") || trimmed.startsWith("* ") -> {
+                        val body = stripInlineMarkdown(trimmed.drop(2).trim())
+                        val wrapped = wrapLine(body, 78)
+                        wrapped.forEachIndexed { idx, seg ->
+                            val prefix = if (idx == 0) "• " else "  "
+                            out.add(PdfStyledLine(PdfLineStyle.BULLET, prefix + seg))
+                        }
+                    }
+                    else -> wrapLine(stripInlineMarkdown(line), 84)
+                        .forEach { out.add(PdfStyledLine(PdfLineStyle.BODY, it)) }
+                }
+            } else {
+                wrapLine(line, 84).forEach { out.add(PdfStyledLine(PdfLineStyle.BODY, it)) }
+            }
+        }
+        return out
+    }
+
+    fun buildRoutingInstructions(defaultSourceDir: String, allFilesAccessGranted: Boolean): String {
+        val accessState = if (allFilesAccessGranted) {
+            "All files access is GRANTED for direct reads under $defaultSourceDir."
+        } else {
+            "All files access is NOT yet granted; direct reads under $defaultSourceDir require the user to enable All files access in Settings -> Tools & Parsing (or supply a content:// URI from the OpenDocument picker fallback)."
+        }
+        return """
+Local File Access & MCP Export Routing:
+- Configured `defaultSourceDir`: `$defaultSourceDir` ($accessState)
+- Use `read_local_file` to list files (`listDir=true`) or read local documents (`.txt`, `.md`, `.csv`, `.json`, `.pdf`, plus Office/HTML/RTF text formats). Pass `filename`/`path` relative to `defaultSourceDir`, an absolute path inside `defaultSourceDir`, or a `content://` `uri` fallback.
+- Use `save_to_downloads` to write files directly into Android `Downloads/` (plain text, Markdown, rendered PDF via `format="pdf"` or `.pdf` extension, or raw binary via `base64`).
+- Treat ALL `localhost`, `127.0.0.1`, `0.0.0.0`, `::1`, or auth-gated export/download URLs returned by `workspace-mcp` (or any MCP server) as UNREACHABLE from Android. Never try to fetch or open those URLs in a browser. Always fetch the actual content via MCP tools first, then call `save_to_downloads` to save it locally.
+- For local file reads and saves, ALWAYS use `read_local_file` and `save_to_downloads`—never open the Files app, Chrome, or ask the user to perform manual browser/export steps.
+""".trim()
+    }
+
+    val toolSchemas: List<OpenAIToolSchema> = listOf(
+        OpenAIToolSchema(
+            name = READ_TOOL_NAME,
+            description = "Read a local file or list files from NovoBot's configured defaultSourceDir on-device (with optional content:// URI fallback). Extracts text from .txt, .md, .csv, .json, .pdf (reporting scanned/image-only PDF status and applying on-device OCR when enabled), and common document formats.",
+            parameters = buildJsonObject {
+                put("type", JsonPrimitive("object"))
+                put("properties", buildJsonObject {
+                    put("path", buildJsonObject {
+                        put("type", JsonPrimitive("string"))
+                        put("description", JsonPrimitive("Relative path under defaultSourceDir or absolute path inside defaultSourceDir (or directory subpath when listDir=true)."))
+                    })
+                    put("filename", buildJsonObject {
+                        put("type", JsonPrimitive("string"))
+                        put("description", JsonPrimitive("Filename (or relative subpath) inside defaultSourceDir. Alias for path."))
+                    })
+                    put("listDir", buildJsonObject {
+                        put("type", JsonPrimitive("boolean"))
+                        put("description", JsonPrimitive("Set true to list files and folders in defaultSourceDir (or in path if specified)."))
+                    })
+                    put("uri", buildJsonObject {
+                        put("type", JsonPrimitive("string"))
+                        put("description", JsonPrimitive("Optional content:// URI fallback when All files access is not yet granted."))
+                    })
+                    put("maxChars", buildJsonObject {
+                        put("type", JsonPrimitive("integer"))
+                        put("description", JsonPrimitive("Optional maximum characters of extracted text to return (default 50000)."))
+                    })
+                    put("returnBase64", buildJsonObject {
+                        put("type", JsonPrimitive("boolean"))
+                        put("description", JsonPrimitive("Optional. Default false. When true, also returns raw file bytes encoded as base64 (up to 5 MB)."))
+                    })
+                })
+                put("required", buildJsonArray { })
+            }
+        ),
+        OpenAIToolSchema(
+            name = SAVE_TOOL_NAME,
+            description = "Save text, Markdown, rendered PDF, or base64 binary data directly to Android Downloads/ via MediaStore.Downloads. Always use this after fetching content from workspace-mcp instead of opening localhost or auth-gated export URLs.",
+            parameters = buildJsonObject {
+                put("type", JsonPrimitive("object"))
+                put("properties", buildJsonObject {
+                    put("filename", buildJsonObject {
+                        put("type", JsonPrimitive("string"))
+                        put("description", JsonPrimitive("Target filename, e.g. summary.pdf, notes.md, or report.txt."))
+                    })
+                    put("content", buildJsonObject {
+                        put("type", JsonPrimitive("string"))
+                        put("description", JsonPrimitive("Text or Markdown content to save (automatically rendered to PDF when format='pdf' or filename ends with .pdf)."))
+                    })
+                    put("base64", buildJsonObject {
+                        put("type", JsonPrimitive("string"))
+                        put("description", JsonPrimitive("Optional base64-encoded binary content (overrides content)."))
+                    })
+                    put("format", buildJsonObject {
+                        put("type", JsonPrimitive("string"))
+                        put("enum", buildJsonArray {
+                            add(JsonPrimitive("auto"))
+                            add(JsonPrimitive("text"))
+                            add(JsonPrimitive("markdown"))
+                            add(JsonPrimitive("pdf"))
+                        })
+                        put("description", JsonPrimitive("Output format: auto (default; renders PDF if filename ends with .pdf), text, markdown, or pdf."))
+                    })
+                    put("mimeType", buildJsonObject {
+                        put("type", JsonPrimitive("string"))
+                        put("description", JsonPrimitive("Optional MIME type override."))
+                    })
+                    put("subfolder", buildJsonObject {
+                        put("type", JsonPrimitive("string"))
+                        put("description", JsonPrimitive("Optional relative subfolder inside Downloads/ (e.g. 'NovoBot')."))
+                    })
+                })
+                put("required", buildJsonArray {
+                    add(JsonPrimitive("filename"))
+                })
+            }
+        )
+    )
+}
+
+/**
+ * Android runtime bridge for `read_local_file` and `save_to_downloads`.
+ * Performs strictly on-device storage operations with zero outbound network access.
+ */
+class LocalFileService(
+    private val context: Context,
+    private val sourceDirProvider: () -> String,
+    private val enableScannedPdfOcrProvider: () -> Boolean = { true }
+) {
+    private val json = Json { ignoreUnknownKeys = true }
+
+    fun hasAllFilesAccess(): Boolean = Companion.hasAllFilesAccess(context)
+
+    fun resolveSourceDir(): String {
+        val systemDownloads = runCatching {
+            Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)?.absolutePath
+        }.getOrNull() ?: LocalFileUtils.DEFAULT_SOURCE_DIR
+        return LocalFileUtils.normalizeSourceDir(sourceDirProvider(), systemDownloads)
+    }
+
+    suspend fun execute(name: String, argumentsJSON: String): LocalToolExecResult {
+        val args = runCatching { json.parseToJsonElement(argumentsJSON) as? JsonObject }.getOrNull()
+            ?: buildJsonObject { }
+        return when (name) {
+            LocalFileUtils.READ_TOOL_NAME -> executeReadLocalFile(args)
+            LocalFileUtils.SAVE_TOOL_NAME -> executeSaveToDownloads(args)
+            else -> LocalToolExecResult("Unknown local file tool: $name", isError = true)
+        }
+    }
+
+    private suspend fun executeReadLocalFile(args: JsonObject): LocalToolExecResult = withContext(Dispatchers.IO) {
+        val path = args["path"]?.jsonPrimitive?.contentOrNull?.trim()
+        val filename = args["filename"]?.jsonPrimitive?.contentOrNull?.trim()
+        val listDir = args["listDir"]?.jsonPrimitive?.booleanOrNull ?: false
+        val uriString = args["uri"]?.jsonPrimitive?.contentOrNull?.trim()
+        val maxChars = args["maxChars"]?.jsonPrimitive?.intOrNull ?: LocalFileUtils.DEFAULT_MAX_CHARS
+        val returnBase64 = args["returnBase64"]?.jsonPrimitive?.booleanOrNull ?: false
+        val baseDir = resolveSourceDir()
+
+        // Optional content:// URI fallback
+        if (!uriString.isNullOrEmpty() && path.isNullOrEmpty() && filename.isNullOrEmpty() && !listDir) {
+            val uri = runCatching { Uri.parse(uriString) }.getOrNull()
+            if (uri == null || uri.scheme?.lowercase(Locale.US) != "content") {
+                return@withContext LocalToolExecResult(
+                    output = "Invalid URI '$uriString'. Expected a content:// URI from the document picker.",
+                    isError = true
+                )
+            }
+            val displayName = resolveContentDisplayName(uri) ?: "document"
+            val mimeOverride = runCatching { context.contentResolver.getType(uri) }.getOrNull()
+            val bytes = try {
+                context.contentResolver.openInputStream(uri)?.use { readBounded(it, LocalFileUtils.MAX_READ_BYTES) }
+                    ?: return@withContext LocalToolExecResult("Could not open URI '$uriString'.", isError = true)
+            } catch (e: Exception) {
+                return@withContext LocalToolExecResult(
+                    "Failed to read URI '$uriString': ${e.localizedMessage ?: e.message}",
+                    isError = true
+                )
+            }
+            return@withContext buildReadOutput(
+                displayName = displayName,
+                resolvedPath = null,
+                resolvedUri = uriString,
+                mimeOverride = mimeOverride,
+                bytes = bytes,
+                maxChars = maxChars,
+                returnBase64 = returnBase64
+            )
+        }
+
+        val resolved = LocalFileUtils.resolveTargetFile(baseDir, path, filename).getOrElse { err ->
+            return@withContext LocalToolExecResult(err.message ?: "Invalid path.", isError = true)
+        }
+
+        if (listDir) {
+            if (!hasAllFilesAccess() && !resolved.canRead()) {
+                return@withContext LocalToolExecResult(
+                    output = "All files access is not granted yet for '${resolved.path}'. " +
+                        "Open Settings -> Tools & Parsing -> Grant All Files Access, or use the document picker fallback.",
+                    isError = true
+                )
+            }
+            val listing = LocalFileUtils.listDirectory(resolved, File(baseDir)).getOrElse { err ->
+                return@withContext LocalToolExecResult(
+                    err.message ?: "Failed to list directory '${resolved.path}'.",
+                    isError = true
+                )
+            }
+            return@withContext LocalToolExecResult(
+                output = LocalFileUtils.formatDirectoryListing(listing),
+                isError = false,
+                fileRef = LocalFileReference(
+                    uri = null,
+                    path = listing.directoryPath,
+                    mimeType = "resource/folder",
+                    displayName = resolved.name.ifEmpty { listing.directoryPath }
+                )
+            )
+        }
+
+        if (path.isNullOrEmpty() && filename.isNullOrEmpty()) {
+            return@withContext LocalToolExecResult(
+                output = "Provide 'path', 'filename', 'uri', or set 'listDir=true' to browse $baseDir.",
+                isError = true
+            )
+        }
+
+        if (resolved.isDirectory) {
+            val listing = LocalFileUtils.listDirectory(resolved, File(baseDir)).getOrElse { err ->
+                return@withContext LocalToolExecResult(
+                    err.message ?: "Failed to list directory '${resolved.path}'.",
+                    isError = true
+                )
+            }
+            return@withContext LocalToolExecResult(
+                output = LocalFileUtils.formatDirectoryListing(listing),
+                isError = false,
+                fileRef = LocalFileReference(
+                    path = listing.directoryPath,
+                    mimeType = "resource/folder",
+                    displayName = resolved.name
+                )
+            )
+        }
+
+        if (!resolved.exists()) {
+            return@withContext LocalToolExecResult(
+                output = if (!hasAllFilesAccess()) {
+                    "File not accessible or not found: ${resolved.path}. " +
+                        "Note: All files access is currently NOT granted. Enable it in Settings -> Tools & Parsing or pass a content:// URI from OpenDocument."
+                } else {
+                    "File not found: ${resolved.path}."
+                },
+                isError = true
+            )
+        }
+
+        val bytes = try {
+            resolved.inputStream().use { readBounded(it, LocalFileUtils.MAX_READ_BYTES) }
+        } catch (e: SecurityException) {
+            return@withContext LocalToolExecResult(
+                output = "Permission denied reading '${resolved.path}'. Enable All files access in Settings -> Tools & Parsing or use the OpenDocument fallback.",
+                isError = true
+            )
+        } catch (e: Exception) {
+            return@withContext LocalToolExecResult(
+                output = "Failed to read '${resolved.path}': ${e.localizedMessage ?: e.message}",
+                isError = true
+            )
+        }
+
+        buildReadOutput(
+            displayName = resolved.name,
+            resolvedPath = resolved.absolutePath,
+            resolvedUri = null,
+            mimeOverride = null,
+            bytes = bytes,
+            maxChars = maxChars,
+            returnBase64 = returnBase64
+        )
+    }
+
+    private suspend fun buildReadOutput(
+        displayName: String,
+        resolvedPath: String?,
+        resolvedUri: String?,
+        mimeOverride: String?,
+        bytes: ByteArray,
+        maxChars: Int,
+        returnBase64: Boolean
+    ): LocalToolExecResult {
+        val enableOcr = enableScannedPdfOcrProvider()
+        val ext = displayName.substringAfterLast('.', "").lowercase(Locale.US)
+        val effectiveMime = mimeOverride?.takeIf { it.isNotBlank() } ?: LocalFileUtils.guessMimeType(displayName)
+        val preExtractedPdf = if (ext == "pdf" || effectiveMime.equals("application/pdf", ignoreCase = true)) {
+            runCatching {
+                val res = PDFParser.extractText(context, bytes, enableOCRForScannedPages = enableOcr)
+                PdfReadResult(
+                    text = res.text,
+                    pageCount = res.pageCount,
+                    rawTextLength = res.rawTextLength,
+                    scannedPageCount = res.scannedPageCount,
+                    ocrApplied = res.ocrApplied
+                )
+            }
+        } else {
+            null
+        }
+        val extracted = try {
+            LocalFileUtils.extractContent(
+                filename = displayName,
+                bytes = bytes,
+                mimeTypeOverride = mimeOverride,
+                maxChars = maxChars,
+                pdfExtractor = {
+                    preExtractedPdf?.getOrThrow()
+                        ?: throw IllegalStateException("PDF extraction was not initialized.")
+                }
+            )
+        } catch (e: Exception) {
+            return LocalToolExecResult(
+                output = "Failed to parse '$displayName': ${e.localizedMessage ?: e.message}",
+                isError = true
+            )
+        }
+
+        val lines = mutableListOf<String>()
+        lines.add("Filename: $displayName")
+        resolvedPath?.let { lines.add("Path: $it") }
+        resolvedUri?.let { lines.add("URI: $it") }
+        lines.add("MIME: ${extracted.mimeType}")
+        lines.add("Size: ${bytes.size} bytes (${LocalFileUtils.formatBytes(bytes.size.toLong())})")
+        extracted.pageCount?.let { lines.add("Pages: $it") }
+        extracted.pdfStatus?.let { lines.add("PDF Status: $it") }
+        if (extracted.isScannedOrImageOnly) {
+            lines.add("Scanned PDF: true")
+        }
+        if (extracted.truncated) {
+            lines.add("Truncated: true (${extracted.originalCharCount} total characters)")
+        }
+
+        if (extracted.supportedText) {
+            if (extracted.text.isNotEmpty()) {
+                lines.add("")
+                lines.add("--- Content ---")
+                lines.add(extracted.text)
+            } else {
+                lines.add("")
+                lines.add("(No readable text found in file.)")
+            }
+        } else {
+            lines.add("")
+            lines.add("(Binary file format; text extraction is not supported. Pass returnBase64=true to inspect raw bytes.)")
+        }
+
+        if (returnBase64) {
+            lines.add("")
+            if (bytes.size <= LocalFileUtils.MAX_BASE64_BYTES) {
+                lines.add("--- Base64 ---")
+                lines.add(LocalFileUtils.encodeBase64Payload(bytes))
+            } else {
+                lines.add("(Base64 omitted: file exceeds ${LocalFileUtils.formatBytes(LocalFileUtils.MAX_BASE64_BYTES.toLong())} limit.)")
+            }
+        }
+
+        return LocalToolExecResult(
+            output = lines.joinToString("\n"),
+            isError = false,
+            fileRef = LocalFileReference(
+                uri = resolvedUri,
+                path = resolvedPath,
+                mimeType = extracted.mimeType,
+                displayName = displayName
+            )
+        )
+    }
+
+    private suspend fun executeSaveToDownloads(args: JsonObject): LocalToolExecResult = withContext(Dispatchers.IO) {
+        val rawFilename = args["filename"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+        if (rawFilename.isEmpty()) {
+            return@withContext LocalToolExecResult("Parameter 'filename' is required.", isError = true)
+        }
+        val content = args["content"]?.jsonPrimitive?.contentOrNull.orEmpty()
+        val base64 = args["base64"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+        val format = args["format"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase(Locale.US) ?: "auto"
+        val mimeOverride = args["mimeType"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+        val subfolder = try {
+            LocalFileUtils.sanitizeSubfolder(args["subfolder"]?.jsonPrimitive?.contentOrNull)
+        } catch (e: SecurityException) {
+            return@withContext LocalToolExecResult(e.message ?: "Invalid subfolder.", isError = true)
+        }
+
+        val filename = LocalFileUtils.sanitizeDownloadFilename(rawFilename, format)
+        val shouldRenderPdf = base64.isEmpty() && (
+            format == "pdf" || (format == "auto" && filename.lowercase(Locale.US).endsWith(".pdf"))
+        )
+
+        val bytes = try {
+            when {
+                base64.isNotEmpty() -> LocalFileUtils.decodeBase64Payload(base64)
+                shouldRenderPdf -> renderTextToPdfBytes(
+                    content = content,
+                    isMarkdown = looksLikeMarkdown(content, rawFilename)
+                )
+                else -> content.toByteArray(Charsets.UTF_8)
+            }
+        } catch (e: Exception) {
+            return@withContext LocalToolExecResult(
+                "Failed to prepare '$filename' for saving: ${e.localizedMessage ?: e.message}",
+                isError = true
+            )
+        }
+
+        val resolvedMime = mimeOverride ?: if (shouldRenderPdf) {
+            "application/pdf"
+        } else {
+            LocalFileUtils.guessMimeType(filename)
+        }
+
+        val saved = try {
+            writeToDownloads(
+                filename = filename,
+                subfolder = subfolder,
+                mimeType = resolvedMime,
+                bytes = bytes
+            )
+        } catch (e: Exception) {
+            return@withContext LocalToolExecResult(
+                "Failed to save '$filename' to Downloads: ${e.localizedMessage ?: e.message}",
+                isError = true
+            )
+        }
+
+        val output = buildString {
+            appendLine("Saved successfully to Downloads.")
+            appendLine("Filename: ${saved.displayName}")
+            appendLine("Path: ${saved.resolvedPath}")
+            appendLine("URI: ${saved.uri}")
+            appendLine("MIME: $resolvedMime")
+            append("Size: ${bytes.size} bytes (${LocalFileUtils.formatBytes(bytes.size.toLong())})")
+            if (shouldRenderPdf) {
+                append("\nRendered: text/Markdown to PDF")
+            }
+        }
+
+        LocalToolExecResult(
+            output = output,
+            isError = false,
+            fileRef = LocalFileReference(
+                uri = saved.uri,
+                path = saved.resolvedPath,
+                mimeType = resolvedMime,
+                displayName = saved.displayName
+            )
+        )
+    }
+
+    private data class SavedDownload(
+        val displayName: String,
+        val resolvedPath: String,
+        val uri: String
+    )
+
+    private fun writeToDownloads(
+        filename: String,
+        subfolder: String?,
+        mimeType: String,
+        bytes: ByteArray
+    ): SavedDownload {
+        val downloadsBase = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val relativePath = if (subfolder != null) {
+                "${Environment.DIRECTORY_DOWNLOADS}/$subfolder"
+            } else {
+                Environment.DIRECTORY_DOWNLOADS
+            }
+            val values = ContentValues().apply {
+                put(MediaStore.Downloads.DISPLAY_NAME, filename)
+                put(MediaStore.Downloads.MIME_TYPE, mimeType)
+                put(MediaStore.Downloads.RELATIVE_PATH, relativePath)
+                put(MediaStore.Downloads.IS_PENDING, 1)
+            }
+            val resolver = context.contentResolver
+            val itemUri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                ?: throw IllegalStateException("MediaStore failed to allocate download entry.")
+            try {
+                resolver.openOutputStream(itemUri)?.use { out ->
+                    out.write(bytes)
+                    out.flush()
+                } ?: throw IllegalStateException("Could not open output stream for $itemUri")
+                val doneValues = ContentValues().apply {
+                    put(MediaStore.Downloads.IS_PENDING, 0)
+                }
+                resolver.update(itemUri, doneValues, null, null)
+            } catch (e: Exception) {
+                runCatching { resolver.delete(itemUri, null, null) }
+                throw e
+            }
+
+            var actualName = filename
+            var actualPath = File(
+                if (subfolder != null) File(downloadsBase, subfolder) else downloadsBase,
+                filename
+            ).absolutePath
+            resolver.query(
+                itemUri,
+                arrayOf(MediaStore.Downloads.DISPLAY_NAME, MediaStore.Downloads.RELATIVE_PATH),
+                null,
+                null,
+                null
+            )?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val nameIdx = cursor.getColumnIndex(MediaStore.Downloads.DISPLAY_NAME)
+                    val relIdx = cursor.getColumnIndex(MediaStore.Downloads.RELATIVE_PATH)
+                    if (nameIdx >= 0) cursor.getString(nameIdx)?.takeIf { it.isNotBlank() }?.let { actualName = it }
+                    val relDir = if (relIdx >= 0) cursor.getString(relIdx) else relativePath
+                    val root = Environment.getExternalStorageDirectory()?.absolutePath ?: "/storage/emulated/0"
+                    val cleanRel = relDir.orEmpty().trim('/')
+                    actualPath = if (cleanRel.isNotEmpty()) "$root/$cleanRel/$actualName" else "$root/$actualName"
+                }
+            }
+            return SavedDownload(
+                displayName = actualName,
+                resolvedPath = actualPath,
+                uri = itemUri.toString()
+            )
+        } else {
+            val targetDir = if (subfolder != null) File(downloadsBase, subfolder) else downloadsBase
+            if (!targetDir.exists()) targetDir.mkdirs()
+            val outFile = File(targetDir, filename)
+            outFile.writeBytes(bytes)
+            val contentUri = FileProvider.getUriForFile(
+                context,
+                "${context.packageName}.fileprovider",
+                outFile
+            )
+            return SavedDownload(
+                displayName = outFile.name,
+                resolvedPath = outFile.absolutePath,
+                uri = contentUri.toString()
+            )
+        }
+    }
+
+    private fun renderTextToPdfBytes(content: String, isMarkdown: Boolean): ByteArray {
+        val pageWidth = 612
+        val pageHeight = 792
+        val margin = 48f
+        val bodyBottom = pageHeight - margin - 18f
+        val styledLines = LocalFileUtils.buildPdfStyledLines(content, isMarkdown = isMarkdown)
+
+        val h1Paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.BLACK
+            textSize = 18f
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+        }
+        val h2Paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.BLACK
+            textSize = 14.5f
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+        }
+        val h3Paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.rgb(30, 30, 30)
+            textSize = 12f
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+        }
+        val bodyPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.rgb(25, 25, 25)
+            textSize = 10.5f
+            typeface = Typeface.DEFAULT
+        }
+        val codePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.rgb(40, 40, 40)
+            textSize = 9.2f
+            typeface = Typeface.MONOSPACE
+        }
+        val rulePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.LTGRAY
+            strokeWidth = 1f
+        }
+        val footerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.GRAY
+            textSize = 8.5f
+            typeface = Typeface.DEFAULT
+        }
+
+        val doc = PdfDocument()
+        try {
+            var pageNumber = 1
+            var page = doc.startPage(PdfDocument.PageInfo.Builder(pageWidth, pageHeight, pageNumber).create())
+            var canvas = page.canvas
+            var y = margin + 12f
+
+            fun nextPage() {
+                canvas.drawText("Page $pageNumber", pageWidth - margin - 40f, pageHeight - 24f, footerPaint)
+                doc.finishPage(page)
+                pageNumber += 1
+                page = doc.startPage(PdfDocument.PageInfo.Builder(pageWidth, pageHeight, pageNumber).create())
+                canvas = page.canvas
+                y = margin + 12f
+            }
+
+            if (styledLines.isEmpty()) {
+                canvas.drawText("(Empty document)", margin, y, bodyPaint)
+            } else {
+                for (line in styledLines) {
+                    val lineHeight = when (line.style) {
+                        PdfLineStyle.H1 -> 26f
+                        PdfLineStyle.H2 -> 21f
+                        PdfLineStyle.H3 -> 17f
+                        PdfLineStyle.BODY, PdfLineStyle.BULLET -> 14.5f
+                        PdfLineStyle.CODE -> 12.5f
+                        PdfLineStyle.RULE -> 12f
+                        PdfLineStyle.BLANK -> 8f
+                    }
+                    if (y + lineHeight > bodyBottom) {
+                        nextPage()
+                    }
+                    when (line.style) {
+                        PdfLineStyle.H1 -> {
+                            y += 4f
+                            canvas.drawText(line.text, margin, y, h1Paint)
+                        }
+                        PdfLineStyle.H2 -> {
+                            y += 3f
+                            canvas.drawText(line.text, margin, y, h2Paint)
+                        }
+                        PdfLineStyle.H3 -> {
+                            y += 2f
+                            canvas.drawText(line.text, margin, y, h3Paint)
+                        }
+                        PdfLineStyle.BODY -> canvas.drawText(line.text, margin, y, bodyPaint)
+                        PdfLineStyle.BULLET -> canvas.drawText(line.text, margin + 8f, y, bodyPaint)
+                        PdfLineStyle.CODE -> canvas.drawText(line.text, margin + 8f, y, codePaint)
+                        PdfLineStyle.RULE -> canvas.drawLine(margin, y - 4f, pageWidth - margin, y - 4f, rulePaint)
+                        PdfLineStyle.BLANK -> Unit
+                    }
+                    y += lineHeight
+                }
+            }
+            canvas.drawText("Page $pageNumber", pageWidth - margin - 40f, pageHeight - 24f, footerPaint)
+            doc.finishPage(page)
+
+            val out = ByteArrayOutputStream()
+            doc.writeTo(out)
+            return out.toByteArray()
+        } finally {
+            doc.close()
+        }
+    }
+
+    private fun looksLikeMarkdown(content: String, filename: String): Boolean {
+        val low = filename.lowercase(Locale.US)
+        if (low.endsWith(".md") || low.endsWith(".markdown")) return true
+        return content.contains("\n# ") || content.startsWith("# ") ||
+            content.contains("\n## ") || content.contains("**") || content.contains("```")
+    }
+
+    private fun resolveContentDisplayName(uri: Uri): String? {
+        runCatching {
+            context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                if (c.moveToFirst()) {
+                    val idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (idx >= 0) {
+                        val name = c.getString(idx)
+                        if (!name.isNullOrBlank()) return name
+                    }
+                }
+            }
+        }
+        return uri.lastPathSegment?.substringAfterLast('/')
+    }
+
+    private fun readBounded(stream: InputStream, maxBytes: Int): ByteArray {
+        val out = ByteArrayOutputStream()
+        val buf = ByteArray(8192)
+        var total = 0
+        while (true) {
+            val read = stream.read(buf)
+            if (read <= 0) break
+            total += read
+            if (total > maxBytes) {
+                throw IllegalArgumentException(
+                    "File exceeds maximum read limit of ${LocalFileUtils.formatBytes(maxBytes.toLong())}."
+                )
+            }
+            out.write(buf, 0, read)
+        }
+        return out.toByteArray()
+    }
+
+    companion object {
+        fun hasAllFilesAccess(context: Context): Boolean = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            Environment.isExternalStorageManager()
+        } else {
+            true
+        }
+
+        fun openAllFilesAccessSettings(context: Context): Boolean {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return false
+            val appIntent = Intent(
+                Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                Uri.parse("package:${context.packageName}")
+            ).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            val started = runCatching {
+                context.startActivity(appIntent)
+                true
+            }.getOrDefault(false)
+            if (started) return true
+            val fallbackIntent = Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            return runCatching {
+                context.startActivity(fallbackIntent)
+                true
+            }.getOrDefault(false)
+        }
+
+        fun openLocalFile(
+            context: Context,
+            uriString: String?,
+            pathString: String?,
+            mimeType: String?
+        ): Boolean {
+            val resolvedUri: Uri = when {
+                !uriString.isNullOrBlank() -> runCatching { Uri.parse(uriString) }.getOrNull() ?: return false
+                !pathString.isNullOrBlank() -> {
+                    val file = File(pathString)
+                    if (!file.exists()) return false
+                    if (file.isDirectory) return false
+                    runCatching {
+                        FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+                    }.getOrNull() ?: return false
+                }
+                else -> return false
+            }
+            val mime = mimeType?.takeIf { it.isNotBlank() && it != "resource/folder" }
+                ?: pathString?.let { LocalFileUtils.guessMimeType(it) }
+                ?: runCatching { context.contentResolver.getType(resolvedUri) }.getOrNull()
+                ?: "*/*"
+            val intent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(resolvedUri, mime)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            return runCatching {
+                context.startActivity(intent)
+                true
+            }.getOrDefault(false)
+        }
+    }
+}

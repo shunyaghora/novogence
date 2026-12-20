@@ -1,5 +1,6 @@
 package com.novogence.novobot.ui.components
 
+import android.widget.Toast
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -7,23 +8,28 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.Cancel
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Extension
+import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.PanTool
 import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.Smartphone
@@ -32,6 +38,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -48,6 +55,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.novogence.novobot.data.models.ToolCallRecord
 import com.novogence.novobot.data.models.ToolCallStatus
+import com.novogence.novobot.services.LocalFileService
 import kotlinx.serialization.json.Json
 
 private val prettyJson = Json { prettyPrint = true }
@@ -110,12 +118,13 @@ fun ToolCallCard(
             Icon(
                 imageVector = when (record.source) {
                     "DuckDuckGo" -> Icons.Default.Public
+                    "Local Files" -> Icons.Default.FolderOpen
                     "Phone-Use", "Automation" -> Icons.Default.Smartphone
                     else -> Icons.Default.Extension
                 },
                 contentDescription = null,
                 tint = when (record.source) {
-                    "DuckDuckGo", "Phone-Use" -> MaterialTheme.colorScheme.primary
+                    "DuckDuckGo", "Phone-Use", "Local Files" -> MaterialTheme.colorScheme.primary
                     "Automation" -> Color(0xFFD97706)
                     else -> MaterialTheme.colorScheme.tertiary
                 },
@@ -165,6 +174,71 @@ fun ToolCallCard(
                 tint = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.size(18.dp)
             )
+        }
+
+        // Always-visible resolved path/URI + one-tap Open confirmation bar for local file operations
+        if (!record.isError && (!record.filePath.isNullOrBlank() || !record.fileUri.isNullOrBlank())) {
+            val barContext = LocalContext.current
+            val isFolder = record.fileMimeType == "resource/folder"
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f))
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.65f))
+                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                    record.filePath?.takeIf { it.isNotBlank() }?.let { resolvedPath ->
+                        Text(
+                            text = resolvedPath,
+                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    record.fileUri?.takeIf { it.isNotBlank() }?.let { resolvedUri ->
+                        Text(
+                            text = resolvedUri,
+                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+                if (!isFolder) {
+                    TextButton(
+                        onClick = {
+                            val opened = LocalFileService.openLocalFile(
+                                context = barContext,
+                                uriString = record.fileUri,
+                                pathString = record.filePath,
+                                mimeType = record.fileMimeType
+                            )
+                            if (!opened) {
+                                Toast.makeText(
+                                    barContext,
+                                    "No app available to open ${record.fileDisplayName ?: "file"}",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            }
+                        },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                        modifier = Modifier.height(28.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.OpenInNew,
+                            contentDescription = "Open file",
+                            modifier = Modifier.size(14.dp)
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("Open", style = MaterialTheme.typography.labelSmall)
+                    }
+                }
+            }
         }
 
         AnimatedVisibility(visible = isExpanded) {

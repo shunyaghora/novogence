@@ -110,15 +110,22 @@ data class AppConfig(
     val doubleTapNewChatEnabled: Boolean = true,
     val useKeystoreForSecrets: Boolean = true,
     val additionalSkillTreeUris: List<String> = emptyList(),
-    val defaultEnabledSkillIDs: Set<String> = emptySet()
+    val defaultEnabledSkillIDs: Set<String> = emptySet(),
+    val defaultSourceDir: String = DEFAULT_SOURCE_DIR
 ) {
     fun normalized(): AppConfig {
         val safeProviders = providers.ifEmpty { listOf(APIProviderConfig.defaultLMStudio()) }
         val safeDefaultProvider = defaultProviderID?.takeIf { id -> safeProviders.any { it.id == id } }
             ?: safeProviders.first().id
+        val safeSourceDir = defaultSourceDir.trim().trimEnd('/').ifEmpty { DEFAULT_SOURCE_DIR }
         return copy(
             providers = safeProviders,
-            defaultProviderID = safeDefaultProvider
+            defaultProviderID = safeDefaultProvider,
+            defaultSourceDir = safeSourceDir
         )
+    }
+
+    companion object {
+        const val DEFAULT_SOURCE_DIR = "/storage/emulated/0/Download"
     }
 }

@@ -73,7 +73,11 @@ data class ToolCallRecord(
     val isError: Boolean = false,
     val status: ToolCallStatus = ToolCallStatus.running,
     val durationMs: Int? = null,
-    val replayArgumentsJSON: String? = null
+    val replayArgumentsJSON: String? = null,
+    val fileUri: String? = null,
+    val filePath: String? = null,
+    val fileMimeType: String? = null,
+    val fileDisplayName: String? = null
 )
 
 @Serializable

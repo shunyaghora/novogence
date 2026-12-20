@@ -36,6 +36,7 @@ import com.novogence.novobot.phoneuse.service.ScrollConfig
 import com.novogence.novobot.services.ApiErrorFormatter
 import com.novogence.novobot.services.ChatOrchestrator
 import com.novogence.novobot.services.ChatRunConfiguration
+import com.novogence.novobot.services.LocalFileService
 import com.novogence.novobot.services.ModelFetchResult
 import com.novogence.novobot.services.OpenAIClient
 import com.novogence.novobot.services.OrchestratorEvent
@@ -157,8 +158,18 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     private val openAIClient = OpenAIClient()
     val mcpManager = MCPManager()
     private val phoneUseExecutor = PhoneUseToolExecutor(appContext)
+    private val localFileService = LocalFileService(
+        context = appContext,
+        sourceDirProvider = { _uiState.value.config.defaultSourceDir },
+        enableScannedPdfOcrProvider = { _uiState.value.config.generation.enableScannedPDFOCR }
+    )
     private val database = DatabaseManager(appContext)
-    private val orchestrator = ChatOrchestrator(openAIClient, mcpManager, phoneUseExecutor)
+    private val orchestrator = ChatOrchestrator(
+        openAIClient = openAIClient,
+        mcpManager = mcpManager,
+        phoneUseExecutor = phoneUseExecutor,
+        localFileService = localFileService
+    )
     private val readAloud = ReadAloudManager(appContext)
     private val speechRecognizer = VoiceSpeechRecognizer(
         appContext = appContext,
@@ -870,7 +881,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             webSearchEnabled = state.webSearchEnabled,
             mcpServerConfigs = state.config.mcpServers,
             activeMCPServerIDs = state.activeMCPServerIDs,
-            activeSkills = skillsForTurn
+            activeSkills = skillsForTurn,
+            defaultSourceDir = state.config.defaultSourceDir
         )
 
         _uiState.update {
@@ -1635,7 +1647,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                         webSearchEnabled = resolvedWebSearch,
                         mcpServerConfigs = curState.config.mcpServers,
                         activeMCPServerIDs = resolvedMcpIDs,
-                        activeSkills = resolvedSkills
+                        activeSkills = resolvedSkills,
+                        defaultSourceDir = curState.config.defaultSourceDir
                     )
                     val baseCalls = assistantMsg.toolCalls
                     val finalMsg = orchestrator.runAssistantTurn(

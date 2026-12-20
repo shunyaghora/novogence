@@ -747,4 +747,162 @@ class NovoBotUnitTests {
         val line = com.novogence.novobot.ui.chat.formatMessageStatsLine(stats)
         assertEquals("Reasoning: 130 tok · Output: 70 tok · Prefill: 512.4 tok/s · Decode: 48.6 tok/s", line)
     }
+
+    @Test
+    fun appConfigDefaultSourceDirDefaultsAndRoundTrips() {
+        val json = kotlinx.serialization.json.Json { ignoreUnknownKeys = true; encodeDefaults = true }
+        val legacy = json.decodeFromString(com.novogence.novobot.data.models.AppConfig.serializer(), "{}")
+        assertEquals("/storage/emulated/0/Download", legacy.defaultSourceDir)
+
+        val custom = legacy.copy(defaultSourceDir = "/storage/emulated/0/Documents/Work/").normalized()
+        assertEquals("/storage/emulated/0/Documents/Work", custom.defaultSourceDir)
+        val encoded = json.encodeToString(com.novogence.novobot.data.models.AppConfig.serializer(), custom)
+        val decoded = json.decodeFromString(com.novogence.novobot.data.models.AppConfig.serializer(), encoded)
+        assertEquals("/storage/emulated/0/Documents/Work", decoded.defaultSourceDir)
+    }
+
+    @Test
+    fun localFilePathResolutionListingAndSecurityBoundaries() {
+        val utils = com.novogence.novobot.services.LocalFileUtils
+        val tempRoot = java.nio.file.Files.createTempDirectory("novobot_local_test_").toFile()
+        try {
+            val subDir = java.io.File(tempRoot, "reports")
+            subDir.mkdirs()
+            val alpha = java.io.File(tempRoot, "alpha.txt").apply { writeText("hello") }
+            java.io.File(subDir, "q4.md").apply { writeText("# Q4") }
+
+            // Relative filename and subpath
+            assertEquals(alpha.canonicalFile, utils.resolveTargetFile(tempRoot.path, null, "alpha.txt").getOrThrow())
+            assertEquals(
+                java.io.File(subDir, "q4.md").canonicalFile,
+                utils.resolveTargetFile(tempRoot.path, "reports/q4.md", null).getOrThrow()
+            )
+            // Direct absolute path inside defaultSourceDir
+            assertEquals(alpha.canonicalFile, utils.resolveTargetFile(tempRoot.path, alpha.absolutePath, null).getOrThrow())
+            // Traversal & outside paths rejected
+            assertTrue(utils.resolveTargetFile(tempRoot.path, "../outside.txt", null).isFailure)
+            assertTrue(utils.resolveTargetFile(tempRoot.path, "/etc/passwd", null).isFailure)
+
+            // Directory listing orders dirs first, then files case-insensitively
+            val listing = utils.listDirectory(tempRoot, tempRoot).getOrThrow()
+            assertEquals(2, listing.entries.size)
+            assertTrue(listing.entries[0].isDirectory)
+            assertEquals("reports", listing.entries[0].relativePath)
+            assertEquals("alpha.txt", listing.entries[1].relativePath)
+            val formatted = utils.formatDirectoryListing(listing)
+            assertTrue(formatted.contains("[DIR]  reports/"))
+            assertTrue(formatted.contains("[FILE] alpha.txt"))
+
+            // Subfolder & download filename sanitization
+            assertEquals("NovoBot/2026", utils.sanitizeSubfolder("/NovoBot/2026/"))
+            assertEquals("report.pdf", utils.sanitizeDownloadFilename("dir/report", "pdf"))
+            assertEquals("notes.md", utils.sanitizeDownloadFilename("notes", "markdown"))
+            assertTrue(
+                runCatching { utils.sanitizeSubfolder("../escape") }.exceptionOrNull() is SecurityException
+            )
+        } finally {
+            tempRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun localFileTextAndPdfExtractionAndRoutingHelpers() {
+        val utils = com.novogence.novobot.services.LocalFileUtils
+        val dummyPdf: (ByteArray) -> com.novogence.novobot.services.PdfReadResult = {
+            com.novogence.novobot.services.PdfReadResult("Unused", 1)
+        }
+
+        // .txt (with UTF-8 BOM), .md, .csv, .json
+        val txtRes = utils.extractContent("notes.txt", "\uFEFFHello local world".toByteArray(), pdfExtractor = dummyPdf)
+        assertEquals("Hello local world", txtRes.text)
+        assertEquals("text/plain", txtRes.mimeType)
+
+        val mdRes = utils.extractContent("readme.md", "# Title\n- item".toByteArray(), maxChars = 600, pdfExtractor = dummyPdf)
+        assertEquals("text/markdown", mdRes.mimeType)
+        assertTrue(mdRes.text.contains("# Title"))
+
+        val csvRes = utils.extractContent("data.csv", "a,b\n1,2".toByteArray(), pdfExtractor = dummyPdf)
+        assertEquals("text/csv", csvRes.mimeType)
+        assertTrue(csvRes.text.contains("1"))
+
+        val jsonRes = utils.extractContent("meta.json", """{"ok":true}""".toByteArray(), pdfExtractor = dummyPdf)
+        assertEquals("application/json", jsonRes.mimeType)
+        assertEquals("""{"ok":true}""", jsonRes.text)
+
+        // Truncation cap enforcement
+        val longText = "A".repeat(1200)
+        val truncRes = utils.extractContent("long.txt", longText.toByteArray(), maxChars = 500, pdfExtractor = dummyPdf)
+        assertTrue(truncRes.truncated)
+        assertEquals(1200, truncRes.originalCharCount)
+        assertTrue(truncRes.text.contains("Truncated at 500 of 1200"))
+
+        // Text PDF vs scanned/image-only PDF status reporting
+        val textPdf = utils.extractContent("digital.pdf", byteArrayOf(1, 2, 3)) {
+            com.novogence.novobot.services.PdfReadResult(
+                text = "Quarterly revenue grew by 18% year over year across all segments.",
+                pageCount = 2,
+                rawTextLength = 65,
+                scannedPageCount = 0,
+                ocrApplied = false
+            )
+        }
+        assertEquals(false, textPdf.isScannedOrImageOnly)
+        assertEquals(2, textPdf.pageCount)
+        assertTrue(textPdf.pdfStatus!!.startsWith("text_pdf"))
+
+        val scannedEmpty = utils.extractContent("scan_empty.pdf", byteArrayOf(1, 2, 3)) {
+            com.novogence.novobot.services.PdfReadResult(
+                text = "",
+                pageCount = 3,
+                rawTextLength = 0,
+                scannedPageCount = 3,
+                ocrApplied = false
+            )
+        }
+        assertTrue(scannedEmpty.isScannedOrImageOnly)
+        assertEquals(false, scannedEmpty.supportedText)
+        assertTrue(scannedEmpty.pdfStatus!!.contains("scanned_or_image_only"))
+
+        val scannedOcr = utils.extractContent("scan_ocr.pdf", byteArrayOf(1, 2, 3)) {
+            com.novogence.novobot.services.PdfReadResult(
+                text = "Invoice #4821 Total $199.00",
+                pageCount = 1,
+                rawTextLength = 0,
+                scannedPageCount = 1,
+                ocrApplied = true
+            )
+        }
+        assertTrue(scannedOcr.isScannedOrImageOnly)
+        assertTrue(scannedOcr.supportedText)
+        assertTrue(scannedOcr.pdfStatus!!.contains("on-device OCR applied"))
+
+        // Loopback URL guard + base64 round-trip + Markdown PDF line styling
+        assertTrue(utils.isLoopbackOrUnreachableUrl("http://localhost:8000/export/123"))
+        assertTrue(utils.isLoopbackOrUnreachableUrl("http://127.0.0.1:8080/file.pdf"))
+        assertTrue(utils.isLoopbackOrUnreachableUrl("http://[::1]:3000/doc"))
+        assertEquals(false, utils.isLoopbackOrUnreachableUrl("https://novogence.com/docs"))
+
+        val encoded = utils.encodeBase64Payload("NovoBot".toByteArray())
+        assertEquals("NovoBot", String(utils.decodeBase64Payload("data:text/plain;base64,$encoded")))
+
+        val styled = utils.buildPdfStyledLines("# Heading\n- bullet\n```\ncode\n```", isMarkdown = true)
+        assertEquals(com.novogence.novobot.services.PdfLineStyle.H1, styled[0].style)
+        assertEquals(com.novogence.novobot.services.PdfLineStyle.BULLET, styled[1].style)
+        assertEquals(com.novogence.novobot.services.PdfLineStyle.CODE, styled[2].style)
+
+        // Schema checks
+        val names = utils.toolSchemas.map { it.name }.toSet()
+        assertEquals(setOf("read_local_file", "save_to_downloads"), names)
+        val readProps = utils.toolSchemas.first { it.name == "read_local_file" }.parameters.jsonObject["properties"]!!.jsonObject
+        assertTrue(readProps.containsKey("path"))
+        assertTrue(readProps.containsKey("filename"))
+        assertTrue(readProps.containsKey("listDir"))
+        assertTrue(readProps.containsKey("uri"))
+        assertTrue(readProps.containsKey("maxChars"))
+        assertTrue(readProps.containsKey("returnBase64"))
+        val saveProps = utils.toolSchemas.first { it.name == "save_to_downloads" }.parameters.jsonObject["properties"]!!.jsonObject
+        assertTrue(saveProps.containsKey("filename"))
+        assertTrue(saveProps.containsKey("content"))
+        assertTrue(saveProps.containsKey("base64"))
+    }
 }

@@ -12,7 +12,10 @@ import java.io.File
 
 data class PDFExtractionResult(
     val text: String,
-    val pageCount: Int
+    val pageCount: Int,
+    val rawTextLength: Int = text.length,
+    val scannedPageCount: Int = 0,
+    val ocrApplied: Boolean = false
 )
 
 object PDFParser {
@@ -28,6 +31,9 @@ object PDFParser {
             tempFile.writeBytes(pdfBytes)
             val pagesText = mutableListOf<String>()
             var pageCount = 0
+            var rawTextLength = 0
+            var scannedPageCount = 0
+            var ocrApplied = false
 
             PDDocument.load(tempFile).use { document ->
                 pageCount = document.numberOfPages
@@ -36,6 +42,10 @@ object PDFParser {
                     stripper.startPage = pageNum
                     stripper.endPage = pageNum
                     val text = runCatching { stripper.getText(document).trim() }.getOrDefault("")
+                    rawTextLength += text.length
+                    if (text.length < 25) {
+                        scannedPageCount += 1
+                    }
                     pagesText.add(text)
                 }
             }
@@ -60,6 +70,7 @@ object PDFParser {
                                             page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
                                             val ocr = ImageProcessor.runOnDeviceOCR(bitmap)
                                             if (!ocr.isNullOrBlank()) {
+                                                ocrApplied = true
                                                 pagesText[pageIdx] = if (pagesText[pageIdx].isEmpty()) {
                                                     ocr
                                                 } else {
@@ -83,7 +94,13 @@ object PDFParser {
                 else content
             }.joinToString("\n\n")
 
-            return PDFExtractionResult(text = formatted, pageCount = pageCount)
+            return PDFExtractionResult(
+                text = formatted,
+                pageCount = pageCount,
+                rawTextLength = rawTextLength,
+                scannedPageCount = scannedPageCount,
+                ocrApplied = ocrApplied
+            )
         } finally {
             tempFile.delete()
         }

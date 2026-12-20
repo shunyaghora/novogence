@@ -1,6 +1,7 @@
 package com.novogence.novobot.services
 
 import com.novogence.novobot.data.models.APIProviderConfig
+import com.novogence.novobot.data.models.AppConfig
 import com.novogence.novobot.data.models.ChatMessage
 import com.novogence.novobot.data.models.GenerationSettings
 import com.novogence.novobot.data.models.MCPServerConfig
@@ -52,14 +53,16 @@ data class ChatRunConfiguration(
     val webSearchEnabled: Boolean = false,
     val mcpServerConfigs: List<MCPServerConfig>,
     val activeMCPServerIDs: Set<String>,
-    val activeSkills: List<SkillDefinition> = emptyList()
+    val activeSkills: List<SkillDefinition> = emptyList(),
+    val defaultSourceDir: String = AppConfig.DEFAULT_SOURCE_DIR
 )
 
 private data class ToolExecResult(
     val output: String,
     val isError: Boolean,
     val screenshotBase64: String? = null,
-    val replayArgumentsJSON: String? = null
+    val replayArgumentsJSON: String? = null,
+    val fileRef: LocalFileReference? = null
 )
 
 internal data class PartialToolCall(
@@ -72,7 +75,8 @@ class ChatOrchestrator(
     private val openAIClient: OpenAIClient = OpenAIClient(),
     private val mcpManager: MCPManager = MCPManager(),
     private val phoneUseExecutor: PhoneUseToolExecutor? = null,
-    private val searchService: DuckDuckGoSearchService = DuckDuckGoSearchService()
+    private val searchService: DuckDuckGoSearchService = DuckDuckGoSearchService(),
+    private val localFileService: LocalFileService? = null
 ) {
     private val json = kotlinx.serialization.json.Json { ignoreUnknownKeys = true }
     suspend fun runAssistantTurn(
@@ -95,6 +99,9 @@ class ChatOrchestrator(
         val tools = mutableListOf<OpenAIToolSchema>()
         if (config.webSearchEnabled) {
             tools.addAll(DuckDuckGoSearchService.toolSchemas)
+        }
+        if (localFileService != null) {
+            tools.addAll(LocalFileUtils.toolSchemas)
         }
         val phoneUseActive = config.phoneUseEnabled && phoneUseExecutor != null
         if (phoneUseActive) {
@@ -129,8 +136,17 @@ class ChatOrchestrator(
 
         val dateTimeContext = formatCurrentDateTimeContext()
         val skillsContext = SkillManager.formatSkillsForSystemPrompt(config.activeSkills)
+        val localFilesContext = if (localFileService != null) {
+            LocalFileUtils.buildRoutingInstructions(
+                defaultSourceDir = localFileService.resolveSourceDir(),
+                allFilesAccessGranted = localFileService.hasAllFilesAccess()
+            )
+        } else {
+            null
+        }
         val phoneContext = if (phoneUseActive) PhoneUsePrompt.INSTRUCTIONS else null
-        val combinedExtra = listOfNotNull(dateTimeContext, skillsContext, phoneContext).joinToString("\n\n").ifBlank { null }
+        val combinedExtra = listOfNotNull(dateTimeContext, skillsContext, localFilesContext, phoneContext)
+            .joinToString("\n\n").ifBlank { null }
 
         val apiMessages = OpenAIClient.buildAPIMessages(
             messages = history,
@@ -588,6 +604,7 @@ class ChatOrchestrator(
                     val toolOutput = execRes.output
                     val isError = execRes.isError
                     val isMcpTool = phoneUseExecutor?.isPhoneUseTool(toolName) != true &&
+                        !LocalFileUtils.isLocalFileTool(toolName) &&
                         toolName != DuckDuckGoSearchService.SEARCH_TOOL_NAME &&
                         toolName != DuckDuckGoSearchService.FETCH_TOOL_NAME
                     if (toolOutput.isNotBlank()) {
@@ -610,7 +627,11 @@ class ChatOrchestrator(
                         isError = isError,
                         status = if (isError) ToolCallStatus.failed else ToolCallStatus.completed,
                         durationMs = (System.currentTimeMillis() - start).toInt(),
-                        replayArgumentsJSON = execRes.replayArgumentsJSON
+                        replayArgumentsJSON = execRes.replayArgumentsJSON,
+                        fileUri = execRes.fileRef?.uri,
+                        filePath = execRes.fileRef?.path,
+                        fileMimeType = execRes.fileRef?.mimeType,
+                        fileDisplayName = execRes.fileRef?.displayName
                     )
                     assistantMessage = assistantMessage.copy(
                         toolCalls = assistantMessage.toolCalls.map { if (it.id == callID) record else it }
@@ -717,6 +738,9 @@ class ChatOrchestrator(
         if (name == DuckDuckGoSearchService.FETCH_TOOL_NAME) {
             return ToolMeta("Fetch Webpage", "DuckDuckGo", false)
         }
+        if (localFileService != null && LocalFileUtils.isLocalFileTool(name)) {
+            return ToolMeta(LocalFileUtils.displayNameFor(name), "Local Files", false)
+        }
         if (phoneUseExecutor?.isPhoneUseTool(name) == true) {
             val riskReason = phoneUseExecutor.checkRisk(name, argsJSON)
             return ToolMeta(
@@ -758,12 +782,29 @@ class ChatOrchestrator(
             } else {
                 val url = parsed["url"]?.jsonPrimitive?.contentOrNull.orEmpty()
                 val maxChars = parsed["max_chars"]?.jsonPrimitive?.intOrNull ?: 8000
+                if (LocalFileUtils.isLoopbackOrUnreachableUrl(url)) {
+                    return ToolExecResult(
+                        "URL '$url' points to localhost/loopback and is unreachable from Android. " +
+                            "Fetch the actual document/file content via MCP tools and save it locally using `save_to_downloads`.",
+                        true,
+                        null
+                    )
+                }
                 try {
                     ToolExecResult(searchService.fetchWebpage(url, maxChars), false, null)
                 } catch (e: Exception) {
                     ToolExecResult("Webpage fetch error: ${e.localizedMessage ?: e.message}", true, null)
                 }
             }
+        }
+        if (localFileService != null && LocalFileUtils.isLocalFileTool(name)) {
+            val res = localFileService.execute(name, argumentsJSON)
+            return ToolExecResult(
+                output = res.output,
+                isError = res.isError,
+                screenshotBase64 = null,
+                fileRef = res.fileRef
+            )
         }
         if (phoneUseExecutor?.isPhoneUseTool(name) == true) {
             val res = phoneUseExecutor.execute(

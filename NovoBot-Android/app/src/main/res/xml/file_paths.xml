@@ -2,4 +2,6 @@
 <paths>
     <cache-path name="exports" path="exports/" />
     <files-path name="skills" path="skills/" />
+    <!-- Scoped read-only grants for user-tapped ACTION_VIEW confirmations on local files -->
+    <external-path name="external_storage" path="." />
 </paths>

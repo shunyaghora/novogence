@@ -1,5 +1,9 @@
 package com.novogence.novobot.ui.settings
 
+import android.os.Environment
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -8,31 +12,52 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Description
+import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.Remove
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.TouchApp
+import androidx.compose.material.icons.filled.UploadFile
+import androidx.compose.material.icons.filled.Warning
+import androidx.compose.material3.Button
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.novogence.novobot.data.models.AppConfig
+import com.novogence.novobot.services.LocalFileService
 import com.novogence.novobot.viewmodel.AppUiState
 import com.novogence.novobot.viewmodel.AppViewModel
 
@@ -42,7 +67,41 @@ fun ToolsAndParsingSettingsTab(
     state: AppUiState
 ) {
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val gen = state.config.generation
+    var allFilesAccessGranted by remember {
+        mutableStateOf(LocalFileService.hasAllFilesAccess(context))
+    }
+    DisposableEffect(lifecycleOwner, context) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                allFilesAccessGranted = LocalFileService.hasAllFilesAccess(context)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    val systemDownloadsDir = remember {
+        runCatching {
+            Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)?.absolutePath
+        }.getOrNull()?.takeIf { it.isNotBlank() } ?: AppConfig.DEFAULT_SOURCE_DIR
+    }
+    var sourceDirInput by remember { mutableStateOf(state.config.defaultSourceDir) }
+    LaunchedEffect(state.config.defaultSourceDir) {
+        if (sourceDirInput.trim().trimEnd('/') != state.config.defaultSourceDir.trim().trimEnd('/')) {
+            sourceDirInput = state.config.defaultSourceDir
+        }
+    }
+
+    val openDocumentFallbackLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            viewModel.attachUris(listOf(uri))
+            viewModel.showToast("Attached file via system picker fallback")
+        }
+    }
 
     Column(
         modifier = Modifier
@@ -51,6 +110,112 @@ fun ToolsAndParsingSettingsTab(
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
+        // Local Storage & All Files Access
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(14.dp))
+                .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f))
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Default.FolderOpen,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary
+                )
+                Text(
+                    text = "Local Storage & File Access",
+                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                    modifier = Modifier.weight(1f)
+                )
+                Icon(
+                    imageVector = if (allFilesAccessGranted) Icons.Default.CheckCircle else Icons.Default.Warning,
+                    contentDescription = null,
+                    tint = if (allFilesAccessGranted) Color(0xFF16A34A) else Color(0xFFD97706),
+                    modifier = Modifier.size(20.dp)
+                )
+            }
+
+            Text(
+                text = if (allFilesAccessGranted) {
+                    "All files access is granted. `read_local_file` can browse and read directly from your Default Source Directory, and `save_to_downloads` writes directly to Android Downloads."
+                } else {
+                    "All files access is not granted yet. Grant it for direct reads under your Default Source Directory, or use the OpenDocument picker fallback below."
+                },
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+
+            Button(
+                onClick = {
+                    val opened = LocalFileService.openAllFilesAccessSettings(context)
+                    if (!opened) {
+                        viewModel.showToast("Could not open All files access settings on this Android version.")
+                    }
+                },
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(if (allFilesAccessGranted) "Manage All Files Access" else "Grant All Files Access")
+            }
+
+            OutlinedTextField(
+                value = sourceDirInput,
+                onValueChange = { raw ->
+                    sourceDirInput = raw
+                    val normalized = raw.trim().trimEnd('/').ifEmpty { systemDownloadsDir }
+                    viewModel.updateConfig { it.copy(defaultSourceDir = normalized) }
+                },
+                label = { Text("Default Source Directory (defaultSourceDir)") },
+                placeholder = { Text(systemDownloadsDir) },
+                singleLine = true,
+                textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                modifier = Modifier.fillMaxWidth()
+            )
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedButton(
+                    onClick = {
+                        sourceDirInput = systemDownloadsDir
+                        viewModel.updateConfig { it.copy(defaultSourceDir = systemDownloadsDir) }
+                        viewModel.showToast("Default source directory reset to Downloads")
+                    },
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text("Reset to Downloads")
+                }
+
+                OutlinedButton(
+                    onClick = {
+                        runCatching { openDocumentFallbackLauncher.launch(arrayOf("*/*")) }
+                            .onFailure { viewModel.showToast("Could not open document picker") }
+                    },
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.UploadFile,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(modifier = Modifier.padding(start = 4.dp))
+                    Text("Pick File")
+                }
+            }
+
+            Text(
+                text = "Files stay strictly on-device except when shared with your configured local LLM or explicitly enabled MCP servers.",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+
         // DuckDuckGo Local Web Search
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Row(
