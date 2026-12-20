@@ -21,12 +21,12 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Description
+import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.Remove
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.TouchApp
-import androidx.compose.material.icons.filled.UploadFile
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.Button
 import androidx.compose.material3.HorizontalDivider
@@ -94,12 +94,40 @@ fun ToolsAndParsingSettingsTab(
         }
     }
 
-    val openDocumentFallbackLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocument()
+    var destinationDirInput by remember { mutableStateOf(state.config.defaultDestinationDir) }
+    LaunchedEffect(state.config.defaultDestinationDir) {
+        if (destinationDirInput.trim().trimEnd('/') != state.config.defaultDestinationDir.trim().trimEnd('/')) {
+            destinationDirInput = state.config.defaultDestinationDir
+        }
+    }
+
+    val sourceFolderPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree()
     ) { uri ->
         if (uri != null) {
-            viewModel.attachUris(listOf(uri))
-            viewModel.showToast("Attached file via system picker fallback")
+            val resolved = LocalFileService.resolveTreeUriToPath(context, uri)
+            if (resolved != null) {
+                sourceDirInput = resolved
+                viewModel.updateConfig { it.copy(defaultSourceDir = resolved) }
+                viewModel.showToast("Source folder set to $resolved")
+            } else {
+                viewModel.showToast("Could not resolve selected folder to a local filesystem path")
+            }
+        }
+    }
+
+    val destinationFolderPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree()
+    ) { uri ->
+        if (uri != null) {
+            val resolved = LocalFileService.resolveTreeUriToPath(context, uri)
+            if (resolved != null) {
+                destinationDirInput = resolved
+                viewModel.updateConfig { it.copy(defaultDestinationDir = resolved) }
+                viewModel.showToast("Destination folder set to $resolved")
+            } else {
+                viewModel.showToast("Could not resolve selected folder to a local filesystem path")
+            }
         }
     }
 
@@ -143,9 +171,9 @@ fun ToolsAndParsingSettingsTab(
 
             Text(
                 text = if (allFilesAccessGranted) {
-                    "All files access is granted. `read_local_file` can browse and read directly from your Default Source Directory, and `save_to_downloads` writes directly to Android Downloads."
+                    "All files access is granted. `read_local_file` can browse and read directly from your Default Source Directory, and `save_to_destination` writes directly to your Default Destination Directory."
                 } else {
-                    "All files access is not granted yet. Grant it for direct reads under your Default Source Directory, or use the OpenDocument picker fallback below."
+                    "All files access is not granted yet. Grant it for direct access to your configured Source and Destination folders outside Downloads."
                 },
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -170,43 +198,57 @@ fun ToolsAndParsingSettingsTab(
                     val normalized = raw.trim().trimEnd('/').ifEmpty { systemDownloadsDir }
                     viewModel.updateConfig { it.copy(defaultSourceDir = normalized) }
                 },
-                label = { Text("Default Source Directory (defaultSourceDir)") },
+                label = { Text("Default Source Directory") },
                 placeholder = { Text(systemDownloadsDir) },
                 singleLine = true,
                 textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
                 modifier = Modifier.fillMaxWidth()
             )
 
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            OutlinedButton(
+                onClick = {
+                    runCatching { sourceFolderPickerLauncher.launch(null) }
+                        .onFailure { viewModel.showToast("Could not open folder picker") }
+                },
+                modifier = Modifier.fillMaxWidth()
             ) {
-                OutlinedButton(
-                    onClick = {
-                        sourceDirInput = systemDownloadsDir
-                        viewModel.updateConfig { it.copy(defaultSourceDir = systemDownloadsDir) }
-                        viewModel.showToast("Default source directory reset to Downloads")
-                    },
-                    modifier = Modifier.weight(1f)
-                ) {
-                    Text("Reset to Downloads")
-                }
+                Icon(
+                    imageVector = Icons.Default.FolderOpen,
+                    contentDescription = null,
+                    modifier = Modifier.size(16.dp)
+                )
+                Spacer(modifier = Modifier.padding(start = 6.dp))
+                Text("Select Source Folder")
+            }
 
-                OutlinedButton(
-                    onClick = {
-                        runCatching { openDocumentFallbackLauncher.launch(arrayOf("*/*")) }
-                            .onFailure { viewModel.showToast("Could not open document picker") }
-                    },
-                    modifier = Modifier.weight(1f)
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.UploadFile,
-                        contentDescription = null,
-                        modifier = Modifier.size(16.dp)
-                    )
-                    Spacer(modifier = Modifier.padding(start = 4.dp))
-                    Text("Pick File")
-                }
+            OutlinedTextField(
+                value = destinationDirInput,
+                onValueChange = { raw ->
+                    destinationDirInput = raw
+                    val normalized = raw.trim().trimEnd('/').ifEmpty { systemDownloadsDir }
+                    viewModel.updateConfig { it.copy(defaultDestinationDir = normalized) }
+                },
+                label = { Text("Default Destination Directory") },
+                placeholder = { Text(systemDownloadsDir) },
+                singleLine = true,
+                textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                modifier = Modifier.fillMaxWidth()
+            )
+
+            OutlinedButton(
+                onClick = {
+                    runCatching { destinationFolderPickerLauncher.launch(null) }
+                        .onFailure { viewModel.showToast("Could not open folder picker") }
+                },
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Folder,
+                    contentDescription = null,
+                    modifier = Modifier.size(16.dp)
+                )
+                Spacer(modifier = Modifier.padding(start = 6.dp))
+                Text("Select Destination Folder")
             }
 
             Text(

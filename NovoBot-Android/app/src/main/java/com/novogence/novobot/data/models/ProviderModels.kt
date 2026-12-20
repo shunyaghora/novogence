@@ -111,21 +111,25 @@ data class AppConfig(
     val useKeystoreForSecrets: Boolean = true,
     val additionalSkillTreeUris: List<String> = emptyList(),
     val defaultEnabledSkillIDs: Set<String> = emptySet(),
-    val defaultSourceDir: String = DEFAULT_SOURCE_DIR
+    val defaultSourceDir: String = DEFAULT_SOURCE_DIR,
+    val defaultDestinationDir: String = DEFAULT_DESTINATION_DIR
 ) {
     fun normalized(): AppConfig {
         val safeProviders = providers.ifEmpty { listOf(APIProviderConfig.defaultLMStudio()) }
         val safeDefaultProvider = defaultProviderID?.takeIf { id -> safeProviders.any { it.id == id } }
             ?: safeProviders.first().id
         val safeSourceDir = defaultSourceDir.trim().trimEnd('/').ifEmpty { DEFAULT_SOURCE_DIR }
+        val safeDestDir = defaultDestinationDir.trim().trimEnd('/').ifEmpty { DEFAULT_DESTINATION_DIR }
         return copy(
             providers = safeProviders,
             defaultProviderID = safeDefaultProvider,
-            defaultSourceDir = safeSourceDir
+            defaultSourceDir = safeSourceDir,
+            defaultDestinationDir = safeDestDir
         )
     }
 
     companion object {
         const val DEFAULT_SOURCE_DIR = "/storage/emulated/0/Download"
+        const val DEFAULT_DESTINATION_DIR = "/storage/emulated/0/Download"
     }
 }

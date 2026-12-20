@@ -395,16 +395,15 @@ fun ChatScreen(
                             verticalArrangement = Arrangement.spacedBy(16.dp)
                         ) {
                             itemsIndexed(messages, key = { _, msg -> msg.id }) { index, message ->
-                                val isLastAssistant = message.role == com.novogence.novobot.data.models.MessageRole.assistant &&
-                                    index == messages.lastIndex
-                                val hasPhoneSteps = message.toolCalls.any { viewModel.isPhoneUseToolName(it.toolName) }
+                                val isAssistant = message.role == com.novogence.novobot.data.models.MessageRole.assistant
+                                val isLastAssistant = isAssistant && index == messages.lastIndex
                                 MessageBubble(
                                     message = message,
                                     isLastAssistant = isLastAssistant,
                                     isSpeaking = state.isSpeakingTTS,
                                     onSpeak = { text -> viewModel.speakMessage(text) },
                                     onStopSpeaking = { viewModel.stopSpeaking() },
-                                    canSaveAutomation = hasPhoneSteps && !message.isStreaming,
+                                    canSaveAutomation = isAssistant && !message.isStreaming,
                                     onSaveAutomation = { saveAutomationMessage = message },
                                     onRegenerate = { viewModel.regenerateLastResponse() },
                                     onPreviewAttachment = { previewAttachment = it }
@@ -713,7 +712,11 @@ private fun WelcomeAutomationRow(
             )
             val schedLabel = automation.scheduleLabel
             val meta = buildString {
-                append("${automation.steps.size} step${if (automation.steps.size == 1) "" else "s"}")
+                if (automation.steps.isNotEmpty()) {
+                    append("${automation.steps.size} step${if (automation.steps.size == 1) "" else "s"}")
+                } else {
+                    append("Prompt automation")
+                }
                 if (automation.skillIDs.isNotEmpty()) {
                     append(" · ${automation.skillIDs.size} skill${if (automation.skillIDs.size == 1) "" else "s"}")
                 }

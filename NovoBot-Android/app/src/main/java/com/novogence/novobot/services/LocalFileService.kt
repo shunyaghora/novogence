@@ -33,6 +33,7 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.InputStream
 import java.net.URI
+import java.net.URLDecoder
 import java.nio.ByteBuffer
 import java.nio.charset.CodingErrorAction
 import java.text.SimpleDateFormat
@@ -102,8 +103,10 @@ data class PdfStyledLine(
  */
 object LocalFileUtils {
     const val READ_TOOL_NAME = "read_local_file"
-    const val SAVE_TOOL_NAME = "save_to_downloads"
+    const val SAVE_TOOL_NAME = "save_to_destination"
+    const val LEGACY_SAVE_TOOL_NAME = "save_to_downloads"
     const val DEFAULT_SOURCE_DIR = AppConfig.DEFAULT_SOURCE_DIR
+    const val DEFAULT_DESTINATION_DIR = AppConfig.DEFAULT_DESTINATION_DIR
     const val DEFAULT_MAX_CHARS = 50_000
     const val MIN_MAX_CHARS = 500
     const val MAX_ALLOWED_CHARS = 200_000
@@ -119,12 +122,65 @@ object LocalFileUtils {
     private val LOOPBACK_HOSTS = setOf("localhost", "127.0.0.1", "0.0.0.0", "::1", "[::1]")
 
     fun isLocalFileTool(name: String): Boolean =
-        name == READ_TOOL_NAME || name == SAVE_TOOL_NAME
+        name == READ_TOOL_NAME || name == SAVE_TOOL_NAME || name == LEGACY_SAVE_TOOL_NAME
 
     fun displayNameFor(name: String): String = when (name) {
         READ_TOOL_NAME -> "Read Local File"
-        SAVE_TOOL_NAME -> "Save to Downloads"
+        SAVE_TOOL_NAME, LEGACY_SAVE_TOOL_NAME -> "Save to Destination"
         else -> name
+    }
+
+    /**
+     * Converts an Android SAF `OpenDocumentTree` URI string into an absolute filesystem path
+     * when it refers to primary/removable shared storage or Downloads.
+     */
+    fun resolveTreeUriToPath(
+        treeUriString: String,
+        primaryStorageRoot: String = "/storage/emulated/0"
+    ): String? {
+        val raw = treeUriString.trim()
+        if (raw.isEmpty()) return null
+        val root = primaryStorageRoot.trimEnd('/').ifEmpty { "/storage/emulated/0" }
+        val marker = "/tree/"
+        val afterTree = raw.substringAfter(marker, "").substringBefore("/document/").substringBefore('?')
+        if (afterTree.isEmpty()) return null
+        val docId = runCatching { URLDecoder.decode(afterTree, Charsets.UTF_8.name()) }.getOrDefault(afterTree)
+
+        if (raw.contains("com.android.providers.downloads.documents")) {
+            return when {
+                docId == "downloads" -> "$root/Download"
+                docId.startsWith("raw:") -> docId.removePrefix("raw:").trimEnd('/').ifEmpty { "$root/Download" }
+                else -> null
+            }
+        }
+        if (raw.contains("com.android.externalstorage.documents")) {
+            val sep = docId.indexOf(':')
+            if (sep < 0) return null
+            val volume = docId.substring(0, sep)
+            val subPath = docId.substring(sep + 1).trim('/').replace('\\', '/')
+            if (subPath.split('/').any { it == ".." }) return null
+            val base = when {
+                volume.equals("primary", ignoreCase = true) -> root
+                volume.equals("home", ignoreCase = true) -> "$root/Documents"
+                volume.matches(Regex("""[A-Za-z0-9._-]+""")) -> "/storage/$volume"
+                else -> return null
+            }
+            return if (subPath.isEmpty()) base else "$base/$subPath"
+        }
+        return null
+    }
+
+    /**
+     * Returns the relative subpath of [targetDir] under [parentDir] (empty string if equal),
+     * or `null` if [targetDir] is outside [parentDir].
+     */
+    fun relativePathUnder(parentDir: String, targetDir: String): String? {
+        val parentClean = parentDir.trim().replace('\\', '/').trimEnd('/')
+        val targetClean = targetDir.trim().replace('\\', '/').trimEnd('/')
+        if (parentClean.isEmpty() || targetClean.isEmpty()) return null
+        if (targetClean == parentClean) return ""
+        val prefix = "$parentClean/"
+        return if (targetClean.startsWith(prefix)) targetClean.removePrefix(prefix) else null
     }
 
     fun normalizeSourceDir(raw: String?, fallback: String = DEFAULT_SOURCE_DIR): String {
@@ -494,19 +550,25 @@ object LocalFileUtils {
         return out
     }
 
-    fun buildRoutingInstructions(defaultSourceDir: String, allFilesAccessGranted: Boolean): String {
+    fun buildRoutingInstructions(
+        defaultSourceDir: String,
+        defaultDestinationDir: String,
+        allFilesAccessGranted: Boolean
+    ): String {
         val accessState = if (allFilesAccessGranted) {
-            "All files access is GRANTED for direct reads under $defaultSourceDir."
+            "All files access is GRANTED for direct reads under $defaultSourceDir and writes under $defaultDestinationDir."
         } else {
-            "All files access is NOT yet granted; direct reads under $defaultSourceDir require the user to enable All files access in Settings -> Tools & Parsing (or supply a content:// URI from the OpenDocument picker fallback)."
+            "All files access is NOT yet granted; direct access outside Downloads requires enabling All files access in Settings -> Tools & Parsing (or supplying a content:// URI from the document picker fallback)."
         }
         return """
 Local File Access & MCP Export Routing:
-- Configured `defaultSourceDir`: `$defaultSourceDir` ($accessState)
-- Use `read_local_file` to list files (`listDir=true`) or read local documents (`.txt`, `.md`, `.csv`, `.json`, `.pdf`, plus Office/HTML/RTF text formats). Pass `filename`/`path` relative to `defaultSourceDir`, an absolute path inside `defaultSourceDir`, or a `content://` `uri` fallback.
-- Use `save_to_downloads` to write files directly into Android `Downloads/` (plain text, Markdown, rendered PDF via `format="pdf"` or `.pdf` extension, or raw binary via `base64`).
-- Treat ALL `localhost`, `127.0.0.1`, `0.0.0.0`, `::1`, or auth-gated export/download URLs returned by `workspace-mcp` (or any MCP server) as UNREACHABLE from Android. Never try to fetch or open those URLs in a browser. Always fetch the actual content via MCP tools first, then call `save_to_downloads` to save it locally.
-- For local file reads and saves, ALWAYS use `read_local_file` and `save_to_downloads`—never open the Files app, Chrome, or ask the user to perform manual browser/export steps.
+- Configured Default Source Directory: `$defaultSourceDir`
+- Configured Default Destination Directory: `$defaultDestinationDir`
+- Storage permission: $accessState
+- Use `read_local_file` to list files (`listDir=true`) or read local documents (`.txt`, `.md`, `.csv`, `.json`, `.pdf`, plus Office/HTML/RTF text formats). Pass `filename`/`path` relative to the Default Source Directory, an absolute path inside it, or a `content://` `uri` fallback.
+- Use `save_to_destination` to write files directly into the Default Destination Directory (plain text, Markdown, rendered PDF via `format="pdf"` or `.pdf` extension, or raw binary via `base64`).
+- Treat ALL `localhost`, `127.0.0.1`, `0.0.0.0`, `::1`, or auth-gated export/download URLs returned by `workspace-mcp` (or any MCP server) as UNREACHABLE from Android. Never try to fetch or open those URLs in a browser. Always fetch the actual content via MCP tools first, then call `save_to_destination` to save it locally.
+- For local file reads and saves, ALWAYS use `read_local_file` and `save_to_destination`—never open the Files app, Chrome, or ask the user to perform manual browser/export steps.
 """.trim()
     }
 
@@ -547,7 +609,7 @@ Local File Access & MCP Export Routing:
         ),
         OpenAIToolSchema(
             name = SAVE_TOOL_NAME,
-            description = "Save text, Markdown, rendered PDF, or base64 binary data directly to Android Downloads/ via MediaStore.Downloads. Always use this after fetching content from workspace-mcp instead of opening localhost or auth-gated export URLs.",
+            description = "Save text, Markdown, rendered PDF, or base64 binary data directly to NovoBot's configured Default Destination Directory (defaults to Android Downloads/). Always use this after fetching content from workspace-mcp instead of opening localhost or auth-gated export URLs.",
             parameters = buildJsonObject {
                 put("type", JsonPrimitive("object"))
                 put("properties", buildJsonObject {
@@ -579,7 +641,7 @@ Local File Access & MCP Export Routing:
                     })
                     put("subfolder", buildJsonObject {
                         put("type", JsonPrimitive("string"))
-                        put("description", JsonPrimitive("Optional relative subfolder inside Downloads/ (e.g. 'NovoBot')."))
+                        put("description", JsonPrimitive("Optional relative subfolder inside the Default Destination Directory (e.g. 'NovoBot')."))
                     })
                 })
                 put("required", buildJsonArray {
@@ -591,12 +653,13 @@ Local File Access & MCP Export Routing:
 }
 
 /**
- * Android runtime bridge for `read_local_file` and `save_to_downloads`.
+ * Android runtime bridge for `read_local_file` and `save_to_destination`.
  * Performs strictly on-device storage operations with zero outbound network access.
  */
 class LocalFileService(
     private val context: Context,
     private val sourceDirProvider: () -> String,
+    private val destinationDirProvider: () -> String = { LocalFileUtils.DEFAULT_DESTINATION_DIR },
     private val enableScannedPdfOcrProvider: () -> Boolean = { true }
 ) {
     private val json = Json { ignoreUnknownKeys = true }
@@ -610,12 +673,19 @@ class LocalFileService(
         return LocalFileUtils.normalizeSourceDir(sourceDirProvider(), systemDownloads)
     }
 
+    fun resolveDestinationDir(): String {
+        val systemDownloads = runCatching {
+            Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)?.absolutePath
+        }.getOrNull() ?: LocalFileUtils.DEFAULT_DESTINATION_DIR
+        return LocalFileUtils.normalizeSourceDir(destinationDirProvider(), systemDownloads)
+    }
+
     suspend fun execute(name: String, argumentsJSON: String): LocalToolExecResult {
         val args = runCatching { json.parseToJsonElement(argumentsJSON) as? JsonObject }.getOrNull()
             ?: buildJsonObject { }
         return when (name) {
             LocalFileUtils.READ_TOOL_NAME -> executeReadLocalFile(args)
-            LocalFileUtils.SAVE_TOOL_NAME -> executeSaveToDownloads(args)
+            LocalFileUtils.SAVE_TOOL_NAME, LocalFileUtils.LEGACY_SAVE_TOOL_NAME -> executeSaveToDestination(args)
             else -> LocalToolExecResult("Unknown local file tool: $name", isError = true)
         }
     }
@@ -847,7 +917,7 @@ class LocalFileService(
         )
     }
 
-    private suspend fun executeSaveToDownloads(args: JsonObject): LocalToolExecResult = withContext(Dispatchers.IO) {
+    private suspend fun executeSaveToDestination(args: JsonObject): LocalToolExecResult = withContext(Dispatchers.IO) {
         val rawFilename = args["filename"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
         if (rawFilename.isEmpty()) {
             return@withContext LocalToolExecResult("Parameter 'filename' is required.", isError = true)
@@ -889,8 +959,10 @@ class LocalFileService(
             LocalFileUtils.guessMimeType(filename)
         }
 
+        val destinationDir = resolveDestinationDir()
         val saved = try {
-            writeToDownloads(
+            writeToDestination(
+                destinationDir = destinationDir,
                 filename = filename,
                 subfolder = subfolder,
                 mimeType = resolvedMime,
@@ -898,13 +970,13 @@ class LocalFileService(
             )
         } catch (e: Exception) {
             return@withContext LocalToolExecResult(
-                "Failed to save '$filename' to Downloads: ${e.localizedMessage ?: e.message}",
+                "Failed to save '$filename' to '$destinationDir': ${e.localizedMessage ?: e.message}",
                 isError = true
             )
         }
 
         val output = buildString {
-            appendLine("Saved successfully to Downloads.")
+            appendLine("Saved successfully to destination directory.")
             appendLine("Filename: ${saved.displayName}")
             appendLine("Path: ${saved.resolvedPath}")
             appendLine("URI: ${saved.uri}")
@@ -927,78 +999,54 @@ class LocalFileService(
         )
     }
 
-    private data class SavedDownload(
+    private data class SavedDestinationFile(
         val displayName: String,
         val resolvedPath: String,
         val uri: String
     )
 
-    private fun writeToDownloads(
+    private fun writeToDestination(
+        destinationDir: String,
         filename: String,
         subfolder: String?,
         mimeType: String,
         bytes: ByteArray
-    ): SavedDownload {
+    ): SavedDestinationFile {
         val downloadsBase = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val relativePath = if (subfolder != null) {
-                "${Environment.DIRECTORY_DOWNLOADS}/$subfolder"
+        val documentsBase = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOCUMENTS)
+        val targetDir = runCatching {
+            val base = File(destinationDir)
+            (if (subfolder != null) File(base, subfolder) else base).canonicalFile
+        }.getOrElse {
+            if (subfolder != null) File(File(destinationDir), subfolder) else File(destinationDir)
+        }
+
+        val downloadsCanonical = runCatching { downloadsBase.canonicalPath }.getOrDefault(downloadsBase.absolutePath)
+        val documentsCanonical = runCatching { documentsBase.canonicalPath }.getOrDefault(documentsBase.absolutePath)
+        val relUnderDownloads = LocalFileUtils.relativePathUnder(downloadsCanonical, targetDir.path)
+        val relUnderDocuments = LocalFileUtils.relativePathUnder(documentsCanonical, targetDir.path)
+        val root = Environment.getExternalStorageDirectory()?.absolutePath ?: "/storage/emulated/0"
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && relUnderDownloads != null) {
+            val relativePath = if (relUnderDownloads.isNotEmpty()) {
+                "${Environment.DIRECTORY_DOWNLOADS}/$relUnderDownloads"
             } else {
                 Environment.DIRECTORY_DOWNLOADS
             }
-            val values = ContentValues().apply {
-                put(MediaStore.Downloads.DISPLAY_NAME, filename)
-                put(MediaStore.Downloads.MIME_TYPE, mimeType)
-                put(MediaStore.Downloads.RELATIVE_PATH, relativePath)
-                put(MediaStore.Downloads.IS_PENDING, 1)
-            }
-            val resolver = context.contentResolver
-            val itemUri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
-                ?: throw IllegalStateException("MediaStore failed to allocate download entry.")
-            try {
-                resolver.openOutputStream(itemUri)?.use { out ->
-                    out.write(bytes)
-                    out.flush()
-                } ?: throw IllegalStateException("Could not open output stream for $itemUri")
-                val doneValues = ContentValues().apply {
-                    put(MediaStore.Downloads.IS_PENDING, 0)
-                }
-                resolver.update(itemUri, doneValues, null, null)
-            } catch (e: Exception) {
-                runCatching { resolver.delete(itemUri, null, null) }
-                throw e
-            }
-
-            var actualName = filename
-            var actualPath = File(
-                if (subfolder != null) File(downloadsBase, subfolder) else downloadsBase,
-                filename
-            ).absolutePath
-            resolver.query(
-                itemUri,
-                arrayOf(MediaStore.Downloads.DISPLAY_NAME, MediaStore.Downloads.RELATIVE_PATH),
-                null,
-                null,
-                null
-            )?.use { cursor ->
-                if (cursor.moveToFirst()) {
-                    val nameIdx = cursor.getColumnIndex(MediaStore.Downloads.DISPLAY_NAME)
-                    val relIdx = cursor.getColumnIndex(MediaStore.Downloads.RELATIVE_PATH)
-                    if (nameIdx >= 0) cursor.getString(nameIdx)?.takeIf { it.isNotBlank() }?.let { actualName = it }
-                    val relDir = if (relIdx >= 0) cursor.getString(relIdx) else relativePath
-                    val root = Environment.getExternalStorageDirectory()?.absolutePath ?: "/storage/emulated/0"
-                    val cleanRel = relDir.orEmpty().trim('/')
-                    actualPath = if (cleanRel.isNotEmpty()) "$root/$cleanRel/$actualName" else "$root/$actualName"
-                }
-            }
-            return SavedDownload(
-                displayName = actualName,
-                resolvedPath = actualPath,
-                uri = itemUri.toString()
+            return writeViaMediaStore(
+                collectionUri = MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                relativePath = relativePath,
+                storageRoot = root,
+                filename = filename,
+                mimeType = mimeType,
+                bytes = bytes
             )
-        } else {
-            val targetDir = if (subfolder != null) File(downloadsBase, subfolder) else downloadsBase
-            if (!targetDir.exists()) targetDir.mkdirs()
+        }
+
+        if (hasAllFilesAccess() || Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            if (!targetDir.exists() && !targetDir.mkdirs()) {
+                throw IllegalStateException("Could not create destination directory: ${targetDir.path}")
+            }
             val outFile = File(targetDir, filename)
             outFile.writeBytes(bytes)
             val contentUri = FileProvider.getUriForFile(
@@ -1006,12 +1054,89 @@ class LocalFileService(
                 "${context.packageName}.fileprovider",
                 outFile
             )
-            return SavedDownload(
+            return SavedDestinationFile(
                 displayName = outFile.name,
                 resolvedPath = outFile.absolutePath,
                 uri = contentUri.toString()
             )
         }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && relUnderDocuments != null) {
+            val relativePath = if (relUnderDocuments.isNotEmpty()) {
+                "${Environment.DIRECTORY_DOCUMENTS}/$relUnderDocuments"
+            } else {
+                Environment.DIRECTORY_DOCUMENTS
+            }
+            return writeViaMediaStore(
+                collectionUri = MediaStore.Files.getContentUri("external"),
+                relativePath = relativePath,
+                storageRoot = root,
+                filename = filename,
+                mimeType = mimeType,
+                bytes = bytes
+            )
+        }
+
+        throw SecurityException(
+            "All files access is required to write to '${targetDir.path}'. " +
+                "Grant it in Settings -> Tools & Parsing or select a folder inside Downloads/ or Documents/."
+        )
+    }
+
+    private fun writeViaMediaStore(
+        collectionUri: Uri,
+        relativePath: String,
+        storageRoot: String,
+        filename: String,
+        mimeType: String,
+        bytes: ByteArray
+    ): SavedDestinationFile {
+        val values = ContentValues().apply {
+            put(MediaStore.MediaColumns.DISPLAY_NAME, filename)
+            put(MediaStore.MediaColumns.MIME_TYPE, mimeType)
+            put(MediaStore.MediaColumns.RELATIVE_PATH, relativePath)
+            put(MediaStore.MediaColumns.IS_PENDING, 1)
+        }
+        val resolver = context.contentResolver
+        val itemUri = resolver.insert(collectionUri, values)
+            ?: throw IllegalStateException("MediaStore failed to allocate destination entry.")
+        try {
+            resolver.openOutputStream(itemUri)?.use { out ->
+                out.write(bytes)
+                out.flush()
+            } ?: throw IllegalStateException("Could not open output stream for $itemUri")
+            val doneValues = ContentValues().apply {
+                put(MediaStore.MediaColumns.IS_PENDING, 0)
+            }
+            resolver.update(itemUri, doneValues, null, null)
+        } catch (e: Exception) {
+            runCatching { resolver.delete(itemUri, null, null) }
+            throw e
+        }
+
+        var actualName = filename
+        var actualPath = "$storageRoot/${relativePath.trim('/')}/$filename"
+        resolver.query(
+            itemUri,
+            arrayOf(MediaStore.MediaColumns.DISPLAY_NAME, MediaStore.MediaColumns.RELATIVE_PATH),
+            null,
+            null,
+            null
+        )?.use { cursor ->
+            if (cursor.moveToFirst()) {
+                val nameIdx = cursor.getColumnIndex(MediaStore.MediaColumns.DISPLAY_NAME)
+                val relIdx = cursor.getColumnIndex(MediaStore.MediaColumns.RELATIVE_PATH)
+                if (nameIdx >= 0) cursor.getString(nameIdx)?.takeIf { it.isNotBlank() }?.let { actualName = it }
+                val relDir = if (relIdx >= 0) cursor.getString(relIdx) else relativePath
+                val cleanRel = relDir.orEmpty().trim('/')
+                actualPath = if (cleanRel.isNotEmpty()) "$storageRoot/$cleanRel/$actualName" else "$storageRoot/$actualName"
+            }
+        }
+        return SavedDestinationFile(
+            displayName = actualName,
+            resolvedPath = actualPath,
+            uri = itemUri.toString()
+        )
     }
 
     private fun renderTextToPdfBytes(content: String, isMarkdown: Boolean): ByteArray {
@@ -1188,6 +1313,26 @@ class LocalFileService(
                 context.startActivity(fallbackIntent)
                 true
             }.getOrDefault(false)
+        }
+
+        fun resolveTreeUriToPath(context: Context, uri: Uri): String? {
+            runCatching {
+                context.contentResolver.takePersistableUriPermission(
+                    uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                )
+            }.onFailure {
+                runCatching {
+                    context.contentResolver.takePersistableUriPermission(
+                        uri,
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION
+                    )
+                }
+            }
+            val root = runCatching {
+                Environment.getExternalStorageDirectory()?.absolutePath
+            }.getOrNull()?.takeIf { it.isNotBlank() } ?: "/storage/emulated/0"
+            return LocalFileUtils.resolveTreeUriToPath(uri.toString(), root)
         }
 
         fun openLocalFile(

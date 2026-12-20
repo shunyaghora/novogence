@@ -54,7 +54,8 @@ data class ChatRunConfiguration(
     val mcpServerConfigs: List<MCPServerConfig>,
     val activeMCPServerIDs: Set<String>,
     val activeSkills: List<SkillDefinition> = emptyList(),
-    val defaultSourceDir: String = AppConfig.DEFAULT_SOURCE_DIR
+    val defaultSourceDir: String = AppConfig.DEFAULT_SOURCE_DIR,
+    val defaultDestinationDir: String = AppConfig.DEFAULT_DESTINATION_DIR
 )
 
 private data class ToolExecResult(
@@ -139,6 +140,7 @@ class ChatOrchestrator(
         val localFilesContext = if (localFileService != null) {
             LocalFileUtils.buildRoutingInstructions(
                 defaultSourceDir = localFileService.resolveSourceDir(),
+                defaultDestinationDir = localFileService.resolveDestinationDir(),
                 allFilesAccessGranted = localFileService.hasAllFilesAccess()
             )
         } else {
@@ -785,7 +787,7 @@ class ChatOrchestrator(
                 if (LocalFileUtils.isLoopbackOrUnreachableUrl(url)) {
                     return ToolExecResult(
                         "URL '$url' points to localhost/loopback and is unreachable from Android. " +
-                            "Fetch the actual document/file content via MCP tools and save it locally using `save_to_downloads`.",
+                            "Fetch the actual document/file content via MCP tools and save it locally using `save_to_destination`.",
                         true,
                         null
                     )

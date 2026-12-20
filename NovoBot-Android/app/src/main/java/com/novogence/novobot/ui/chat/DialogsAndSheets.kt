@@ -877,7 +877,7 @@ fun AutomationsBottomSheet(
 
             if (state.savedAutomations.isEmpty()) {
                 Text(
-                    text = "No saved automations yet. After running a phone-use task, tap \"Save Auto\" on the assistant response to save its steps for one-tap replay.",
+                    text = "No saved automations yet. After any chat response or phone-use task, tap \"Save Auto\" on the assistant response to save it for one-tap replay.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.padding(vertical = 12.dp)
@@ -904,7 +904,11 @@ fun AutomationsBottomSheet(
                             val schedLabel = auto.scheduleLabel
                             Text(
                                 text = buildString {
-                                    append("${auto.steps.size} step${if (auto.steps.size == 1) "" else "s"}")
+                                    if (auto.steps.isNotEmpty()) {
+                                        append("${auto.steps.size} step${if (auto.steps.size == 1) "" else "s"}")
+                                    } else {
+                                        append("Prompt automation")
+                                    }
                                     if (schedLabel != null) append(" · $schedLabel")
                                 },
                                 style = MaterialTheme.typography.labelSmall,

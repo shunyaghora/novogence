@@ -749,16 +749,22 @@ class NovoBotUnitTests {
     }
 
     @Test
-    fun appConfigDefaultSourceDirDefaultsAndRoundTrips() {
+    fun appConfigDefaultSourceAndDestinationDirsDefaultAndRoundTrip() {
         val json = kotlinx.serialization.json.Json { ignoreUnknownKeys = true; encodeDefaults = true }
         val legacy = json.decodeFromString(com.novogence.novobot.data.models.AppConfig.serializer(), "{}")
         assertEquals("/storage/emulated/0/Download", legacy.defaultSourceDir)
+        assertEquals("/storage/emulated/0/Download", legacy.defaultDestinationDir)
 
-        val custom = legacy.copy(defaultSourceDir = "/storage/emulated/0/Documents/Work/").normalized()
+        val custom = legacy.copy(
+            defaultSourceDir = "/storage/emulated/0/Documents/Work/",
+            defaultDestinationDir = "/storage/emulated/0/Documents/Exports/"
+        ).normalized()
         assertEquals("/storage/emulated/0/Documents/Work", custom.defaultSourceDir)
+        assertEquals("/storage/emulated/0/Documents/Exports", custom.defaultDestinationDir)
         val encoded = json.encodeToString(com.novogence.novobot.data.models.AppConfig.serializer(), custom)
         val decoded = json.decodeFromString(com.novogence.novobot.data.models.AppConfig.serializer(), encoded)
         assertEquals("/storage/emulated/0/Documents/Work", decoded.defaultSourceDir)
+        assertEquals("/storage/emulated/0/Documents/Exports", decoded.defaultDestinationDir)
     }
 
     @Test
@@ -890,9 +896,40 @@ class NovoBotUnitTests {
         assertEquals(com.novogence.novobot.services.PdfLineStyle.BULLET, styled[1].style)
         assertEquals(com.novogence.novobot.services.PdfLineStyle.CODE, styled[2].style)
 
+        // SAF OpenDocumentTree URI -> filesystem path & relative path helpers
+        assertEquals(
+            "/storage/emulated/0/Download",
+            utils.resolveTreeUriToPath("content://com.android.externalstorage.documents/tree/primary%3ADownload")
+        )
+        assertEquals(
+            "/storage/emulated/0/Documents/Work Files",
+            utils.resolveTreeUriToPath("content://com.android.externalstorage.documents/tree/primary%3ADocuments%2FWork%20Files")
+        )
+        assertEquals(
+            "/storage/emulated/0/Documents/Notes",
+            utils.resolveTreeUriToPath("content://com.android.externalstorage.documents/tree/home%3ANotes")
+        )
+        assertEquals(
+            "/storage/1234-5678/Backups",
+            utils.resolveTreeUriToPath("content://com.android.externalstorage.documents/tree/1234-5678%3ABackups")
+        )
+        assertEquals(
+            "/storage/emulated/0/Download",
+            utils.resolveTreeUriToPath("content://com.android.providers.downloads.documents/tree/downloads")
+        )
+        assertEquals(
+            null,
+            utils.resolveTreeUriToPath("content://com.android.externalstorage.documents/tree/primary%3A..%2Fsecret")
+        )
+        assertEquals("", utils.relativePathUnder("/storage/emulated/0/Download", "/storage/emulated/0/Download/"))
+        assertEquals("NovoBot", utils.relativePathUnder("/storage/emulated/0/Download", "/storage/emulated/0/Download/NovoBot"))
+        assertEquals(null, utils.relativePathUnder("/storage/emulated/0/Download", "/storage/emulated/0/Documents"))
+
         // Schema checks
         val names = utils.toolSchemas.map { it.name }.toSet()
-        assertEquals(setOf("read_local_file", "save_to_downloads"), names)
+        assertEquals(setOf("read_local_file", "save_to_destination"), names)
+        assertTrue(utils.isLocalFileTool("save_to_destination"))
+        assertTrue(utils.isLocalFileTool("save_to_downloads"))
         val readProps = utils.toolSchemas.first { it.name == "read_local_file" }.parameters.jsonObject["properties"]!!.jsonObject
         assertTrue(readProps.containsKey("path"))
         assertTrue(readProps.containsKey("filename"))
@@ -900,7 +937,7 @@ class NovoBotUnitTests {
         assertTrue(readProps.containsKey("uri"))
         assertTrue(readProps.containsKey("maxChars"))
         assertTrue(readProps.containsKey("returnBase64"))
-        val saveProps = utils.toolSchemas.first { it.name == "save_to_downloads" }.parameters.jsonObject["properties"]!!.jsonObject
+        val saveProps = utils.toolSchemas.first { it.name == "save_to_destination" }.parameters.jsonObject["properties"]!!.jsonObject
         assertTrue(saveProps.containsKey("filename"))
         assertTrue(saveProps.containsKey("content"))
         assertTrue(saveProps.containsKey("base64"))

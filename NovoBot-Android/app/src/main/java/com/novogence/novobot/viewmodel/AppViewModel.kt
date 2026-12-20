@@ -161,6 +161,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     private val localFileService = LocalFileService(
         context = appContext,
         sourceDirProvider = { _uiState.value.config.defaultSourceDir },
+        destinationDirProvider = { _uiState.value.config.defaultDestinationDir },
         enableScannedPdfOcrProvider = { _uiState.value.config.generation.enableScannedPDFOCR }
     )
     private val database = DatabaseManager(appContext)
@@ -882,7 +883,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             mcpServerConfigs = state.config.mcpServers,
             activeMCPServerIDs = state.activeMCPServerIDs,
             activeSkills = skillsForTurn,
-            defaultSourceDir = state.config.defaultSourceDir
+            defaultSourceDir = state.config.defaultSourceDir,
+            defaultDestinationDir = state.config.defaultDestinationDir
         )
 
         _uiState.update {
@@ -1295,11 +1297,11 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     argumentsJSON = it.replayArgumentsJSON ?: it.argumentsJSON
                 )
             }
-        if (phoneSteps.isEmpty()) {
-            showToast("No phone-use steps found to save")
+        val fullPrompt = originalPromptForMessage(message)
+        if (phoneSteps.isEmpty() && fullPrompt.isBlank()) {
+            showToast("No prompt or steps found to save")
             return
         }
-        val fullPrompt = originalPromptForMessage(message)
         val curState = _uiState.value
         val item = SavedAutomation(
             name = cleaned,
@@ -1313,8 +1315,13 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             val updated = listOf(item) + _uiState.value.savedAutomations
             _uiState.update { it.copy(savedAutomations = updated) }
+            val toastLabel = if (phoneSteps.isNotEmpty()) {
+                "Saved automation \"$cleaned\" (${phoneSteps.size} steps)"
+            } else {
+                "Saved automation \"$cleaned\""
+            }
             runCatching { automationStore.saveAll(updated) }
-                .onSuccess { showToast("Saved automation \"$cleaned\" (${phoneSteps.size} steps)") }
+                .onSuccess { showToast(toastLabel) }
                 .onFailure { setError("Failed to save automation: ${it.localizedMessage ?: it.message}") }
         }
     }
@@ -1648,7 +1655,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                         mcpServerConfigs = curState.config.mcpServers,
                         activeMCPServerIDs = resolvedMcpIDs,
                         activeSkills = resolvedSkills,
-                        defaultSourceDir = curState.config.defaultSourceDir
+                        defaultSourceDir = curState.config.defaultSourceDir,
+                        defaultDestinationDir = curState.config.defaultDestinationDir
                     )
                     val baseCalls = assistantMsg.toolCalls
                     val finalMsg = orchestrator.runAssistantTurn(

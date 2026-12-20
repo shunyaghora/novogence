@@ -104,7 +104,7 @@ fun AutomationsSettingsTab(
                     style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold)
                 )
                 Text(
-                    text = "After running a phone-use task in chat, tap \"Save Auto\" on the assistant response to save its steps here.",
+                    text = "After any chat response or phone-use task, tap \"Save Auto\" on the assistant response to save it here.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -133,7 +133,11 @@ fun AutomationsSettingsTab(
                             val schedLabel = auto.scheduleLabel
                             Text(
                                 text = buildString {
-                                    append("${auto.steps.size} step${if (auto.steps.size == 1) "" else "s"}")
+                                    if (auto.steps.isNotEmpty()) {
+                                        append("${auto.steps.size} step${if (auto.steps.size == 1) "" else "s"}")
+                                    } else {
+                                        append("Prompt automation")
+                                    }
                                     if (schedLabel != null) append(" · $schedLabel")
                                 },
                                 style = MaterialTheme.typography.labelSmall,
