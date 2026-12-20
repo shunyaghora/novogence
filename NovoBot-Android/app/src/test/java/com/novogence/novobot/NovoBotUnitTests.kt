@@ -998,7 +998,11 @@ class NovoBotUnitTests {
         assertTrue(instructions.contains("NEVER pass Android local file paths"))
         assertTrue(instructions.contains("create_doc"))
         assertTrue(instructions.contains("returnBase64 = true"))
+        assertTrue(instructions.contains("user_google_email"))
+        assertTrue(instructions.contains("file_name"))
         assertTrue(instructions.contains("content_mime_type"))
+        assertTrue(instructions.contains("base64_content"))
+        assertTrue(instructions.contains("together in ONE single call"))
         assertTrue(instructions.contains("NEVER claim upload success"))
     }
 
@@ -1011,6 +1015,32 @@ class NovoBotUnitTests {
         assertTrue(utils.isCreateDriveFileTool("create_drive_file"))
         assertTrue(utils.isCreateDriveFileTool("workspace_mcp__create_drive_file"))
         assertEquals(false, utils.isCreateDriveFileTool("read_local_file"))
+
+        // Block missing or blank file_name (even without base64_content)
+        val missingFileName = utils.validateAndSanitizeCreateDriveFileArgs(
+            """{"content":"Hello world"}"""
+        )
+        assertNotNull(missingFileName.blockedError)
+        val missingFnJson = json.parseToJsonElement(missingFileName.blockedError!!).jsonObject
+        assertEquals("blocked", missingFnJson["status"]!!.jsonPrimitive.content)
+        assertEquals("validation_failed", missingFnJson["error"]!!.jsonPrimitive.content)
+        assertTrue(missingFnJson["missing_fields"]!!.toString().contains("file_name"))
+        assertTrue(missingFnJson["required_fields"]!!.toString().contains("user_google_email"))
+
+        // Block both missing file_name and missing content_mime_type together
+        val missingBoth = utils.validateAndSanitizeCreateDriveFileArgs(
+            """{"file_name":"   ","base64_content":"data:application/pdf;base64,JVBERi0xLjQ="}"""
+        )
+        assertNotNull(missingBoth.blockedError)
+        val missingBothJson = json.parseToJsonElement(missingBoth.blockedError!!).jsonObject
+        assertTrue(missingBothJson["missing_fields"]!!.toString().contains("file_name"))
+        assertTrue(missingBothJson["missing_fields"]!!.toString().contains("content_mime_type"))
+        assertEquals("application/pdf", missingBothJson["suggested_content_mime_type"]!!.jsonPrimitive.content)
+
+        // Block malformed JSON args
+        val badJson = utils.validateAndSanitizeCreateDriveFileArgs("{not-json")
+        assertNotNull(badJson.blockedError)
+        assertTrue(badJson.blockedError!!.contains("validation_failed"))
 
         // Block base64_content when content_mime_type is missing or empty
         val missingMime = utils.validateAndSanitizeCreateDriveFileArgs(
@@ -1025,9 +1055,9 @@ class NovoBotUnitTests {
         assertNotNull(blankMime.blockedError)
         assertTrue(blankMime.blockedError!!.contains("text/markdown"))
 
-        // Allow when content_mime_type is non-empty and strip data:*;base64, prefix
+        // Allow when file_name and content_mime_type are non-empty and strip data:*;base64, prefix
         val validWithPrefix = utils.validateAndSanitizeCreateDriveFileArgs(
-            """{"file_name":"report.pdf","base64_content":"data:application/pdf;base64,JVBERi0xLjQ=","content_mime_type":"application/pdf"}"""
+            """{"user_google_email":"me@example.com","file_name":"report.pdf","base64_content":"data:application/pdf;base64,JVBERi0xLjQ=","content_mime_type":"application/pdf"}"""
         )
         assertEquals(null, validWithPrefix.blockedError)
         assertTrue(validWithPrefix.strippedDataUriPrefix)
@@ -1035,7 +1065,7 @@ class NovoBotUnitTests {
         assertEquals("JVBERi0xLjQ=", sanitizedObj["base64_content"]!!.jsonPrimitive.content)
         assertEquals("application/pdf", sanitizedObj["content_mime_type"]!!.jsonPrimitive.content)
 
-        // Plain text calls without base64_content pass through untouched
+        // Plain text calls with file_name pass through untouched
         val textCall = utils.validateAndSanitizeCreateDriveFileArgs(
             """{"file_name":"notes.txt","content":"Hello"}"""
         )

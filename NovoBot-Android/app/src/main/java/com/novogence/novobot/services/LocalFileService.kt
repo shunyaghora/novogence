@@ -266,49 +266,117 @@ Required workflow for uploading a local file to Google Drive:
     }
 
     /**
-     * Validates and normalizes arguments for `workspace-mcp`'s `create_drive_file`:
-     * - Blocks calls that supply non-empty `base64_content` without a non-empty `content_mime_type`.
-     * - Strips any `data:*;base64,` prefix from `base64_content` before sending to the MCP server.
+     * Pre-dispatch validator and sanitizer for `workspace-mcp`'s `create_drive_file`:
+     * - Rejects calls missing a non-empty `file_name` (and malformed JSON payloads).
+     * - Rejects calls that supply non-empty `base64_content` without a non-empty `content_mime_type`.
+     * - Returns a structured JSON validation error listing missing/required fields before retrying.
+     * - Strips any `data:*;base64,` prefix from `base64_content` on valid calls.
      */
     fun validateAndSanitizeCreateDriveFileArgs(argumentsJSON: String): CreateDriveFileValidation {
         val parsed = runCatching {
             kotlinx.serialization.json.Json.parseToJsonElement(argumentsJSON) as? JsonObject
-        }.getOrNull() ?: return CreateDriveFileValidation(sanitizedArgumentsJSON = argumentsJSON)
-
-        val rawBase64 = parsed["base64_content"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
-        if (rawBase64.isEmpty()) {
-            return CreateDriveFileValidation(sanitizedArgumentsJSON = argumentsJSON)
+        }.getOrNull() ?: run {
+            val errJson = buildJsonObject {
+                put("status", JsonPrimitive("blocked"))
+                put("error", JsonPrimitive("validation_failed"))
+                put("tool", JsonPrimitive("create_drive_file"))
+                put("missing_fields", buildJsonArray {
+                    add(JsonPrimitive("file_name"))
+                })
+                put("required_fields", buildJsonArray {
+                    add(JsonPrimitive("user_google_email"))
+                    add(JsonPrimitive("file_name"))
+                    add(JsonPrimitive("content_mime_type"))
+                    add(JsonPrimitive("base64_content"))
+                })
+                put("message", JsonPrimitive("Arguments must be a valid JSON object containing required fields before retrying create_drive_file."))
+            }.toString()
+            return CreateDriveFileValidation(blockedError = errJson, sanitizedArgumentsJSON = argumentsJSON)
         }
 
+        val fileName = parsed["file_name"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+        val rawBase64 = parsed["base64_content"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
         val mime = parsed["content_mime_type"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
-        val (cleanBase64, stripped) = stripDataUriBase64Prefix(rawBase64)
-        if (mime.isEmpty()) {
-            val fileNameHint = parsed["file_name"]?.jsonPrimitive?.contentOrNull
-                ?: parsed["filename"]?.jsonPrimitive?.contentOrNull
-                ?: parsed["name"]?.jsonPrimitive?.contentOrNull
-                ?: ""
-            val suggestedMime = parsed["mime_type"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
-                ?: rawBase64.takeIf { it.startsWith("data:", ignoreCase = true) }
-                    ?.substringAfter("data:")?.substringBefore(";")?.substringBefore(",")
-                    ?.trim()?.takeIf { it.contains("/") }
-                ?: fileNameHint.takeIf { it.contains(".") }?.let { guessMimeType(it) }
-                    ?.takeIf { it != "application/octet-stream" }
-                ?: "application/pdf"
-            val msg = buildString {
-                appendLine("BLOCKED: `create_drive_file` was called with `base64_content` but `content_mime_type` is missing or empty.")
-                appendLine("Always include a non-empty `content_mime_type` (e.g., `application/pdf` for `.pdf`, `text/markdown` for `.md`, `text/plain` for `.txt`).")
-                appendLine("Suggested value for this call: `content_mime_type`: \"$suggestedMime\".")
-                if (stripped) {
-                    append("Also strip the `data:*;base64,` prefix from `base64_content` and pass raw base64 bytes only.")
-                } else {
-                    append("Ensure `base64_content` contains raw base64 only with no `data:*;base64,` prefix.")
-                }
+        val userEmail = parsed["user_google_email"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+        val (cleanBase64, stripped) = if (rawBase64.isNotEmpty()) {
+            stripDataUriBase64Prefix(rawBase64)
+        } else {
+            "" to false
+        }
+
+        val missingFields = mutableListOf<String>()
+        if (fileName.isEmpty()) {
+            missingFields.add("file_name")
+        }
+        if (rawBase64.isNotEmpty() && mime.isEmpty()) {
+            missingFields.add("content_mime_type")
+        }
+
+        if (missingFields.isNotEmpty()) {
+            val fileNameHint = fileName
+                .ifEmpty { parsed["filename"]?.jsonPrimitive?.contentOrNull.orEmpty() }
+                .ifEmpty { parsed["name"]?.jsonPrimitive?.contentOrNull.orEmpty() }
+            val suggestedMime = if (rawBase64.isNotEmpty() && mime.isEmpty()) {
+                parsed["mime_type"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: rawBase64.takeIf { it.startsWith("data:", ignoreCase = true) }
+                        ?.substringAfter("data:")?.substringBefore(";")?.substringBefore(",")
+                        ?.trim()?.takeIf { it.contains("/") }
+                    ?: fileNameHint.takeIf { it.contains(".") }?.let { guessMimeType(it) }
+                        ?.takeIf { it != "application/octet-stream" }
+                    ?: "application/pdf"
+            } else {
+                null
             }
+            val message = buildString {
+                append("Validation failed before dispatching `create_drive_file`: missing required field(s) ")
+                append(missingFields.joinToString(", ") { "`$it`" })
+                append(". Supply `user_google_email`, `file_name`, `content_mime_type`, and `base64_content` together in one call before retrying")
+                if (suggestedMime != null) {
+                    append(" (suggested `content_mime_type`: \"$suggestedMime\"; e.g., `application/pdf` for `.pdf`, `text/markdown` for `.md`, `text/plain` for `.txt`)")
+                }
+                if (stripped) {
+                    append(". Strip the `data:*;base64,` prefix from `base64_content` and pass raw base64 only")
+                }
+                if (userEmail.isEmpty()) {
+                    append(". Also ensure `user_google_email` is included")
+                }
+                append(".")
+            }
+            val errJson = buildJsonObject {
+                put("status", JsonPrimitive("blocked"))
+                put("error", JsonPrimitive("validation_failed"))
+                put("tool", JsonPrimitive("create_drive_file"))
+                put("missing_fields", buildJsonArray {
+                    missingFields.forEach { add(JsonPrimitive(it)) }
+                })
+                put("required_fields", buildJsonArray {
+                    add(JsonPrimitive("user_google_email"))
+                    add(JsonPrimitive("file_name"))
+                    add(JsonPrimitive("content_mime_type"))
+                    add(JsonPrimitive("base64_content"))
+                })
+                if (userEmail.isEmpty()) {
+                    put("missing_recommended_fields", buildJsonArray {
+                        add(JsonPrimitive("user_google_email"))
+                    })
+                }
+                if (suggestedMime != null) {
+                    put("suggested_content_mime_type", JsonPrimitive(suggestedMime))
+                }
+                if (rawBase64.isNotEmpty()) {
+                    put("strip_data_uri_prefix", JsonPrimitive(stripped))
+                }
+                put("message", JsonPrimitive(message))
+            }.toString()
             return CreateDriveFileValidation(
-                blockedError = msg,
+                blockedError = errJson,
                 sanitizedArgumentsJSON = argumentsJSON,
                 strippedDataUriPrefix = stripped
             )
+        }
+
+        if (rawBase64.isEmpty()) {
+            return CreateDriveFileValidation(sanitizedArgumentsJSON = argumentsJSON)
         }
 
         if (!stripped && cleanBase64 == parsed["base64_content"]?.jsonPrimitive?.contentOrNull) {
@@ -798,7 +866,7 @@ Local File Access & MCP Export/Upload Routing:
   1. First read the file on-device using `read_local_file`.
   2. For text-based files (`.txt`, `.md`, `.csv`, `.json`), pass the extracted text content directly to `workspace-mcp`'s `create_drive_file` / `create_doc` tool.
   3. For binary files (like `.pdf`), check whether the MCP tool schema accepts inline base64/binary content; if it does, call `read_local_file(returnBase64 = true)` and pass it inline. If the MCP tool only accepts a server-side local path or plain text, clearly inform the user instead of retrying the Android path or silently saving raw text as a broken `.pdf`.
-  4. Whenever calling `create_drive_file` with `base64_content`, ALWAYS include a non-empty `content_mime_type` (e.g., `application/pdf` for `.pdf`, `text/markdown` for `.md`, `text/plain` for `.txt`) and strip any `data:*;base64,` prefix from `base64_content` (send raw base64 only). Calls missing `content_mime_type` are blocked by NovoBot's validator.
+  4. Whenever calling `create_drive_file` with binary/base64 uploads, ALWAYS supply `user_google_email`, `file_name`, `content_mime_type`, and `base64_content` together in ONE single call (e.g., `application/pdf` for `.pdf`, `text/markdown` for `.md`, `text/plain` for `.txt`), and strip any `data:*;base64,` prefix from `base64_content` (send raw base64 only). NovoBot's pre-dispatch validator blocks calls missing a non-empty `file_name` or missing `content_mime_type` when `base64_content` is provided.
   5. If `create_drive_file` returns an error—even after partially creating a file or returning a file ID—report the failure clearly and warn that a partial file may exist on Google Drive; NEVER claim upload success.
 - For local file reads and saves, ALWAYS use `read_local_file` and `save_to_destination`—never open the Files app, Chrome, or ask the user to perform manual browser/export steps.
 """.trim()
