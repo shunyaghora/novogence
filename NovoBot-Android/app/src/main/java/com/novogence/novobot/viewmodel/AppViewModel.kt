@@ -1751,10 +1751,22 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private fun playCompletionDing() {
+    fun setCompletionSound(uri: String?, title: String?) {
+        updateConfig { it.copy(completionSoundUri = uri, completionSoundTitle = title) }
+    }
+
+    fun playCompletionDing() {
         runCatching {
-            val uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
-            val ringtone = if (uri != null) RingtoneManager.getRingtone(appContext, uri) else null
+            val saved = _uiState.value.config.completionSoundUri
+            if (saved == COMPLETION_SOUND_MUTED) return
+            val defaultUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+            val chosenUri = if (!saved.isNullOrBlank()) {
+                runCatching { Uri.parse(saved) }.getOrNull() ?: defaultUri
+            } else {
+                defaultUri
+            }
+            val ringtone = chosenUri?.let { RingtoneManager.getRingtone(appContext, it) }
+                ?: defaultUri?.let { RingtoneManager.getRingtone(appContext, it) }
             if (ringtone != null) {
                 ringtone.play()
             } else {
@@ -1783,6 +1795,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     companion object {
+        const val COMPLETION_SOUND_MUTED = "none"
+
         internal fun formatSkillsUsedLine(skills: List<SkillDefinition>): String =
             if (skills.isEmpty()) "Skills used: None"
             else "Skills used: ${skills.joinToString(", ") { it.name }}"

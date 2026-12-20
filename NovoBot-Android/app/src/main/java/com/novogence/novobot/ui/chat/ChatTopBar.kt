@@ -133,34 +133,40 @@ fun ChatTopBar(
                 }
             },
             actions = {
-                // Active tools button with badge
+                // Active tools button with side-by-side count pill so the icon is never obscured
                 val activeCount = (if (state.webSearchEnabled) 1 else 0) +
                     (if (state.phoneUseEnabled) 1 else 0) +
                     state.activeMCPToolCount + state.activeSkills.size
-                Box {
-                    IconButton(onClick = onOpenTools) {
-                        Icon(
-                            imageVector = Icons.Default.Build,
-                            contentDescription = "Tools & Skills",
-                            modifier = Modifier.size(20.dp)
-                        )
-                    }
+                Row(
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .clickable(onClick = onOpenTools)
+                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Build,
+                        contentDescription = "Tools & Skills",
+                        modifier = Modifier.size(18.dp)
+                    )
                     if (activeCount > 0) {
                         Box(
                             modifier = Modifier
-                                .align(Alignment.TopEnd)
-                                .padding(top = 6.dp, end = 6.dp)
                                 .clip(CircleShape)
                                 .background(MaterialTheme.colorScheme.primary)
-                                .padding(horizontal = 4.dp, vertical = 1.dp)
+                                .padding(horizontal = 5.dp, vertical = 1.dp),
+                            contentAlignment = Alignment.Center
                         ) {
                             Text(
                                 text = activeCount.toString(),
                                 style = MaterialTheme.typography.labelSmall.copy(
-                                    fontSize = 9.sp,
+                                    fontSize = 10.sp,
+                                    lineHeight = 11.sp,
                                     fontWeight = FontWeight.Bold
                                 ),
-                                color = MaterialTheme.colorScheme.onPrimary
+                                color = MaterialTheme.colorScheme.onPrimary,
+                                maxLines = 1
                             )
                         }
                     }

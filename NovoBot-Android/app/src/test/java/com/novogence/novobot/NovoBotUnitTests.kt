@@ -702,4 +702,21 @@ class NovoBotUnitTests {
         val preserved = HTTPMCPTransport.appendPreservedAuthUrls("Authentication required", listOf(rpcErr))
         assertTrue(preserved.contains("Auth URL: https://accounts.google.com/o/oauth2/v2/auth?client_id=abc&scope=drive"))
     }
+
+    @Test
+    fun appConfigCompletionSoundDefaultsNullAndRoundTrips() {
+        val json = kotlinx.serialization.json.Json { ignoreUnknownKeys = true; encodeDefaults = true }
+        val legacy = json.decodeFromString(com.novogence.novobot.data.models.AppConfig.serializer(), "{}")
+        assertEquals(null, legacy.completionSoundUri)
+        assertEquals(null, legacy.completionSoundTitle)
+
+        val custom = legacy.copy(
+            completionSoundUri = "content://media/internal/audio/media/42",
+            completionSoundTitle = "Chime"
+        )
+        val encoded = json.encodeToString(com.novogence.novobot.data.models.AppConfig.serializer(), custom)
+        val decoded = json.decodeFromString(com.novogence.novobot.data.models.AppConfig.serializer(), encoded)
+        assertEquals("content://media/internal/audio/media/42", decoded.completionSoundUri)
+        assertEquals("Chime", decoded.completionSoundTitle)
+    }
 }

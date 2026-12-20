@@ -1,10 +1,13 @@
 package com.novogence.novobot.ui.settings
 
 import android.Manifest
+import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.media.RingtoneManager
 import android.net.Uri
+import android.os.Build
 import android.os.PowerManager
 import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -24,12 +27,14 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.AccessibilityNew
 import androidx.compose.material.icons.filled.Assistant
 import androidx.compose.material.icons.filled.BatterySaver
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Layers
 import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.NotificationsActive
 import androidx.compose.material.icons.filled.PrivacyTip
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.Button
@@ -40,6 +45,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -389,6 +395,112 @@ fun PhoneUseSettingsTab(
                     valueRange = 0.2f..0.9f,
                     steps = 13
                 )
+            }
+
+            // Completion Sound Picker
+            val soundPickerLauncher = rememberLauncherForActivityResult(
+                contract = ActivityResultContracts.StartActivityForResult()
+            ) { result ->
+                if (result.resultCode == Activity.RESULT_OK) {
+                    val picked: Uri? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        result.data?.getParcelableExtra(RingtoneManager.EXTRA_RINGTONE_PICKED_URI, Uri::class.java)
+                    } else {
+                        @Suppress("DEPRECATION")
+                        result.data?.getParcelableExtra(RingtoneManager.EXTRA_RINGTONE_PICKED_URI)
+                    }
+                    val defaultUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+                    when {
+                        picked == null -> {
+                            viewModel.setCompletionSound(AppViewModel.COMPLETION_SOUND_MUTED, "Muted (Off)")
+                        }
+                        defaultUri != null && picked == defaultUri -> {
+                            viewModel.setCompletionSound(null, null)
+                        }
+                        else -> {
+                            val title = runCatching {
+                                RingtoneManager.getRingtone(context, picked)?.getTitle(context)
+                            }.getOrNull()?.takeIf { it.isNotBlank() } ?: "Custom Sound"
+                            viewModel.setCompletionSound(picked.toString(), title)
+                        }
+                    }
+                }
+            }
+
+            val currentSoundLabel = when (state.config.completionSoundUri) {
+                AppViewModel.COMPLETION_SOUND_MUTED -> "Muted (Off)"
+                null, "" -> "Default Notification"
+                else -> state.config.completionSoundTitle?.takeIf { it.isNotBlank() } ?: "Custom Sound"
+            }
+
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.NotificationsActive,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Completion Sound",
+                            style = MaterialTheme.typography.bodyMedium
+                        )
+                        Text(
+                            text = currentSoundLabel,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Button(
+                        onClick = {
+                            val defaultUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+                            val existingUri = when (state.config.completionSoundUri) {
+                                AppViewModel.COMPLETION_SOUND_MUTED -> null
+                                null, "" -> defaultUri
+                                else -> runCatching { Uri.parse(state.config.completionSoundUri) }.getOrNull() ?: defaultUri
+                            }
+                            val intent = Intent(RingtoneManager.ACTION_RINGTONE_PICKER).apply {
+                                putExtra(RingtoneManager.EXTRA_RINGTONE_TYPE, RingtoneManager.TYPE_NOTIFICATION)
+                                putExtra(RingtoneManager.EXTRA_RINGTONE_TITLE, "Automation Completion Sound")
+                                putExtra(RingtoneManager.EXTRA_RINGTONE_SHOW_DEFAULT, true)
+                                putExtra(RingtoneManager.EXTRA_RINGTONE_SHOW_SILENT, true)
+                                putExtra(RingtoneManager.EXTRA_RINGTONE_DEFAULT_URI, defaultUri)
+                                putExtra(RingtoneManager.EXTRA_RINGTONE_EXISTING_URI, existingUri)
+                            }
+                            runCatching { soundPickerLauncher.launch(intent) }
+                                .onFailure { viewModel.showToast("Could not open sound picker") }
+                        }
+                    ) {
+                        Text("Choose Sound")
+                    }
+                    OutlinedButton(
+                        onClick = { viewModel.playCompletionDing() },
+                        enabled = state.config.completionSoundUri != AppViewModel.COMPLETION_SOUND_MUTED
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.VolumeUp,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Test")
+                    }
+                    if (state.config.completionSoundUri != null) {
+                        TextButton(onClick = { viewModel.setCompletionSound(null, null) }) {
+                            Text("Reset")
+                        }
+                    }
+                }
             }
         }
 

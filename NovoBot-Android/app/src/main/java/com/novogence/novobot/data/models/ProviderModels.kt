@@ -104,6 +104,8 @@ data class AppConfig(
     val phoneUseVisionScreenshots: Boolean = true,
     val manualFocusDialogEnabled: Boolean = false,
     val scrollDistanceFraction: Float = 0.6f,
+    val completionSoundUri: String? = null,
+    val completionSoundTitle: String? = null,
     val webSearchEnabledByDefault: Boolean = false,
     val doubleTapNewChatEnabled: Boolean = true,
     val useKeystoreForSecrets: Boolean = true,
