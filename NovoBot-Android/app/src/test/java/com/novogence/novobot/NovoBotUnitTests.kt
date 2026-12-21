@@ -927,10 +927,14 @@ class NovoBotUnitTests {
 
         // Schema checks
         val names = utils.toolSchemas.map { it.name }.toSet()
-        assertEquals(setOf("read_local_file", "save_to_destination", "upload_local_file_to_drive"), names)
+        assertEquals(
+            setOf("read_local_file", "save_to_destination", "upload_local_file_to_drive", "download_drive_file_to_local"),
+            names
+        )
         assertTrue(utils.isLocalFileTool("save_to_destination"))
         assertTrue(utils.isLocalFileTool("save_to_downloads"))
         assertTrue(utils.isLocalFileTool("upload_local_file_to_drive"))
+        assertTrue(utils.isLocalFileTool("download_drive_file_to_local"))
         val readProps = utils.toolSchemas.first { it.name == "read_local_file" }.parameters.jsonObject["properties"]!!.jsonObject
         assertTrue(readProps.containsKey("path"))
         assertTrue(readProps.containsKey("filename"))
@@ -1013,6 +1017,7 @@ class NovoBotUnitTests {
         assertTrue(instructions.contains("base64_content"))
         assertTrue(instructions.contains("Configured Default Google Drive Folder: `NovoBot`"))
         assertTrue(instructions.contains("injects this folder's Drive `folder_id`"))
+        assertTrue(instructions.contains("download_drive_file_to_local"))
         assertTrue(instructions.contains("NEVER claim upload success"))
     }
 
@@ -1280,5 +1285,85 @@ class NovoBotUnitTests {
         }
 
         assertTrue(driveUtils.looksLikeFolderNotFoundError("HTTP 404: File not found: 1CachedFolder123"))
+    }
+
+    @Test
+    fun driveDownloadBridgeRewritesLoopbackUrlsParsesMetadataAndFiltersHtml() {
+        val dlUtils = com.novogence.novobot.services.DriveDownloadUtils
+
+        // Intercepted remote download tool names
+        assertTrue(dlUtils.isRemoteDriveDownloadTool("download_drive_file"))
+        assertTrue(dlUtils.isRemoteDriveDownloadTool("workspace_mcp__download_drive_file"))
+        assertEquals(false, dlUtils.isRemoteDriveDownloadTool("download_drive_file_to_local"))
+        assertTrue(dlUtils.isGetDriveDownloadUrlTool("workspace_mcp__get_drive_file_download_url"))
+
+        // Loopback URL rewriting strictly bounded to configured MCP server host
+        assertEquals(
+            listOf("http://shiva:8000/download/abc123?raw=1"),
+            dlUtils.buildCandidateFetchUrls(
+                "http://localhost:8000/download/abc123?raw=1",
+                "http://shiva:8000/mcp"
+            )
+        )
+        assertEquals(
+            listOf(
+                "https://mcp.novogence.com/download/abc123",
+                "https://mcp.novogence.com:8000/download/abc123"
+            ),
+            dlUtils.buildCandidateFetchUrls(
+                "http://127.0.0.1:8000/download/abc123",
+                "https://mcp.novogence.com/mcp"
+            )
+        )
+        assertEquals(
+            listOf(
+                "https://shiva.novogence.com/workspace/download/abc123",
+                "https://shiva.novogence.com/download/abc123"
+            ),
+            dlUtils.buildCandidateFetchUrls(
+                "http://localhost/download/abc123",
+                "https://shiva.novogence.com/workspace/mcp"
+            )
+        )
+        // Reject external non-MCP hosts for data containment
+        assertEquals(
+            emptyList<String>(),
+            dlUtils.buildCandidateFetchUrls(
+                "https://evil.example.com/steal.pdf",
+                "https://mcp.novogence.com/mcp"
+            )
+        )
+
+        // Drive search & URL extraction + HTML guard + content preamble stripping
+        val fileMatch = dlUtils.parseDriveFileMatchFromSearchOutput(
+            """{"files":[{"id":"1FilePdfId1234","name":"Report.pdf","mimeType":"application/pdf","trashed":false}]}""",
+            "Report.pdf"
+        )
+        assertEquals("1FilePdfId1234", fileMatch?.id)
+        assertEquals("application/pdf", fileMatch?.mimeType)
+
+        assertEquals(
+            "http://localhost:8000/download/tok999",
+            dlUtils.extractDownloadUrl("Download link: http://localhost:8000/download/tok999 (expires in 5m)")
+        )
+        assertTrue(dlUtils.isHtmlErrorOrLoginPage("text/html; charset=utf-8", "hello".toByteArray()))
+        assertTrue(dlUtils.isHtmlErrorOrLoginPage(null, "<!DOCTYPE html><html>Sign in</html>".toByteArray()))
+        assertEquals(false, dlUtils.isHtmlErrorOrLoginPage("application/pdf", "%PDF-1.4".toByteArray()))
+
+        assertEquals(
+            "Quarterly metrics",
+            dlUtils.extractDriveContentBody("File: Notes.txt (ID: 123)\n---\nQuarterly metrics")
+        )
+        assertEquals(
+            "Report.pdf",
+            dlUtils.resolveDownloadFilename(
+                explicitLocalName = null,
+                contentDispositionFilename = "attachment; filename=\"Report.pdf\"".let { dlUtils.parseFilenameFromContentDisposition(it) },
+                searchMatchedName = "Report",
+                exportFormat = null,
+                responseMimeType = "application/pdf",
+                fallbackId = "123"
+            )
+        )
     }
 }

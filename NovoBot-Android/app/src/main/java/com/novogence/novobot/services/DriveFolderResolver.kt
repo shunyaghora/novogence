@@ -16,6 +16,7 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonPrimitive
 import java.io.File
+import java.net.URI
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 
@@ -504,5 +505,335 @@ class DriveFolderResolver(
 
     fun invalidate(userEmail: String?, folderName: String) {
         cache.invalidate(userEmail, folderName)
+    }
+}
+
+data class DriveFileMatch(
+    val id: String,
+    val name: String? = null,
+    val mimeType: String? = null
+)
+
+/**
+ * Pure-JVM helpers for bridging Google Drive downloads from `workspace-mcp` onto Android local
+ * storage (loopback download URL rewriting against the configured MCP server origin, response
+ * metadata extraction, HTML error-page detection, and output filename normalization).
+ */
+object DriveDownloadUtils {
+    private val REMOTE_DOWNLOAD_NAMES = setOf("download_drive_file", "download_file")
+    private val DOWNLOAD_URL_NAMES = setOf("get_drive_file_download_url")
+    private val LOOPBACK_HOSTS = setOf("localhost", "127.0.0.1", "0.0.0.0", "::1", "[::1]")
+    private val URL_REGEX = Regex("""https?://[^\s"'<>)\]]+""", RegexOption.IGNORE_CASE)
+    private val PLAIN_TEXT_FILE_ID_REGEX = Regex(
+        """(?:file\s*id|["']?(?:file_id|fileId|id)["']?)\s*(?:[:=]|\s+)\s*["']?([A-Za-z0-9_-]{10,})["']?""",
+        RegexOption.IGNORE_CASE
+    )
+    private val LINE_NAME_REGEX = Regex("""Name:\s*([^(\n\r]+?)(?:\s*\(|$)""", RegexOption.IGNORE_CASE)
+    private val LINE_TYPE_REGEX = Regex("""(?:MIME\s*Type|MimeType|Type)\s*[:=]\s*["']?([a-z0-9.+_-]+/[a-z0-9.+_-]+)""", RegexOption.IGNORE_CASE)
+    private val BASE64_JSON_KEYS = listOf("base64_content", "content_base64", "file_bytes_base64", "base64", "data_base64", "bytes_base64")
+
+    fun isRemoteDriveDownloadTool(name: String): Boolean {
+        val low = name.lowercase(Locale.US)
+        return REMOTE_DOWNLOAD_NAMES.any { target ->
+            low == target || low.endsWith("__$target") || low.endsWith("_$target")
+        }
+    }
+
+    fun isGetDriveDownloadUrlTool(name: String): Boolean {
+        val low = name.lowercase(Locale.US)
+        return DOWNLOAD_URL_NAMES.any { target ->
+            low == target || low.endsWith("__$target") || low.endsWith("_$target")
+        }
+    }
+
+    fun buildFileSearchQuery(fileName: String): String {
+        val clean = fileName.trim().substringAfterLast('/').substringAfterLast('\\')
+        val escaped = clean.replace("\\", "\\\\").replace("'", "\\'")
+        return "name = '$escaped' and trashed = false"
+    }
+
+    fun buildFileSearchToolArgs(
+        inputSchema: JsonObject?,
+        fileName: String,
+        userEmail: String?
+    ): String {
+        val props = inputSchema?.get("properties") as? JsonObject
+        val query = buildFileSearchQuery(fileName)
+        return buildJsonObject {
+            userEmail?.trim()?.takeIf { it.isNotEmpty() }?.let { email ->
+                if (props == null || props.containsKey("user_google_email")) {
+                    put("user_google_email", JsonPrimitive(email))
+                }
+            }
+            when {
+                props == null || props.containsKey("query") -> put("query", JsonPrimitive(query))
+                props.containsKey("q") -> put("q", JsonPrimitive(query))
+            }
+            if (props != null && props.containsKey("page_size")) {
+                put("page_size", JsonPrimitive(10))
+            } else if (props != null && props.containsKey("pageSize")) {
+                put("pageSize", JsonPrimitive(10))
+            }
+        }.toString()
+    }
+
+    fun parseDriveFileMatchFromSearchOutput(
+        rawOutput: String,
+        expectedName: String?
+    ): DriveFileMatch? {
+        val target = expectedName?.trim()?.substringAfterLast('/')?.substringAfterLast('\\')
+            ?.takeIf { it.isNotEmpty() }
+        val trimmed = rawOutput.trim()
+        if (trimmed.isEmpty()) return null
+
+        val parsed = runCatching { Json.parseToJsonElement(trimmed) }.getOrNull()
+        if (parsed != null) {
+            var exactNonFolder: DriveFileMatch? = null
+            var ciNonFolder: DriveFileMatch? = null
+            var fallbackMatch: DriveFileMatch? = null
+
+            fun scan(el: JsonElement, depth: Int) {
+                if (depth > 4 || exactNonFolder != null) return
+                when (el) {
+                    is JsonObject -> {
+                        val name = el["name"]?.jsonPrimitive?.contentOrNull
+                            ?: el["title"]?.jsonPrimitive?.contentOrNull
+                        val id = el["id"]?.jsonPrimitive?.contentOrNull
+                            ?: el["file_id"]?.jsonPrimitive?.contentOrNull
+                            ?: el["fileId"]?.jsonPrimitive?.contentOrNull
+                        val mime = el["mimeType"]?.jsonPrimitive?.contentOrNull
+                            ?: el["mime_type"]?.jsonPrimitive?.contentOrNull
+                        val trashed = el["trashed"]?.jsonPrimitive?.contentOrNull
+                            ?.equals("true", ignoreCase = true) == true
+                        val isFolder = mime.equals(DriveFolderUtils.DRIVE_FOLDER_MIME_TYPE, ignoreCase = true)
+                        if (!trashed && !id.isNullOrBlank()) {
+                            val match = DriveFileMatch(id.trim(), name?.trim(), mime?.trim())
+                            if (target == null) {
+                                if (!isFolder && fallbackMatch == null) fallbackMatch = match
+                            } else if (!name.isNullOrBlank()) {
+                                if (name.trim() == target && !isFolder) {
+                                    exactNonFolder = match
+                                    return
+                                } else if (ciNonFolder == null && name.trim().equals(target, ignoreCase = true) && !isFolder) {
+                                    ciNonFolder = match
+                                } else if (fallbackMatch == null && name.trim().equals(target, ignoreCase = true)) {
+                                    fallbackMatch = match
+                                }
+                            }
+                        }
+                        el.values.forEach { scan(it, depth + 1) }
+                    }
+                    is JsonArray -> el.forEach { scan(it, depth + 1) }
+                    else -> Unit
+                }
+            }
+
+            scan(parsed, 0)
+            return exactNonFolder ?: ciNonFolder ?: fallbackMatch
+        }
+
+        // Plain-text parsing (workspace-mcp bullet/line responses)
+        for (line in trimmed.lineSequence()) {
+            val lowLine = line.lowercase(Locale.US)
+            if (lowLine.contains("trashed=true") || lowLine.contains("trashed: true") || lowLine.contains("(trashed)")) {
+                continue
+            }
+            if (target != null && !lowLine.contains(target.lowercase(Locale.US))) {
+                continue
+            }
+            val mime = LINE_TYPE_REGEX.find(line)?.groupValues?.getOrNull(1)
+            val id = PLAIN_TEXT_FILE_ID_REGEX.find(line)?.groupValues?.getOrNull(1) ?: continue
+            val parsedName = LINE_NAME_REGEX.find(line)?.groupValues?.getOrNull(1)?.trim() ?: target
+            if (!mime.equals(DriveFolderUtils.DRIVE_FOLDER_MIME_TYPE, ignoreCase = true)) {
+                return DriveFileMatch(id = id, name = parsedName, mimeType = mime)
+            }
+        }
+        return null
+    }
+
+    fun extractDownloadUrl(rawOutput: String): String? {
+        val parsed = runCatching { Json.parseToJsonElement(rawOutput.trim()) }.getOrNull()
+        if (parsed is JsonObject) {
+            for (k in listOf("download_url", "downloadUrl", "url", "href")) {
+                val cand = parsed[k]?.jsonPrimitive?.contentOrNull?.trim()
+                if (!cand.isNullOrBlank() && (cand.startsWith("http://", true) || cand.startsWith("https://", true))) {
+                    return cand
+                }
+            }
+        }
+        val candidates = URL_REGEX.findAll(rawOutput)
+            .map { it.value.trimEnd('.', ',', ';', ')', '"', '\'', '*', '`') }
+            .filter { url ->
+                val low = url.lowercase(Locale.US)
+                !low.startsWith("https://developers.") && !low.startsWith("https://support.google.com")
+            }
+            .toList()
+        return candidates.firstOrNull { it.contains("/download", ignoreCase = true) }
+            ?: candidates.firstOrNull()
+    }
+
+    fun extractInlineBase64FromOutput(rawOutput: String): String? {
+        val parsed = runCatching { Json.parseToJsonElement(rawOutput.trim()) }.getOrNull()
+        if (parsed is JsonObject) {
+            for (k in BASE64_JSON_KEYS) {
+                val v = parsed[k]?.jsonPrimitive?.contentOrNull?.trim()
+                if (!v.isNullOrBlank()) return v
+            }
+        }
+        return null
+    }
+
+    private fun isLoopbackHost(host: String?): Boolean {
+        val low = host?.lowercase(Locale.US)?.trim() ?: return false
+        return low in LOOPBACK_HOSTS || low.startsWith("127.") || low.endsWith(".localhost")
+    }
+
+    private fun effectivePort(uri: URI): Int {
+        if (uri.port != -1) return uri.port
+        return when (uri.scheme?.lowercase(Locale.US)) {
+            "https" -> 443
+            "http" -> 80
+            else -> -1
+        }
+    }
+
+    /**
+     * Rewrites loopback download URLs returned by a remote `workspace-mcp` server (such as
+     * `http://localhost:8000/download/<token>`) onto the configured [mcpServerUrl] host/origin so
+     * Android fetches strictly from the user-configured MCP server and never leaks requests externally.
+     */
+    fun buildCandidateFetchUrls(rawDownloadUrl: String, mcpServerUrl: String?): List<String> {
+        val rawUri = runCatching { URI(rawDownloadUrl.trim()) }.getOrNull() ?: return emptyList()
+        val rawScheme = rawUri.scheme?.lowercase(Locale.US)
+        if (rawScheme != "http" && rawScheme != "https") return emptyList()
+        val mcpUri = mcpServerUrl?.trim()?.takeIf { it.isNotEmpty() }
+            ?.let { runCatching { URI(it) }.getOrNull() }
+            ?: return emptyList()
+        val mcpScheme = mcpUri.scheme?.lowercase(Locale.US)
+        val mcpHost = mcpUri.host
+        if ((mcpScheme != "http" && mcpScheme != "https") || mcpHost.isNullOrBlank()) {
+            return emptyList()
+        }
+
+        val rawHost = rawUri.host ?: return emptyList()
+        if (!isLoopbackHost(rawHost)) {
+            // Only fetch directly when the download URL targets the configured MCP server host.
+            return if (rawHost.equals(mcpHost, ignoreCase = true)) {
+                listOf(rawDownloadUrl.trim())
+            } else {
+                emptyList()
+            }
+        }
+
+        val mcpPortSuffix = if (mcpUri.port != -1) ":${mcpUri.port}" else ""
+        val mcpOrigin = "$mcpScheme://$mcpHost$mcpPortSuffix"
+        val rawPath = rawUri.rawPath.orEmpty().ifEmpty { "/" }
+        val rawQuerySuffix = rawUri.rawQuery?.let { "?$it" } ?: ""
+        val pathAndQuery = rawPath + rawQuerySuffix
+
+        val mcpBasePrefix = mcpUri.rawPath.orEmpty()
+            .removeSuffix("/")
+            .removeSuffix("/mcp")
+            .removeSuffix("/sse")
+            .trimEnd('/')
+
+        val out = LinkedHashSet<String>()
+        if (mcpBasePrefix.isNotEmpty() && !rawPath.startsWith(mcpBasePrefix)) {
+            out.add("$mcpOrigin$mcpBasePrefix$pathAndQuery")
+        }
+        out.add("$mcpOrigin$pathAndQuery")
+        if (rawUri.port != -1 && rawUri.port != effectivePort(mcpUri)) {
+            out.add("$mcpScheme://$mcpHost:${rawUri.port}$pathAndQuery")
+        }
+        return out.toList()
+    }
+
+    fun isSameOrigin(urlA: String, urlB: String?): Boolean {
+        val a = runCatching { URI(urlA) }.getOrNull() ?: return false
+        val b = urlB?.let { runCatching { URI(it) }.getOrNull() } ?: return false
+        return a.scheme.equals(b.scheme, ignoreCase = true) &&
+            a.host.equals(b.host, ignoreCase = true) &&
+            effectivePort(a) == effectivePort(b)
+    }
+
+    fun isHtmlErrorOrLoginPage(contentType: String?, bodyPrefixBytes: ByteArray): Boolean {
+        val lowCt = contentType?.lowercase(Locale.US).orEmpty()
+        if (lowCt.contains("text/html") || lowCt.contains("application/xhtml")) return true
+        val probeLen = minOf(bodyPrefixBytes.size, 256)
+        val probe = String(bodyPrefixBytes, 0, probeLen, Charsets.UTF_8).trimStart().lowercase(Locale.US)
+        return probe.startsWith("<!doctype html") || probe.startsWith("<html")
+    }
+
+    /**
+     * Strips `workspace-mcp` metadata preambles (e.g., `"--- CONTENT ---\n"`) from
+     * `get_drive_file_content` / `get_doc_content` responses while preserving the file body.
+     */
+    fun extractDriveContentBody(rawOutput: String): String {
+        val trimmed = rawOutput.trim()
+        if (trimmed.isEmpty()) return ""
+        val parsed = runCatching { Json.parseToJsonElement(trimmed) }.getOrNull()
+        if (parsed is JsonObject) {
+            for (k in listOf("content", "text", "body")) {
+                val v = parsed[k]?.jsonPrimitive?.contentOrNull
+                if (!v.isNullOrBlank()) return v
+            }
+        }
+        val marker = "--- CONTENT ---"
+        val idx = rawOutput.indexOf(marker, ignoreCase = true)
+        if (idx >= 0) {
+            return rawOutput.substring(idx + marker.length).trimStart('\r', '\n')
+        }
+        // Handle `workspace-mcp` single header line `Document: "Title" (ID: ...)\n---\n<body>`
+        val firstBreak = rawOutput.indexOf("\n---\n")
+        if (firstBreak in 1..280) {
+            val head = rawOutput.substring(0, firstBreak).lowercase(Locale.US)
+            if (head.contains("id:") || head.contains("document:") || head.contains("file:")) {
+                return rawOutput.substring(firstBreak + 5).trimStart('\r', '\n')
+            }
+        }
+        return rawOutput
+    }
+
+    fun parseFilenameFromContentDisposition(header: String?): String? {
+        if (header.isNullOrBlank()) return null
+        val m = Regex("""filename\*?=(?:UTF-8'')?["']?([^"';\r\n]+)["']?""", RegexOption.IGNORE_CASE)
+            .find(header)
+        return m?.groupValues?.getOrNull(1)?.trim()?.takeIf { it.isNotEmpty() }
+    }
+
+    fun extensionForMimeType(mimeType: String?): String? = when (mimeType?.substringBefore(';')?.trim()?.lowercase(Locale.US)) {
+        "application/pdf" -> "pdf"
+        "text/markdown" -> "md"
+        "text/plain" -> "txt"
+        "text/csv" -> "csv"
+        "text/tab-separated-values" -> "tsv"
+        "application/json" -> "json"
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document" -> "docx"
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" -> "xlsx"
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation" -> "pptx"
+        "image/png" -> "png"
+        "image/jpeg" -> "jpg"
+        else -> null
+    }
+
+    fun resolveDownloadFilename(
+        explicitLocalName: String?,
+        contentDispositionFilename: String?,
+        searchMatchedName: String?,
+        exportFormat: String?,
+        responseMimeType: String?,
+        fallbackId: String?
+    ): String {
+        val base = explicitLocalName?.trim()?.takeIf { it.isNotEmpty() }
+            ?: contentDispositionFilename?.trim()?.takeIf { it.isNotEmpty() }
+            ?: searchMatchedName?.trim()?.takeIf { it.isNotEmpty() }
+            ?: fallbackId?.takeIf { it.isNotEmpty() }?.let { "drive_$it" }
+            ?: "drive_download"
+        val cleanBase = LocalFileUtils.sanitizeDownloadFilename(base, exportFormat ?: "auto")
+        if (cleanBase.contains('.') && cleanBase.substringAfterLast('.').isNotEmpty()) {
+            return cleanBase
+        }
+        val inferredExt = extensionForMimeType(responseMimeType) ?: "txt"
+        return "$cleanBase.$inferredExt"
     }
 }

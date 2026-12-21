@@ -768,6 +768,19 @@ class ChatOrchestrator(
                 riskSummary = if (needsApproval) "Uploads local file directly to ${targetTool?.serverName ?: "Google Drive"}" else null
             )
         }
+        if (localFileService != null && name == LocalFileUtils.DOWNLOAD_FROM_DRIVE_TOOL_NAME) {
+            val targetTool = mcpManager.findEnabledToolByName(mcpConfigs, activeMCPServerIDs, "get_drive_file_download_url")
+                ?: mcpManager.findEnabledToolByName(mcpConfigs, activeMCPServerIDs, "get_drive_file_content")
+            val needsApproval = targetTool?.let { t ->
+                mcpConfigs.firstOrNull { it.id == t.serverID }?.requireApproval ?: false
+            } ?: false
+            return ToolMeta(
+                displayName = LocalFileUtils.displayNameFor(name),
+                source = "Local Files",
+                requiresApproval = needsApproval,
+                riskSummary = if (needsApproval) "Downloads Google Drive file to local destination folder" else null
+            )
+        }
         if (localFileService != null && LocalFileUtils.isLocalFileTool(name)) {
             return ToolMeta(LocalFileUtils.displayNameFor(name), "Local Files", false)
         }
@@ -845,6 +858,23 @@ class ChatOrchestrator(
                 fileRef = res.fileRef
             )
         }
+        val mcpTool = mcpManager.resolveTool(name)
+        val effectiveMcpToolName = mcpTool?.name ?: name
+        if (localFileService != null && (name == LocalFileUtils.DOWNLOAD_FROM_DRIVE_TOOL_NAME || DriveDownloadUtils.isRemoteDriveDownloadTool(effectiveMcpToolName) || DriveDownloadUtils.isRemoteDriveDownloadTool(name))) {
+            val res = localFileService.executeDownloadDriveFileToLocal(
+                argumentsJSON = argumentsJSON,
+                mcpManager = mcpManager,
+                mcpConfigs = mcpConfigs,
+                activeMcpServerIDs = activeMCPServerIDs,
+                inferredUserGoogleEmail = inferredUserGoogleEmail
+            )
+            return ToolExecResult(
+                output = res.output,
+                isError = res.isError,
+                screenshotBase64 = null,
+                fileRef = res.fileRef
+            )
+        }
         if (localFileService != null && LocalFileUtils.isLocalFileTool(name)) {
             val res = localFileService.execute(name, argumentsJSON)
             return ToolExecResult(
@@ -869,8 +899,6 @@ class ChatOrchestrator(
             )
         }
 
-        val mcpTool = mcpManager.resolveTool(name)
-        val effectiveMcpToolName = mcpTool?.name ?: name
         var effectiveArgsJSON = argumentsJSON
         val blockedLocalPath = LocalFileUtils.detectAndroidLocalPathInJson(argumentsJSON)
         if (blockedLocalPath != null) {
@@ -961,6 +989,11 @@ class ChatOrchestrator(
         if (isCreateDriveFile) {
             val (failed, checkedOutput) = LocalFileUtils.evaluateCreateDriveFileResponse(res.output, res.isError)
             return ToolExecResult(checkedOutput, failed, null)
+        }
+        if (localFileService != null && (DriveDownloadUtils.isGetDriveDownloadUrlTool(effectiveMcpToolName) || DriveDownloadUtils.isGetDriveDownloadUrlTool(name))) {
+            val note = "\n\n[Note: This only prepared a download URL on the remote workspace-mcp server; the file has NOT been saved onto Android yet. " +
+                "Call `download_drive_file_to_local` to download and save it directly into Android's Default Destination Directory.]"
+            return ToolExecResult(res.output + note, res.isError, null)
         }
         return ToolExecResult(res.output, res.isError, null)
     }

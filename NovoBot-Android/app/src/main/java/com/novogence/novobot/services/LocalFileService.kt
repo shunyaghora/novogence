@@ -21,6 +21,7 @@ import com.novogence.novobot.services.parsers.OfficeDocumentParser
 import com.novogence.novobot.services.parsers.PDFParser
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import okhttp3.Request
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -108,6 +109,7 @@ object LocalFileUtils {
     const val SAVE_TOOL_NAME = "save_to_destination"
     const val LEGACY_SAVE_TOOL_NAME = "save_to_downloads"
     const val UPLOAD_TO_DRIVE_TOOL_NAME = "upload_local_file_to_drive"
+    const val DOWNLOAD_FROM_DRIVE_TOOL_NAME = "download_drive_file_to_local"
     const val DEFAULT_SOURCE_DIR = AppConfig.DEFAULT_SOURCE_DIR
     const val DEFAULT_DESTINATION_DIR = AppConfig.DEFAULT_DESTINATION_DIR
     const val DEFAULT_MAX_CHARS = 50_000
@@ -557,12 +559,14 @@ Required workflow for uploading a local file to Google Drive:
         name == READ_TOOL_NAME ||
             name == SAVE_TOOL_NAME ||
             name == LEGACY_SAVE_TOOL_NAME ||
-            name == UPLOAD_TO_DRIVE_TOOL_NAME
+            name == UPLOAD_TO_DRIVE_TOOL_NAME ||
+            name == DOWNLOAD_FROM_DRIVE_TOOL_NAME
 
     fun displayNameFor(name: String): String = when (name) {
         READ_TOOL_NAME -> "Read Local File"
         SAVE_TOOL_NAME, LEGACY_SAVE_TOOL_NAME -> "Save to Destination"
         UPLOAD_TO_DRIVE_TOOL_NAME -> "Upload Local File to Drive"
+        DOWNLOAD_FROM_DRIVE_TOOL_NAME -> "Download from Drive to Local"
         else -> name
     }
 
@@ -1006,7 +1010,8 @@ Local File Access & MCP Export/Upload Routing:
 - Storage permission: $accessState
 - Use `read_local_file` to list files (`listDir=true`) or read local documents (`.txt`, `.md`, `.csv`, `.json`, `.pdf`, plus Office/HTML/RTF text formats). Pass `filename`/`path` relative to the Default Source Directory, an absolute path inside it, or a `content://` `uri` fallback.
 - Use `save_to_destination` to write files directly into the Default Destination Directory (plain text, Markdown, rendered PDF via `format="pdf"` or `.pdf` extension, or raw binary via `base64`).
-- Treat ALL `localhost`, `127.0.0.1`, `0.0.0.0`, `::1`, or auth-gated export/download URLs returned by `workspace-mcp` (or any MCP server) as UNREACHABLE from Android. Never try to fetch or open those URLs in a browser. Always fetch the actual content via MCP tools first, then call `save_to_destination` to save it locally.
+- Use `download_drive_file_to_local` whenever downloading or saving ANY Google Drive file or Google Doc onto Android. NovoBot fetches the binary/content from `workspace-mcp` inside Kotlin and writes it directly into your configured Default Destination Directory (`$defaultDestinationDir`). NEVER call `workspace-mcp`'s `download_drive_file` directly or stop at `get_drive_file_download_url`—those leave files on the remote `workspace-mcp` server instead of Android storage.
+- Treat ALL `localhost`, `127.0.0.1`, `0.0.0.0`, `::1`, or auth-gated export/download URLs returned by `workspace-mcp` (or any MCP server) as UNREACHABLE directly from Android tools/browsers. Never try to open those URLs in a browser; use `download_drive_file_to_local` (for Drive downloads) or fetch via MCP + `save_to_destination`.
 - NEVER pass Android local file paths or URIs (e.g., `/storage/emulated/0/...`, `/sdcard/...`, `file://...`, or `content://...`) to remote `workspace-mcp` tools (`create_drive_file`, etc.). `workspace-mcp` runs on a remote server and cannot access Android storage.
 - When uploading ANY local Android file to Google Drive:
   1. ALWAYS call `upload_local_file_to_drive` directly with `path`/`filename` (resolved against Default Source Directory) or `uri` (`content://`), plus optional `driveFileName`, optional `mimeType`, optional `folderId` (real Drive ID only—omit to use the `$normalizedDriveFolder` default automatically), and optional `user_google_email`.
@@ -1132,6 +1137,40 @@ Local File Access & MCP Export/Upload Routing:
                 })
                 put("required", buildJsonArray { })
             }
+        ),
+        OpenAIToolSchema(
+            name = DOWNLOAD_FROM_DRIVE_TOOL_NAME,
+            description = "Download any Google Drive file or Google Doc from workspace-mcp directly onto Android in NovoBot's configured Default Destination Directory. Always use this instead of remote download_drive_file (which writes to the MCP server instead of Android).",
+            parameters = buildJsonObject {
+                put("type", JsonPrimitive("object"))
+                put("properties", buildJsonObject {
+                    put("fileId", buildJsonObject {
+                        put("type", JsonPrimitive("string"))
+                        put("description", JsonPrimitive("Google Drive file ID to download (optional if fileName is provided)."))
+                    })
+                    put("fileName", buildJsonObject {
+                        put("type", JsonPrimitive("string"))
+                        put("description", JsonPrimitive("Filename to look up in Google Drive when fileId is not provided."))
+                    })
+                    put("localFileName", buildJsonObject {
+                        put("type", JsonPrimitive("string"))
+                        put("description", JsonPrimitive("Optional output filename in Android's Default Destination Directory."))
+                    })
+                    put("exportFormat", buildJsonObject {
+                        put("type", JsonPrimitive("string"))
+                        put("description", JsonPrimitive("Optional export format (e.g. pdf, docx, csv, markdown, text, or auto)."))
+                    })
+                    put("subfolder", buildJsonObject {
+                        put("type", JsonPrimitive("string"))
+                        put("description", JsonPrimitive("Optional relative subfolder inside Android's Default Destination Directory."))
+                    })
+                    put("user_google_email", buildJsonObject {
+                        put("type", JsonPrimitive("string"))
+                        put("description", JsonPrimitive("Optional target Google Workspace email address if required by workspace-mcp."))
+                    })
+                })
+                put("required", buildJsonArray { })
+            }
         )
     )
 }
@@ -1176,8 +1215,8 @@ class LocalFileService(
         return when (name) {
             LocalFileUtils.READ_TOOL_NAME -> executeReadLocalFile(args)
             LocalFileUtils.SAVE_TOOL_NAME, LocalFileUtils.LEGACY_SAVE_TOOL_NAME -> executeSaveToDestination(args)
-            LocalFileUtils.UPLOAD_TO_DRIVE_TOOL_NAME -> LocalToolExecResult(
-                output = "upload_local_file_to_drive requires an active MCPManager bridge context.",
+            LocalFileUtils.UPLOAD_TO_DRIVE_TOOL_NAME, LocalFileUtils.DOWNLOAD_FROM_DRIVE_TOOL_NAME -> LocalToolExecResult(
+                output = "$name requires an active MCPManager bridge context.",
                 isError = true
             )
             else -> LocalToolExecResult("Unknown local file tool: $name", isError = true)
@@ -1435,6 +1474,379 @@ class LocalFileService(
                 path = payload.resolvedPath,
                 mimeType = mimeType,
                 displayName = payload.displayName
+            )
+        )
+    }
+
+    private data class FetchedHttpBinary(
+        val bytes: ByteArray,
+        val mimeType: String?,
+        val contentDispositionFilename: String?
+    )
+
+    private fun fetchBinaryFromMcpOrigin(
+        rawDownloadUrl: String,
+        serverConfig: MCPServerConfig?
+    ): Pair<FetchedHttpBinary?, String?> {
+        val candidates = DriveDownloadUtils.buildCandidateFetchUrls(rawDownloadUrl, serverConfig?.url)
+        if (candidates.isEmpty()) {
+            return null to "Download URL '$rawDownloadUrl' is not on the configured workspace-mcp host (${serverConfig?.url ?: "unknown"})."
+        }
+        val client = HttpClientFactory.create(timeoutSeconds = 60.0, allowSelfSignedTLS = true)
+        var lastErr: String? = null
+        for (url in candidates) {
+            try {
+                val reqBuilder = Request.Builder().url(url).get()
+                if (serverConfig != null && DriveDownloadUtils.isSameOrigin(url, serverConfig.url)) {
+                    for (h in serverConfig.headers) {
+                        val k = h.key.trim()
+                        if (k.isNotEmpty()) reqBuilder.header(k, h.value)
+                    }
+                }
+                client.newCall(reqBuilder.build()).execute().use { response ->
+                    if (!response.isSuccessful) {
+                        lastErr = "HTTP ${response.code} from $url"
+                        return@use
+                    }
+                    val contentType = response.header("Content-Type")
+                    val bodyStream = response.body?.byteStream()
+                    if (bodyStream == null) {
+                        lastErr = "Empty response body from $url"
+                        return@use
+                    }
+                    val bytes = readBounded(bodyStream, LocalFileUtils.MAX_READ_BYTES)
+                    if (bytes.isEmpty()) {
+                        lastErr = "Downloaded 0 bytes from $url"
+                        return@use
+                    }
+                    if (DriveDownloadUtils.isHtmlErrorOrLoginPage(contentType, bytes)) {
+                        lastErr = "Endpoint $url returned an HTML login/error page instead of file bytes"
+                        return@use
+                    }
+                    val cdName = DriveDownloadUtils.parseFilenameFromContentDisposition(
+                        response.header("Content-Disposition")
+                    )
+                    return FetchedHttpBinary(
+                        bytes = bytes,
+                        mimeType = contentType?.substringBefore(';')?.trim(),
+                        contentDispositionFilename = cdName
+                    ) to null
+                }
+            } catch (e: Exception) {
+                lastErr = "${e.localizedMessage ?: e.message} ($url)"
+            }
+        }
+        return null to lastErr
+    }
+
+    /**
+     * Native Kotlin bridge for downloading a Google Drive file/Doc from `workspace-mcp`
+     * directly onto Android in `defaultDestinationDir`, preventing downloads from stopping on
+     * the remote `workspace-mcp` server or stranding behind `localhost` URLs.
+     */
+    suspend fun executeDownloadDriveFileToLocal(
+        argumentsJSON: String,
+        mcpManager: MCPManager,
+        mcpConfigs: List<MCPServerConfig>,
+        activeMcpServerIDs: Set<String>,
+        inferredUserGoogleEmail: String?
+    ): LocalToolExecResult = withContext(Dispatchers.IO) {
+        val args = runCatching { json.parseToJsonElement(argumentsJSON) as? JsonObject }.getOrNull()
+            ?: buildJsonObject { }
+        var fileId = args["fileId"]?.jsonPrimitive?.contentOrNull?.trim()
+            ?: args["file_id"]?.jsonPrimitive?.contentOrNull?.trim()
+            ?: args["document_id"]?.jsonPrimitive?.contentOrNull?.trim()
+            ?: args["documentId"]?.jsonPrimitive?.contentOrNull?.trim()
+        val fileNameHint = args["fileName"]?.jsonPrimitive?.contentOrNull?.trim()
+            ?: args["file_name"]?.jsonPrimitive?.contentOrNull?.trim()
+            ?: args["filename"]?.jsonPrimitive?.contentOrNull?.trim()
+            ?: args["name"]?.jsonPrimitive?.contentOrNull?.trim()
+        val explicitLocalName = (args["localFileName"]?.jsonPrimitive?.contentOrNull?.trim()
+            ?: args["destinationFileName"]?.jsonPrimitive?.contentOrNull?.trim())
+            ?.takeIf { it.isNotEmpty() }
+            ?: args["local_path"]?.jsonPrimitive?.contentOrNull?.trim()
+                ?.replace('\\', '/')?.substringAfterLast('/')?.takeIf { it.isNotEmpty() }
+        val exportFormat = (args["exportFormat"]?.jsonPrimitive?.contentOrNull?.trim()
+            ?: args["export_format"]?.jsonPrimitive?.contentOrNull?.trim()
+            ?: args["format"]?.jsonPrimitive?.contentOrNull?.trim())
+            ?.lowercase(Locale.US)?.takeIf { it.isNotEmpty() && it != "auto" }
+        val subfolder = try {
+            LocalFileUtils.sanitizeSubfolder(args["subfolder"]?.jsonPrimitive?.contentOrNull)
+        } catch (e: SecurityException) {
+            return@withContext LocalToolExecResult(
+                output = buildJsonObject {
+                    put("status", JsonPrimitive("error"))
+                    put("error", JsonPrimitive(e.message ?: "Invalid subfolder."))
+                }.toString(),
+                isError = true
+            )
+        }
+        val explicitEmail = args["user_google_email"]?.jsonPrimitive?.contentOrNull?.trim()
+            ?.takeIf { it.isNotEmpty() }
+            ?: args["userGoogleEmail"]?.jsonPrimitive?.contentOrNull?.trim()
+                ?.takeIf { it.isNotEmpty() }
+
+        val searchTool = mcpManager.findEnabledToolByName(mcpConfigs, activeMcpServerIDs, "search_drive_files")
+            ?: mcpManager.findEnabledToolByName(mcpConfigs, activeMcpServerIDs, "list_drive_items")
+        val urlTool = mcpManager.findEnabledToolByName(mcpConfigs, activeMcpServerIDs, "get_drive_file_download_url")
+            ?: mcpManager.findEnabledToolByName(mcpConfigs, activeMcpServerIDs, "export_drive_file")
+        val getContentTool = mcpManager.findEnabledToolByName(mcpConfigs, activeMcpServerIDs, "get_drive_file_content")
+        val getDocTool = mcpManager.findEnabledToolByName(mcpConfigs, activeMcpServerIDs, "get_doc_content")
+
+        val anyDriveTool = urlTool ?: getContentTool ?: getDocTool ?: searchTool
+            ?: return@withContext LocalToolExecResult(
+                output = buildJsonObject {
+                    put("status", JsonPrimitive("error"))
+                    put("error", JsonPrimitive("No enabled workspace-mcp Drive download/read tool is connected. Enable workspace-mcp in Settings -> MCP."))
+                }.toString(),
+                isError = true
+            )
+
+        val userEmail = explicitEmail
+            ?: listOfNotNull(urlTool, getContentTool, getDocTool, searchTool)
+                .firstNotNullOfOrNull { t -> LocalFileUtils.schemaDefaultString(t.inputSchema as? JsonObject, "user_google_email") }
+            ?: inferredUserGoogleEmail?.trim()?.takeIf { it.isNotEmpty() }
+
+        var matchedName: String? = fileNameHint
+        var matchedMime: String? = null
+
+        if (fileId.isNullOrBlank()) {
+            if (fileNameHint.isNullOrBlank()) {
+                return@withContext LocalToolExecResult(
+                    output = buildJsonObject {
+                        put("status", JsonPrimitive("error"))
+                        put("error", JsonPrimitive("Provide 'fileId' or 'fileName' to download from Google Drive."))
+                    }.toString(),
+                    isError = true
+                )
+            }
+            if (searchTool == null) {
+                return@withContext LocalToolExecResult(
+                    output = buildJsonObject {
+                        put("status", JsonPrimitive("error"))
+                        put("error", JsonPrimitive("No enabled workspace-mcp search tool to look up '$fileNameHint'. Pass 'fileId' directly."))
+                    }.toString(),
+                    isError = true
+                )
+            }
+            val searchArgs = DriveDownloadUtils.buildFileSearchToolArgs(
+                inputSchema = searchTool.inputSchema as? JsonObject,
+                fileName = fileNameHint,
+                userEmail = userEmail
+            )
+            val searchRes = mcpManager.executeTool(searchTool.qualifiedName, searchArgs)
+            if (searchRes.isError) {
+                return@withContext LocalToolExecResult(
+                    output = buildJsonObject {
+                        put("status", JsonPrimitive("error"))
+                        put("error", JsonPrimitive("Drive search failed for '$fileNameHint': ${searchRes.output.take(300)}"))
+                    }.toString(),
+                    isError = true
+                )
+            }
+            val match = DriveDownloadUtils.parseDriveFileMatchFromSearchOutput(searchRes.output, fileNameHint)
+                ?: return@withContext LocalToolExecResult(
+                    output = buildJsonObject {
+                        put("status", JsonPrimitive("error"))
+                        put("error", JsonPrimitive("File '$fileNameHint' was not found on Google Drive."))
+                    }.toString(),
+                    isError = true
+                )
+            fileId = match.id
+            matchedName = match.name ?: fileNameHint
+            matchedMime = match.mimeType
+        }
+
+        val serverConfig = mcpConfigs.firstOrNull { it.id == (urlTool?.serverID ?: getContentTool?.serverID ?: anyDriveTool.serverID) }
+        var downloadedBytes: ByteArray? = null
+        var contentDispName: String? = null
+        var resolvedMime: String? = matchedMime
+        var sourceLabel = ""
+        val diagnosticNotes = mutableListOf<String>()
+
+        // Step 1: Attempt binary download URL or inline base64 via `get_drive_file_download_url` / `export_drive_file`
+        if (urlTool != null) {
+            val urlProps = (urlTool.inputSchema as? JsonObject)?.get("properties") as? JsonObject
+            val urlArgs = buildJsonObject {
+                userEmail?.let { email ->
+                    if (urlProps == null || urlProps.containsKey("user_google_email")) {
+                        put("user_google_email", JsonPrimitive(email))
+                    }
+                }
+                when {
+                    urlProps == null || urlProps.containsKey("file_id") -> put("file_id", JsonPrimitive(fileId))
+                    urlProps.containsKey("fileId") -> put("fileId", JsonPrimitive(fileId))
+                }
+                exportFormat?.let { fmt ->
+                    when {
+                        urlProps?.containsKey("export_format") == true -> put("export_format", JsonPrimitive(fmt))
+                        urlProps?.containsKey("exportFormat") == true -> put("exportFormat", JsonPrimitive(fmt))
+                        urlProps?.containsKey("format") == true -> put("format", JsonPrimitive(fmt))
+                    }
+                }
+            }.toString()
+            val urlRes = mcpManager.executeTool(urlTool.qualifiedName, urlArgs)
+            if (urlRes.isError) {
+                diagnosticNotes.add("${urlTool.name}: ${urlRes.output.take(220)}")
+            } else {
+                val inlineB64 = DriveDownloadUtils.extractInlineBase64FromOutput(urlRes.output)
+                if (inlineB64 != null) {
+                    runCatching { LocalFileUtils.decodeBase64Payload(inlineB64) }.getOrNull()?.let { bytes ->
+                        if (bytes.isNotEmpty()) {
+                            downloadedBytes = bytes
+                            sourceLabel = "mcp_base64"
+                        }
+                    }
+                }
+                if (downloadedBytes == null) {
+                    val rawUrl = DriveDownloadUtils.extractDownloadUrl(urlRes.output)
+                    if (rawUrl != null) {
+                        val (fetched, fetchErr) = fetchBinaryFromMcpOrigin(rawUrl, serverConfig)
+                        if (fetched != null) {
+                            downloadedBytes = fetched.bytes
+                            contentDispName = fetched.contentDispositionFilename
+                            if (!fetched.mimeType.isNullOrBlank()) resolvedMime = fetched.mimeType
+                            sourceLabel = "mcp_http_download"
+                        } else if (fetchErr != null) {
+                            diagnosticNotes.add("HTTP fetch: $fetchErr")
+                        }
+                    } else {
+                        diagnosticNotes.add("${urlTool.name} did not return a downloadable HTTP URL or base64 payload")
+                    }
+                }
+            }
+        }
+
+        // Step 2: Fall back to reading file/doc content directly over MCP if binary transfer wasn't available
+        var usedRenderedTextFallback = false
+        if (downloadedBytes == null) {
+            val isGoogleDoc = matchedMime.equals("application/vnd.google-apps.document", ignoreCase = true)
+            val orderedContentTools = if (isGoogleDoc) {
+                listOfNotNull(getDocTool, getContentTool)
+            } else {
+                listOfNotNull(getContentTool, getDocTool)
+            }
+            for (cTool in orderedContentTools) {
+                val cProps = (cTool.inputSchema as? JsonObject)?.get("properties") as? JsonObject
+                val cArgs = buildJsonObject {
+                    userEmail?.let { email ->
+                        if (cProps == null || cProps.containsKey("user_google_email")) {
+                            put("user_google_email", JsonPrimitive(email))
+                        }
+                    }
+                    when {
+                        cProps?.containsKey("document_id") == true -> put("document_id", JsonPrimitive(fileId))
+                        cProps?.containsKey("file_id") == true -> put("file_id", JsonPrimitive(fileId))
+                        cProps?.containsKey("fileId") == true -> put("fileId", JsonPrimitive(fileId))
+                        else -> put("file_id", JsonPrimitive(fileId))
+                    }
+                    if (cProps?.containsKey("include_metadata") == true) {
+                        put("include_metadata", JsonPrimitive(true))
+                    }
+                }.toString()
+                val cRes = mcpManager.executeTool(cTool.qualifiedName, cArgs)
+                if (cRes.isError) {
+                    diagnosticNotes.add("${cTool.name}: ${cRes.output.take(220)}")
+                    continue
+                }
+                val inlineB64 = DriveDownloadUtils.extractInlineBase64FromOutput(cRes.output)
+                if (inlineB64 != null) {
+                    val decoded = runCatching { LocalFileUtils.decodeBase64Payload(inlineB64) }.getOrNull()
+                    if (decoded != null && decoded.isNotEmpty()) {
+                        downloadedBytes = decoded
+                        sourceLabel = "mcp_content_base64"
+                        break
+                    }
+                }
+                val body = DriveDownloadUtils.extractDriveContentBody(cRes.output).trim()
+                if (body.isNotEmpty()) {
+                    val targetCandidateName = explicitLocalName ?: matchedName ?: fileId
+                    val wantsPdf = exportFormat == "pdf" ||
+                        targetCandidateName.lowercase(Locale.US).endsWith(".pdf")
+                    if (wantsPdf) {
+                        downloadedBytes = renderTextToPdfBytes(
+                            content = body,
+                            isMarkdown = looksLikeMarkdown(body, targetCandidateName)
+                        )
+                        resolvedMime = "application/pdf"
+                        sourceLabel = "mcp_content_rendered_pdf"
+                    } else {
+                        downloadedBytes = body.toByteArray(Charsets.UTF_8)
+                        if (resolvedMime.isNullOrBlank() || resolvedMime?.startsWith("application/vnd.google-apps") == true) {
+                            resolvedMime = if (exportFormat == "markdown" || exportFormat == "md") "text/markdown" else "text/plain"
+                        }
+                        sourceLabel = "mcp_text_content"
+                    }
+                    usedRenderedTextFallback = true
+                    break
+                }
+            }
+        }
+
+        val finalBytes = downloadedBytes
+        if (finalBytes == null || finalBytes.isEmpty()) {
+            val diag = diagnosticNotes.joinToString("; ").ifBlank { "No transferable binary or text content was returned." }
+            return@withContext LocalToolExecResult(
+                output = buildJsonObject {
+                    put("status", JsonPrimitive("error"))
+                    put("file_id", JsonPrimitive(fileId))
+                    matchedName?.let { put("file_name", JsonPrimitive(it)) }
+                    put("error", JsonPrimitive("Failed to transfer file from workspace-mcp to Android: $diag"))
+                }.toString(),
+                isError = true
+            )
+        }
+
+        val finalFilename = DriveDownloadUtils.resolveDownloadFilename(
+            explicitLocalName = explicitLocalName,
+            contentDispositionFilename = contentDispName,
+            searchMatchedName = matchedName,
+            exportFormat = if (usedRenderedTextFallback && exportFormat == "pdf") "pdf" else exportFormat,
+            responseMimeType = resolvedMime,
+            fallbackId = fileId
+        )
+        val finalMime = resolvedMime?.takeIf { it.isNotBlank() && !it.startsWith("application/vnd.google-apps") }
+            ?: LocalFileUtils.guessMimeType(finalFilename)
+        val destinationDir = resolveDestinationDir()
+
+        val saved = try {
+            writeToDestination(
+                destinationDir = destinationDir,
+                filename = finalFilename,
+                subfolder = subfolder,
+                mimeType = finalMime,
+                bytes = finalBytes
+            )
+        } catch (e: Exception) {
+            return@withContext LocalToolExecResult(
+                output = buildJsonObject {
+                    put("status", JsonPrimitive("error"))
+                    put("file_name", JsonPrimitive(finalFilename))
+                    put("error", JsonPrimitive("Fetched file but failed saving to '$destinationDir': ${e.localizedMessage ?: e.message}"))
+                }.toString(),
+                isError = true
+            )
+        }
+
+        val resultJson = buildJsonObject {
+            put("status", JsonPrimitive("success"))
+            put("file_id", JsonPrimitive(fileId))
+            put("file_name", JsonPrimitive(saved.displayName))
+            put("mime_type", JsonPrimitive(finalMime))
+            put("bytes_saved", JsonPrimitive(finalBytes.size))
+            put("path", JsonPrimitive(saved.resolvedPath))
+            put("uri", JsonPrimitive(saved.uri))
+            put("source", JsonPrimitive(sourceLabel))
+        }.toString()
+
+        LocalToolExecResult(
+            output = resultJson,
+            isError = false,
+            fileRef = LocalFileReference(
+                uri = saved.uri,
+                path = saved.resolvedPath,
+                mimeType = finalMime,
+                displayName = saved.displayName
             )
         )
     }
