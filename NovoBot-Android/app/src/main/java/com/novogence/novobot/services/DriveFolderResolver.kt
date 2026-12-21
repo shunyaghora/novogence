@@ -524,9 +524,9 @@ object DriveDownloadUtils {
     private val REMOTE_DOWNLOAD_NAMES = setOf("download_drive_file", "download_file")
     private val DOWNLOAD_URL_NAMES = setOf("get_drive_file_download_url")
     private val LOOPBACK_HOSTS = setOf("localhost", "127.0.0.1", "0.0.0.0", "::1", "[::1]")
-    private val URL_REGEX = Regex("""https?://[^\s"'<>)\]]+""", RegexOption.IGNORE_CASE)
+    private val URL_REGEX = Regex("""https?://[^\s"'<>)\]\\]+""", RegexOption.IGNORE_CASE)
     private val RELATIVE_DOWNLOAD_PATH_REGEX = Regex(
-        """(?:(?:Download\s+URL|Attachment\s+URL|URL|Path)\s*[:=]\s*["']?(/[^\s"'<>)\]]+)|["']?(/(?:download|attachments|files|export)/[^\s"'<>)\]]+)["']?)""",
+        """(?:(?:Download\s+URL|Attachment\s+URL|URL|Path)\s*[:=]\s*["']?(/[^\s"'<>)\]\\]+)|(?<![A-Za-z0-9._:/-])["']?(/(?:download|attachments|files|export)/[^\s"'<>)\]\\]+)["']?)""",
         RegexOption.IGNORE_CASE
     )
     private val PLAIN_TEXT_FILE_ID_REGEX = Regex(
@@ -672,7 +672,8 @@ object DriveDownloadUtils {
             }
             val mime = LINE_TYPE_REGEX.find(line)?.groupValues?.getOrNull(1)
             val id = PLAIN_TEXT_FILE_ID_REGEX.find(line)?.groupValues?.getOrNull(1) ?: continue
-            val parsedName = LINE_NAME_REGEX.find(line)?.groupValues?.getOrNull(1)?.trim() ?: target
+            val parsedName = cleanDriveFilename(LINE_NAME_REGEX.find(line)?.groupValues?.getOrNull(1))
+                ?: cleanDriveFilename(target)
             if (!mime.equals(DriveFolderUtils.DRIVE_FOLDER_MIME_TYPE, ignoreCase = true)) {
                 return DriveFileMatch(id = id, name = parsedName, mimeType = mime)
             }
@@ -694,30 +695,50 @@ object DriveDownloadUtils {
      */
     fun extractDownloadUrls(rawOutput: String): List<String> {
         val prioritized = LinkedHashSet<String>()
+        val scanTexts = mutableListOf<String>()
         val parsed = runCatching { Json.parseToJsonElement(rawOutput.trim()) }.getOrNull()
-        if (parsed is JsonObject) {
-            for (k in listOf("download_url", "downloadUrl", "attachment_url", "attachmentUrl", "url", "href")) {
-                val cand = (parsed[k] as? JsonPrimitive)?.contentOrNull?.trim()
-                if (!cand.isNullOrBlank() &&
-                    (cand.startsWith("http://", true) || cand.startsWith("https://", true) || cand.startsWith("/"))
-                ) {
-                    prioritized.add(cand)
+        if (parsed != null) {
+            fun collectStrings(el: JsonElement, depth: Int) {
+                if (depth > 5) return
+                when (el) {
+                    is JsonObject -> {
+                        for (k in listOf("download_url", "downloadUrl", "attachment_url", "attachmentUrl", "url", "href")) {
+                            val cand = (el[k] as? JsonPrimitive)?.contentOrNull?.trim()
+                            if (!cand.isNullOrBlank() &&
+                                !cand.contains('\\') &&
+                                (cand.startsWith("http://", true) || cand.startsWith("https://", true) || cand.startsWith("/"))
+                            ) {
+                                prioritized.add(cand)
+                            }
+                        }
+                        el.values.forEach { collectStrings(it, depth + 1) }
+                    }
+                    is JsonArray -> el.forEach { collectStrings(it, depth + 1) }
+                    is JsonPrimitive -> el.contentOrNull?.takeIf { it.isNotBlank() }?.let { scanTexts.add(it) }
                 }
             }
+            collectStrings(parsed, 0)
         }
-        val textUrls = URL_REGEX.findAll(rawOutput)
-            .map { it.value.trimEnd('.', ',', ';', ')', '"', '\'', '*', '`') }
+        if (scanTexts.isEmpty()) {
+            scanTexts.add(rawOutput)
+        }
+
+        val combinedUnescaped = scanTexts.joinToString("\n")
+        val textUrls = URL_REGEX.findAll(combinedUnescaped)
+            .map { it.value.trimEnd('.', ',', ';', ')', '"', '\'', '*', '`', '\\') }
             .filter { url ->
                 val low = url.lowercase(Locale.US)
                 !low.startsWith("https://developers.") && !low.startsWith("https://support.google.com")
             }
             .sortedBy { downloadUrlPriority(it) }
         textUrls.forEach { prioritized.add(it) }
-        RELATIVE_DOWNLOAD_PATH_REGEX.findAll(rawOutput).forEach { m ->
+        RELATIVE_DOWNLOAD_PATH_REGEX.findAll(combinedUnescaped).forEach { m ->
             val rel = (m.groupValues.getOrNull(1)?.takeIf { it.isNotBlank() }
                 ?: m.groupValues.getOrNull(2)?.takeIf { it.isNotBlank() })
-                ?.trimEnd('.', ',', ';', ')', '"', '\'', '*', '`')
-            if (!rel.isNullOrBlank()) prioritized.add(rel)
+                ?.trimEnd('.', ',', ';', ')', '"', '\'', '*', '`', '\\')
+            if (!rel.isNullOrBlank() && prioritized.none { it == rel || it.endsWith(rel) }) {
+                prioritized.add(rel)
+            }
         }
         return prioritized.toList()
     }
@@ -889,6 +910,9 @@ object DriveDownloadUtils {
             .removeSuffix("/sse")
             .trimEnd('/')
 
+        if (trimmedUrl.contains('\\') || trimmedUrl.any { it.isWhitespace() }) {
+            return emptyList()
+        }
         if (trimmedUrl.startsWith("/")) {
             val out = LinkedHashSet<String>()
             if (mcpBasePrefix.isNotEmpty() && !trimmedUrl.startsWith(mcpBasePrefix)) {
@@ -933,6 +957,13 @@ object DriveDownloadUtils {
             effectivePort(a) == effectivePort(b)
     }
 
+    private fun cleanDriveFilename(raw: String?): String? = raw
+        ?.replace("\\\"", "\"")
+        ?.trim()
+        ?.trim('"', '\'', '`')
+        ?.trim()
+        ?.takeIf { it.isNotEmpty() }
+
     fun parseDriveMetadataFromOutput(rawOutput: String): Pair<String?, String?> {
         val trimmed = rawOutput.trim()
         if (trimmed.isEmpty()) return null to null
@@ -946,16 +977,17 @@ object DriveDownloadUtils {
                 when (el) {
                     is JsonObject -> {
                         if (foundName == null) {
-                            foundName = (el["file_name"]?.jsonPrimitive?.contentOrNull
-                                ?: el["filename"]?.jsonPrimitive?.contentOrNull
-                                ?: el["name"]?.jsonPrimitive?.contentOrNull
-                                ?: el["title"]?.jsonPrimitive?.contentOrNull)
-                                ?.trim()?.takeIf { it.isNotEmpty() }
+                            foundName = cleanDriveFilename(
+                                (el["file_name"] as? JsonPrimitive)?.contentOrNull
+                                    ?: (el["filename"] as? JsonPrimitive)?.contentOrNull
+                                    ?: (el["name"] as? JsonPrimitive)?.contentOrNull
+                                    ?: (el["title"] as? JsonPrimitive)?.contentOrNull
+                            )
                         }
                         if (foundMime == null) {
-                            foundMime = (el["mimeType"]?.jsonPrimitive?.contentOrNull
-                                ?: el["mime_type"]?.jsonPrimitive?.contentOrNull
-                                ?: el["content_mime_type"]?.jsonPrimitive?.contentOrNull)
+                            foundMime = ((el["mimeType"] as? JsonPrimitive)?.contentOrNull
+                                ?: (el["mime_type"] as? JsonPrimitive)?.contentOrNull
+                                ?: (el["content_mime_type"] as? JsonPrimitive)?.contentOrNull)
                                 ?.trim()?.takeIf { it.contains("/") }
                         }
                         el.values.forEach { scan(it, depth + 1) }
@@ -969,11 +1001,13 @@ object DriveDownloadUtils {
         }
 
         val headerOnly = rawOutput.substringBefore("--- CONTENT ---").take(600)
-        foundName = META_FILE_NAME_LINE_REGEX.find(headerOnly)?.groupValues?.getOrNull(1)?.trim()
-            ?: META_FILE_HEADER_REGEX.find(headerOnly)?.groupValues?.getOrNull(1)?.trim()
-            ?: LINE_NAME_REGEX.find(headerOnly)?.groupValues?.getOrNull(1)?.trim()
+        foundName = cleanDriveFilename(
+            META_FILE_NAME_LINE_REGEX.find(headerOnly)?.groupValues?.getOrNull(1)
+                ?: META_FILE_HEADER_REGEX.find(headerOnly)?.groupValues?.getOrNull(1)
+                ?: LINE_NAME_REGEX.find(headerOnly)?.groupValues?.getOrNull(1)
+        )
         foundMime = LINE_TYPE_REGEX.find(headerOnly)?.groupValues?.getOrNull(1)?.trim()
-        return foundName?.takeIf { it.isNotEmpty() } to foundMime?.takeIf { it.isNotEmpty() }
+        return foundName to foundMime?.takeIf { it.isNotEmpty() }
     }
 
     fun validateDownloadedBinaryBytes(
@@ -1150,9 +1184,9 @@ object DriveDownloadUtils {
         responseMimeType: String?,
         fallbackId: String?
     ): String {
-        val cleanExplicit = explicitLocalName?.trim()?.takeIf { it.isNotEmpty() }
-        val cleanMeta = searchMatchedName?.trim()?.takeIf { it.isNotEmpty() && !isGenericOrTokenFilename(it) }
-        val cleanCd = contentDispositionFilename?.trim()?.takeIf { it.isNotEmpty() && !isGenericOrTokenFilename(it) }
+        val cleanExplicit = cleanDriveFilename(explicitLocalName)
+        val cleanMeta = cleanDriveFilename(searchMatchedName)?.takeIf { !isGenericOrTokenFilename(it) }
+        val cleanCd = cleanDriveFilename(contentDispositionFilename)?.takeIf { !isGenericOrTokenFilename(it) }
 
         val chosenBase = when {
             cleanExplicit != null -> cleanExplicit

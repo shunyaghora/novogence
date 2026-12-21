@@ -1932,7 +1932,9 @@ class LocalFileService(
                 sourceLabel = "mcp_base64"
             }
             if (downloadedBytes == null) {
-                val rawUrls = DriveDownloadUtils.extractDownloadUrls(bRes.structuredJson ?: bRes.output)
+                val rawUrls = (DriveDownloadUtils.extractDownloadUrls(bRes.output) +
+                    (bRes.structuredJson?.let { DriveDownloadUtils.extractDownloadUrls(it) } ?: emptyList()))
+                    .distinct()
                 if (rawUrls.isNotEmpty()) {
                     val toolServerConfig = mcpConfigs.firstOrNull { it.id == bTool.serverID } ?: serverConfig
                     for (rawUrl in rawUrls) {

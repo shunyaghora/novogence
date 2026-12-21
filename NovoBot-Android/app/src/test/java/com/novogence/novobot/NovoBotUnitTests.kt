@@ -1473,5 +1473,24 @@ class NovoBotUnitTests {
         assertTrue(dlUtils.isLoopbackAttachmentOrDownloadUrl("http://localhost:8000/attachments/ed562d37-46d5-4bf2-9ea2-f3f1de6be8fc"))
         assertTrue(dlUtils.isLoopbackAttachmentOrDownloadUrl("/attachments/abc"))
         assertEquals(false, dlUtils.isLoopbackAttachmentOrDownloadUrl("https://example.com/attachments/abc"))
+
+        // JSON-escaped structuredContent URLs do not leak trailing \n\nThe; quoted filenames unquote cleanly
+        assertEquals(
+            listOf("http://localhost:8000/attachments/c96a5b92-ae24-4d39-aadf-38824a4db793"),
+            dlUtils.extractDownloadUrls(
+                """{"result":"File: \"Hindu.pdf\"\nDownload URL: http://localhost:8000/attachments/c96a5b92-ae24-4d39-aadf-38824a4db793\n\nThe file will expire."}"""
+            )
+        )
+        assertEquals(
+            "http://localhost:8000/attachments/c96a5b92-ae24-4d39-aadf-38824a4db793",
+            dlUtils.extractDownloadUrl(
+                "Download URL: http://localhost:8000/attachments/c96a5b92-ae24-4d39-aadf-38824a4db793\\n\\nThe"
+            )
+        )
+        val (unquotedName, unquotedMime) = dlUtils.parseDriveMetadataFromOutput(
+            "- Name: \"Hindu.pdf\" (ID: 1IdMXekissMbHr4bRiMpdQ8xVzSxkSb1_, MIME Type: application/pdf)"
+        )
+        assertEquals("Hindu.pdf", unquotedName)
+        assertEquals("application/pdf", unquotedMime)
     }
 }
