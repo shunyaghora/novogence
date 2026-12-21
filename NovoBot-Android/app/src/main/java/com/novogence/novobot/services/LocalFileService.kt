@@ -1604,6 +1604,131 @@ class LocalFileService(
         return bytes to res.base64MimeType
     }
 
+    private fun validateAndWriteDownloadedFile(
+        fileId: String?,
+        finalFilename: String,
+        finalMime: String,
+        finalBytes: ByteArray,
+        sourceLabel: String
+    ): LocalToolExecResult {
+        val finalCheckErr = DriveDownloadUtils.validateDownloadedBinaryBytes(
+            bytes = finalBytes,
+            expectedMimeType = finalMime,
+            filename = finalFilename
+        )
+        if (finalCheckErr != null) {
+            return LocalToolExecResult(
+                output = buildJsonObject {
+                    put("status", JsonPrimitive("error"))
+                    fileId?.let { put("file_id", JsonPrimitive(it)) }
+                    put("file_name", JsonPrimitive(finalFilename))
+                    put("error", JsonPrimitive("Aborted saving '$finalFilename' to avoid writing a corrupted file: $finalCheckErr"))
+                }.toString(),
+                isError = true
+            )
+        }
+        val destinationDir = resolveDestinationDir()
+        val saved = try {
+            writeToDestination(
+                destinationDir = destinationDir,
+                filename = finalFilename,
+                subfolder = null,
+                mimeType = finalMime,
+                bytes = finalBytes
+            )
+        } catch (e: Exception) {
+            return LocalToolExecResult(
+                output = buildJsonObject {
+                    put("status", JsonPrimitive("error"))
+                    put("file_name", JsonPrimitive(finalFilename))
+                    put("error", JsonPrimitive("Fetched file but failed saving to '$destinationDir': ${e.localizedMessage ?: e.message}"))
+                }.toString(),
+                isError = true
+            )
+        }
+        val resultJson = buildJsonObject {
+            put("status", JsonPrimitive("success"))
+            fileId?.let { put("file_id", JsonPrimitive(it)) }
+            put("file_name", JsonPrimitive(saved.displayName))
+            put("mime_type", JsonPrimitive(finalMime))
+            put("bytes_saved", JsonPrimitive(finalBytes.size))
+            put("path", JsonPrimitive(saved.resolvedPath))
+            put("uri", JsonPrimitive(saved.uri))
+            put("source", JsonPrimitive(sourceLabel))
+        }.toString()
+        return LocalToolExecResult(
+            output = resultJson,
+            isError = false,
+            fileRef = LocalFileReference(
+                uri = saved.uri,
+                path = saved.resolvedPath,
+                mimeType = finalMime,
+                displayName = saved.displayName
+            )
+        )
+    }
+
+    /**
+     * Bridges loopback/internal MCP attachment URLs (e.g. `http://localhost:8000/attachments/...`)
+     * by rewriting them onto the configured HTTP MCP server origin and saving into `defaultDestinationDir`.
+     */
+    suspend fun executeFetchMcpAttachmentUrlToLocal(
+        rawDownloadUrl: String,
+        mcpConfigs: List<MCPServerConfig>,
+        activeMcpServerIDs: Set<String>,
+        preferredFilename: String? = null
+    ): LocalToolExecResult = withContext(Dispatchers.IO) {
+        val candidateServers = mcpConfigs
+            .filter { it.enabled && it.id in activeMcpServerIDs && it.url.trim().isNotEmpty() }
+            .sortedByDescending { it.name.contains("workspace", ignoreCase = true) }
+        val errors = mutableListOf<String>()
+        for (srv in candidateServers) {
+            val (fetched, fetchErr) = fetchBinaryFromMcpOrigin(
+                rawDownloadUrl = rawDownloadUrl,
+                serverConfig = srv,
+                expectedMimeType = null,
+                expectedFilenameHint = preferredFilename
+            )
+            if (fetched != null) {
+                val finalFilename = DriveDownloadUtils.resolveDownloadFilename(
+                    explicitLocalName = preferredFilename,
+                    contentDispositionFilename = fetched.contentDispositionFilename,
+                    searchMatchedName = null,
+                    exportFormat = null,
+                    responseMimeType = fetched.mimeType,
+                    fallbackId = rawDownloadUrl.substringAfterLast('/').substringBefore('?')
+                )
+                val finalMime = fetched.mimeType?.takeIf { it.isNotBlank() && !it.startsWith("application/vnd.google-apps") }
+                    ?: LocalFileUtils.guessMimeType(finalFilename)
+                return@withContext validateAndWriteDownloadedFile(
+                    fileId = null,
+                    finalFilename = finalFilename,
+                    finalMime = finalMime,
+                    finalBytes = fetched.bytes,
+                    sourceLabel = "mcp_http_attachment"
+                )
+            }
+            if (fetchErr != null) errors.add("${srv.name}: $fetchErr")
+        }
+        val diag = errors.distinct().joinToString("; ").ifBlank {
+            "No active HTTP MCP server could serve attachment '$rawDownloadUrl'."
+        }
+        LocalToolExecResult(
+            output = buildJsonObject {
+                put("status", JsonPrimitive("error"))
+                put("url", JsonPrimitive(rawDownloadUrl))
+                put(
+                    "error",
+                    JsonPrimitive(
+                        "Could not fetch attachment from MCP origin ($diag). " +
+                            "Use `download_drive_file_to_local` for Google Drive files so NovoBot can also use inline base64."
+                    )
+                )
+            }.toString(),
+            isError = true
+        )
+    }
+
     /**
      * Native Kotlin bridge for downloading a Google Drive file/Doc from `workspace-mcp`
      * directly onto Android in `defaultDestinationDir`, preventing downloads from stopping on
@@ -1931,63 +2056,12 @@ class LocalFileService(
         )
         val finalMime = resolvedMime?.takeIf { it.isNotBlank() && !it.startsWith("application/vnd.google-apps") }
             ?: LocalFileUtils.guessMimeType(finalFilename)
-        val finalCheckErr = DriveDownloadUtils.validateDownloadedBinaryBytes(
-            bytes = finalBytes,
-            expectedMimeType = finalMime,
-            filename = finalFilename
-        )
-        if (finalCheckErr != null) {
-            return@withContext LocalToolExecResult(
-                output = buildJsonObject {
-                    put("status", JsonPrimitive("error"))
-                    put("file_id", JsonPrimitive(fileId))
-                    put("file_name", JsonPrimitive(finalFilename))
-                    put("error", JsonPrimitive("Aborted saving '$finalFilename' to avoid writing a corrupted file: $finalCheckErr"))
-                }.toString(),
-                isError = true
-            )
-        }
-        val destinationDir = resolveDestinationDir()
-
-        val saved = try {
-            writeToDestination(
-                destinationDir = destinationDir,
-                filename = finalFilename,
-                subfolder = subfolder,
-                mimeType = finalMime,
-                bytes = finalBytes
-            )
-        } catch (e: Exception) {
-            return@withContext LocalToolExecResult(
-                output = buildJsonObject {
-                    put("status", JsonPrimitive("error"))
-                    put("file_name", JsonPrimitive(finalFilename))
-                    put("error", JsonPrimitive("Fetched file but failed saving to '$destinationDir': ${e.localizedMessage ?: e.message}"))
-                }.toString(),
-                isError = true
-            )
-        }
-
-        val resultJson = buildJsonObject {
-            put("status", JsonPrimitive("success"))
-            put("file_id", JsonPrimitive(fileId))
-            put("file_name", JsonPrimitive(saved.displayName))
-            put("mime_type", JsonPrimitive(finalMime))
-            put("bytes_saved", JsonPrimitive(finalBytes.size))
-            put("path", JsonPrimitive(saved.resolvedPath))
-            put("uri", JsonPrimitive(saved.uri))
-            put("source", JsonPrimitive(sourceLabel))
-        }.toString()
-
-        LocalToolExecResult(
-            output = resultJson,
-            isError = false,
-            fileRef = LocalFileReference(
-                uri = saved.uri,
-                path = saved.resolvedPath,
-                mimeType = finalMime,
-                displayName = saved.displayName
-            )
+        validateAndWriteDownloadedFile(
+            fileId = fileId,
+            finalFilename = finalFilename,
+            finalMime = finalMime,
+            finalBytes = finalBytes,
+            sourceLabel = sourceLabel
         )
     }
 

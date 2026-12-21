@@ -1470,5 +1470,8 @@ class NovoBotUnitTests {
                 "https://mcp.novogence.com/mcp"
             )
         )
+        assertTrue(dlUtils.isLoopbackAttachmentOrDownloadUrl("http://localhost:8000/attachments/ed562d37-46d5-4bf2-9ea2-f3f1de6be8fc"))
+        assertTrue(dlUtils.isLoopbackAttachmentOrDownloadUrl("/attachments/abc"))
+        assertEquals(false, dlUtils.isLoopbackAttachmentOrDownloadUrl("https://example.com/attachments/abc"))
     }
 }

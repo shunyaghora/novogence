@@ -127,6 +127,12 @@ class ChatOrchestrator(
             selectedServerIDs = config.activeMCPServerIDs
         )
         for (mcpTool in mcpTools) {
+            if (localFileService != null &&
+                (DriveDownloadUtils.isRemoteDriveDownloadTool(mcpTool.name) ||
+                    DriveDownloadUtils.isGetDriveDownloadUrlTool(mcpTool.name))
+            ) {
+                continue
+            }
             tools.add(
                 OpenAIToolSchema(
                     name = mcpTool.qualifiedName,
@@ -768,7 +774,11 @@ class ChatOrchestrator(
                 riskSummary = if (needsApproval) "Uploads local file directly to ${targetTool?.serverName ?: "Google Drive"}" else null
             )
         }
-        if (localFileService != null && name == LocalFileUtils.DOWNLOAD_FROM_DRIVE_TOOL_NAME) {
+        if (localFileService != null &&
+            (name == LocalFileUtils.DOWNLOAD_FROM_DRIVE_TOOL_NAME ||
+                DriveDownloadUtils.isRemoteDriveDownloadTool(name) ||
+                DriveDownloadUtils.isGetDriveDownloadUrlTool(name))
+        ) {
             val targetTool = mcpManager.findEnabledToolByName(mcpConfigs, activeMCPServerIDs, "get_drive_file_download_url")
                 ?: mcpManager.findEnabledToolByName(mcpConfigs, activeMCPServerIDs, "get_drive_file_content")
             val needsApproval = targetTool?.let { t ->
@@ -828,10 +838,23 @@ class ChatOrchestrator(
             } else {
                 val url = parsed["url"]?.jsonPrimitive?.contentOrNull.orEmpty()
                 val maxChars = parsed["max_chars"]?.jsonPrimitive?.intOrNull ?: 8000
+                if (localFileService != null && DriveDownloadUtils.isLoopbackAttachmentOrDownloadUrl(url)) {
+                    val res = localFileService.executeFetchMcpAttachmentUrlToLocal(
+                        rawDownloadUrl = url,
+                        mcpConfigs = mcpConfigs,
+                        activeMcpServerIDs = activeMCPServerIDs
+                    )
+                    return ToolExecResult(
+                        output = res.output,
+                        isError = res.isError,
+                        screenshotBase64 = null,
+                        fileRef = res.fileRef
+                    )
+                }
                 if (LocalFileUtils.isLoopbackOrUnreachableUrl(url)) {
                     return ToolExecResult(
                         "URL '$url' points to localhost/loopback and is unreachable from Android. " +
-                            "Fetch the actual document/file content via MCP tools and save it locally using `save_to_destination`.",
+                            "Use `download_drive_file_to_local` for Google Drive files, or fetch the document/file content via MCP tools and save it locally using `save_to_destination`.",
                         true,
                         null
                     )
@@ -860,7 +883,13 @@ class ChatOrchestrator(
         }
         val mcpTool = mcpManager.resolveTool(name)
         val effectiveMcpToolName = mcpTool?.name ?: name
-        if (localFileService != null && (name == LocalFileUtils.DOWNLOAD_FROM_DRIVE_TOOL_NAME || DriveDownloadUtils.isRemoteDriveDownloadTool(effectiveMcpToolName) || DriveDownloadUtils.isRemoteDriveDownloadTool(name))) {
+        if (localFileService != null &&
+            (name == LocalFileUtils.DOWNLOAD_FROM_DRIVE_TOOL_NAME ||
+                DriveDownloadUtils.isRemoteDriveDownloadTool(effectiveMcpToolName) ||
+                DriveDownloadUtils.isRemoteDriveDownloadTool(name) ||
+                DriveDownloadUtils.isGetDriveDownloadUrlTool(effectiveMcpToolName) ||
+                DriveDownloadUtils.isGetDriveDownloadUrlTool(name))
+        ) {
             val res = localFileService.executeDownloadDriveFileToLocal(
                 argumentsJSON = argumentsJSON,
                 mcpManager = mcpManager,

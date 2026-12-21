@@ -821,6 +821,27 @@ object DriveDownloadUtils {
         return ext in PLAIN_TEXT_EXTENSIONS
     }
 
+    /**
+     * Returns true when [rawUrl] is a loopback/private/relative MCP file or attachment endpoint
+     * (`/attachments/...`, `/download/...`, `/files/...`, `/export/...`) that must be rewritten
+     * onto the active MCP server origin rather than fetched externally or rejected blindly.
+     */
+    fun isLoopbackAttachmentOrDownloadUrl(rawUrl: String): Boolean {
+        val trimmed = rawUrl.trim()
+        val lowPath = if (trimmed.startsWith("/")) {
+            trimmed.lowercase(Locale.US)
+        } else {
+            val uri = runCatching { URI(trimmed) }.getOrNull() ?: return false
+            val host = uri.host ?: return false
+            if (!isInternalOrPrivateServerHost(host)) return false
+            uri.rawPath.orEmpty().lowercase(Locale.US)
+        }
+        return lowPath.startsWith("/attachments/") ||
+            lowPath.startsWith("/download/") ||
+            lowPath.startsWith("/files/") ||
+            lowPath.startsWith("/export/")
+    }
+
     private fun isInternalOrPrivateServerHost(host: String?): Boolean {
         val low = host?.lowercase(Locale.US)?.trim() ?: return false
         if (low in LOOPBACK_HOSTS || low.startsWith("127.") || low.endsWith(".localhost") || low.endsWith(".local")) {
