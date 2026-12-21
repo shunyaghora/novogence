@@ -1009,8 +1009,8 @@ Local File Access & MCP Export/Upload Routing:
 - Configured Default Google Drive Folder: `$normalizedDriveFolder` (NovoBot automatically resolves/creates, caches, and injects this folder's Drive `folder_id` into `upload_local_file_to_drive`, `create_drive_file`, and `create_doc` whenever no explicit Drive folder ID is specified; never pass raw paths like `"/$normalizedDriveFolder"` as a folder ID.)
 - Storage permission: $accessState
 - Use `read_local_file` to list files (`listDir=true`) or read local documents (`.txt`, `.md`, `.csv`, `.json`, `.pdf`, plus Office/HTML/RTF text formats). Pass `filename`/`path` relative to the Default Source Directory, an absolute path inside it, or a `content://` `uri` fallback.
-- Use `save_to_destination` to write files directly into the Default Destination Directory (plain text, Markdown, rendered PDF via `format="pdf"` or `.pdf` extension, or raw binary via `base64`).
-- Use `download_drive_file_to_local` whenever downloading or saving ANY Google Drive file or Google Doc onto Android. NovoBot fetches the binary/content from `workspace-mcp` inside Kotlin and writes it directly into your configured Default Destination Directory (`$defaultDestinationDir`). NEVER call `workspace-mcp`'s `download_drive_file` directly or stop at `get_drive_file_download_url`—those leave files on the remote `workspace-mcp` server instead of Android storage.
+- Use `save_to_destination` to write files directly into the Default Destination Directory (plain text, Markdown, rendered PDF via `format="pdf"` or `.pdf` extension, or raw binary via `base64`). Leave `subfolder` unset unless the user explicitly requested a subdirectory—never invent folders like `NovoBot`, `Drive`, or `Downloads` inside `$defaultDestinationDir`.
+- Use `download_drive_file_to_local` whenever downloading or saving ANY Google Drive file or Google Doc onto Android. NovoBot fetches the original binary/exported file from `workspace-mcp` inside Kotlin and writes it directly into `$defaultDestinationDir` with no invented subfolder. NEVER call `workspace-mcp`'s `download_drive_file` directly or stop at `get_drive_file_download_url`—those leave files on the remote `workspace-mcp` server instead of Android storage.
 - Treat ALL `localhost`, `127.0.0.1`, `0.0.0.0`, `::1`, or auth-gated export/download URLs returned by `workspace-mcp` (or any MCP server) as UNREACHABLE directly from Android tools/browsers. Never try to open those URLs in a browser; use `download_drive_file_to_local` (for Drive downloads) or fetch via MCP + `save_to_destination`.
 - NEVER pass Android local file paths or URIs (e.g., `/storage/emulated/0/...`, `/sdcard/...`, `file://...`, or `content://...`) to remote `workspace-mcp` tools (`create_drive_file`, etc.). `workspace-mcp` runs on a remote server and cannot access Android storage.
 - When uploading ANY local Android file to Google Drive:
@@ -1092,7 +1092,7 @@ Local File Access & MCP Export/Upload Routing:
                     })
                     put("subfolder", buildJsonObject {
                         put("type", JsonPrimitive("string"))
-                        put("description", JsonPrimitive("Optional relative subfolder inside the Default Destination Directory (e.g. 'NovoBot')."))
+                        put("description", JsonPrimitive("Optional relative subfolder inside the Default Destination Directory. Leave unset unless the user explicitly asked to save into a subdirectory."))
                     })
                 })
                 put("required", buildJsonArray {
@@ -1140,7 +1140,7 @@ Local File Access & MCP Export/Upload Routing:
         ),
         OpenAIToolSchema(
             name = DOWNLOAD_FROM_DRIVE_TOOL_NAME,
-            description = "Download any Google Drive file or Google Doc from workspace-mcp directly onto Android in NovoBot's configured Default Destination Directory. Always use this instead of remote download_drive_file (which writes to the MCP server instead of Android).",
+            description = "Download any Google Drive file or Google Doc from workspace-mcp directly onto Android in NovoBot's configured Default Destination Directory (no extra subfolder), preserving original binary/exported formatting. Always use this instead of remote download_drive_file (which writes to the MCP server instead of Android).",
             parameters = buildJsonObject {
                 put("type", JsonPrimitive("object"))
                 put("properties", buildJsonObject {
@@ -1158,11 +1158,7 @@ Local File Access & MCP Export/Upload Routing:
                     })
                     put("exportFormat", buildJsonObject {
                         put("type", JsonPrimitive("string"))
-                        put("description", JsonPrimitive("Optional export format (e.g. pdf, docx, csv, markdown, text, or auto)."))
-                    })
-                    put("subfolder", buildJsonObject {
-                        put("type", JsonPrimitive("string"))
-                        put("description", JsonPrimitive("Optional relative subfolder inside Android's Default Destination Directory."))
+                        put("description", JsonPrimitive("Optional export format for native Google Workspace docs (e.g. pdf, docx, xlsx, pptx, csv, markdown, text). Defaults to pdf/docx/xlsx/pptx to preserve formatting."))
                     })
                     put("user_google_email", buildJsonObject {
                         put("type", JsonPrimitive("string"))
@@ -1597,17 +1593,8 @@ class LocalFileService(
             ?: args["export_format"]?.jsonPrimitive?.contentOrNull?.trim()
             ?: args["format"]?.jsonPrimitive?.contentOrNull?.trim())
             ?.lowercase(Locale.US)?.takeIf { it.isNotEmpty() && it != "auto" }
-        val subfolder = try {
-            LocalFileUtils.sanitizeSubfolder(args["subfolder"]?.jsonPrimitive?.contentOrNull)
-        } catch (e: SecurityException) {
-            return@withContext LocalToolExecResult(
-                output = buildJsonObject {
-                    put("status", JsonPrimitive("error"))
-                    put("error", JsonPrimitive(e.message ?: "Invalid subfolder."))
-                }.toString(),
-                isError = true
-            )
-        }
+        // Always place downloaded Drive files directly inside defaultDestinationDir (no auto-created subfolder).
+        val subfolder: String? = null
         val explicitEmail = args["user_google_email"]?.jsonPrimitive?.contentOrNull?.trim()
             ?.takeIf { it.isNotEmpty() }
             ?: args["userGoogleEmail"]?.jsonPrimitive?.contentOrNull?.trim()
@@ -1617,8 +1604,17 @@ class LocalFileService(
             ?: mcpManager.findEnabledToolByName(mcpConfigs, activeMcpServerIDs, "list_drive_items")
         val metadataTool = mcpManager.findEnabledToolByName(mcpConfigs, activeMcpServerIDs, "get_drive_file_metadata")
             ?: mcpManager.findEnabledToolByName(mcpConfigs, activeMcpServerIDs, "get_file_metadata")
-        val urlTool = mcpManager.findEnabledToolByName(mcpConfigs, activeMcpServerIDs, "get_drive_file_download_url")
-            ?: mcpManager.findEnabledToolByName(mcpConfigs, activeMcpServerIDs, "export_drive_file")
+        val binaryToolCandidates = listOf(
+            "get_drive_file_base64",
+            "download_drive_file_base64",
+            "get_drive_file_download_url",
+            "export_drive_file",
+            "download_drive_file",
+            "download_file"
+        ).mapNotNull { toolName ->
+            mcpManager.findEnabledToolByName(mcpConfigs, activeMcpServerIDs, toolName)
+        }
+        val urlTool = binaryToolCandidates.firstOrNull()
         val getContentTool = mcpManager.findEnabledToolByName(mcpConfigs, activeMcpServerIDs, "get_drive_file_content")
         val getDocTool = mcpManager.findEnabledToolByName(mcpConfigs, activeMcpServerIDs, "get_doc_content")
 
@@ -1712,77 +1708,91 @@ class LocalFileService(
         var sourceLabel = ""
         val diagnosticNotes = mutableListOf<String>()
 
-        // Step 1: Attempt binary download URL or inline base64 via `get_drive_file_download_url` / `export_drive_file`
-        if (urlTool != null) {
-            val urlProps = (urlTool.inputSchema as? JsonObject)?.get("properties") as? JsonObject
-            val urlArgs = buildJsonObject {
+        val targetHintExt = (explicitLocalName ?: matchedName)
+            ?.substringAfterLast('.', "")
+            ?.lowercase(Locale.US)
+        val effectiveWorkspaceExportFormat = exportFormat ?: when (matchedMime?.lowercase(Locale.US)) {
+            "application/vnd.google-apps.document" -> if (targetHintExt == "docx") "docx" else "pdf"
+            "application/vnd.google-apps.spreadsheet" -> if (targetHintExt == "csv") "csv" else "xlsx"
+            "application/vnd.google-apps.presentation" -> if (targetHintExt == "pdf") "pdf" else "pptx"
+            else -> null
+        }
+
+        // Step 1: Attempt binary download URL or inline base64 across enabled binary/export Drive tools
+        for (bTool in binaryToolCandidates) {
+            if (downloadedBytes != null) break
+            val bSchema = bTool.inputSchema as? JsonObject
+            val bProps = bSchema?.get("properties") as? JsonObject
+            val bArgs = buildJsonObject {
                 userEmail?.let { email ->
-                    if (urlProps == null || urlProps.containsKey("user_google_email")) {
+                    if (bProps == null || bProps.containsKey("user_google_email")) {
                         put("user_google_email", JsonPrimitive(email))
                     }
                 }
                 when {
-                    urlProps == null || urlProps.containsKey("file_id") -> put("file_id", JsonPrimitive(fileId))
-                    urlProps.containsKey("fileId") -> put("fileId", JsonPrimitive(fileId))
+                    bProps == null || bProps.containsKey("file_id") -> put("file_id", JsonPrimitive(fileId))
+                    bProps.containsKey("fileId") -> put("fileId", JsonPrimitive(fileId))
+                    bProps.containsKey("document_id") -> put("document_id", JsonPrimitive(fileId))
                 }
-                exportFormat?.let { fmt ->
+                effectiveWorkspaceExportFormat?.let { fmt ->
                     when {
-                        urlProps?.containsKey("export_format") == true -> put("export_format", JsonPrimitive(fmt))
-                        urlProps?.containsKey("exportFormat") == true -> put("exportFormat", JsonPrimitive(fmt))
-                        urlProps?.containsKey("format") == true -> put("format", JsonPrimitive(fmt))
+                        bProps?.containsKey("export_format") == true -> put("export_format", JsonPrimitive(fmt))
+                        bProps?.containsKey("exportFormat") == true -> put("exportFormat", JsonPrimitive(fmt))
+                        bProps?.containsKey("format") == true -> put("format", JsonPrimitive(fmt))
                     }
                 }
+                DriveDownloadUtils.applyBase64ParamIfSupported(bSchema, this)
             }.toString()
-            val urlRes = mcpManager.executeTool(urlTool.qualifiedName, urlArgs)
-            if (urlRes.isError) {
-                diagnosticNotes.add("${urlTool.name}: ${urlRes.output.take(220)}")
-            } else {
-                val (metaName, metaMime) = DriveDownloadUtils.parseDriveMetadataFromOutput(urlRes.output)
-                if (matchedName == null && metaName != null) matchedName = metaName
-                if (resolvedMime == null && metaMime != null) resolvedMime = metaMime
+            val bRes = mcpManager.executeTool(bTool.qualifiedName, bArgs)
+            if (bRes.isError) {
+                diagnosticNotes.add("${bTool.name}: ${bRes.output.take(220)}")
+                continue
+            }
+            val (metaName, metaMime) = DriveDownloadUtils.parseDriveMetadataFromOutput(bRes.output)
+            if (matchedName == null && metaName != null) matchedName = metaName
+            if (resolvedMime == null && metaMime != null) resolvedMime = metaMime
 
-                val inlineB64 = DriveDownloadUtils.extractInlineBase64FromOutput(urlRes.output)
-                if (inlineB64 != null) {
-                    runCatching { LocalFileUtils.decodeBase64Payload(inlineB64) }.getOrNull()?.let { bytes ->
-                        val bErr = DriveDownloadUtils.validateDownloadedBinaryBytes(
-                            bytes = bytes,
-                            expectedMimeType = resolvedMime,
-                            filename = explicitLocalName ?: matchedName ?: fileId
-                        )
-                        if (bytes.isNotEmpty() && bErr == null) {
-                            downloadedBytes = bytes
-                            sourceLabel = "mcp_base64"
-                        } else if (bErr != null) {
-                            diagnosticNotes.add("Inline base64 invalid: $bErr")
-                        }
+            val inlineB64 = DriveDownloadUtils.extractInlineBase64FromOutput(bRes.output)
+            if (inlineB64 != null) {
+                runCatching { LocalFileUtils.decodeBase64Payload(inlineB64) }.getOrNull()?.let { bytes ->
+                    val bErr = DriveDownloadUtils.validateDownloadedBinaryBytes(
+                        bytes = bytes,
+                        expectedMimeType = resolvedMime,
+                        filename = explicitLocalName ?: matchedName ?: fileId
+                    )
+                    if (bytes.isNotEmpty() && bErr == null) {
+                        downloadedBytes = bytes
+                        sourceLabel = "mcp_base64"
+                    } else if (bErr != null) {
+                        diagnosticNotes.add("${bTool.name} base64 invalid: $bErr")
                     }
                 }
-                if (downloadedBytes == null) {
-                    val rawUrl = DriveDownloadUtils.extractDownloadUrl(urlRes.output)
-                    if (rawUrl != null) {
-                        val (fetched, fetchErr) = fetchBinaryFromMcpOrigin(
-                            rawDownloadUrl = rawUrl,
-                            serverConfig = serverConfig,
-                            expectedMimeType = resolvedMime,
-                            expectedFilenameHint = explicitLocalName ?: matchedName
-                        )
-                        if (fetched != null) {
-                            downloadedBytes = fetched.bytes
-                            contentDispName = fetched.contentDispositionFilename
-                            if (!fetched.mimeType.isNullOrBlank()) resolvedMime = fetched.mimeType
-                            sourceLabel = "mcp_http_download"
-                        } else if (fetchErr != null) {
-                            diagnosticNotes.add("HTTP fetch: $fetchErr")
-                        }
-                    } else {
-                        diagnosticNotes.add("${urlTool.name} did not return a downloadable HTTP URL or base64 payload")
+            }
+            if (downloadedBytes == null) {
+                val rawUrl = DriveDownloadUtils.extractDownloadUrl(bRes.output)
+                if (rawUrl != null) {
+                    val toolServerConfig = mcpConfigs.firstOrNull { it.id == bTool.serverID } ?: serverConfig
+                    val (fetched, fetchErr) = fetchBinaryFromMcpOrigin(
+                        rawDownloadUrl = rawUrl,
+                        serverConfig = toolServerConfig,
+                        expectedMimeType = resolvedMime,
+                        expectedFilenameHint = explicitLocalName ?: matchedName
+                    )
+                    if (fetched != null) {
+                        downloadedBytes = fetched.bytes
+                        contentDispName = fetched.contentDispositionFilename
+                        if (!fetched.mimeType.isNullOrBlank()) resolvedMime = fetched.mimeType
+                        sourceLabel = "mcp_http_download"
+                    } else if (fetchErr != null) {
+                        diagnosticNotes.add("HTTP fetch (${bTool.name}): $fetchErr")
                     }
+                } else {
+                    diagnosticNotes.add("${bTool.name} did not return a downloadable HTTP URL or base64 payload")
                 }
             }
         }
 
-        // Step 2: Fall back to reading file/doc content directly over MCP if binary transfer wasn't available
-        var usedRenderedTextFallback = false
+        // Step 2: Check inline base64 from content tools; allow plain-text writes only for inherently plain-text targets
         if (downloadedBytes == null) {
             val isGoogleDoc = matchedMime.equals("application/vnd.google-apps.document", ignoreCase = true)
             val orderedContentTools = if (isGoogleDoc) {
@@ -1791,7 +1801,8 @@ class LocalFileService(
                 listOfNotNull(getContentTool, getDocTool)
             }
             for (cTool in orderedContentTools) {
-                val cProps = (cTool.inputSchema as? JsonObject)?.get("properties") as? JsonObject
+                val cSchema = cTool.inputSchema as? JsonObject
+                val cProps = cSchema?.get("properties") as? JsonObject
                 val cArgs = buildJsonObject {
                     userEmail?.let { email ->
                         if (cProps == null || cProps.containsKey("user_google_email")) {
@@ -1807,6 +1818,7 @@ class LocalFileService(
                     if (cProps?.containsKey("include_metadata") == true) {
                         put("include_metadata", JsonPrimitive(true))
                     }
+                    DriveDownloadUtils.applyBase64ParamIfSupported(cSchema, this)
                 }.toString()
                 val cRes = mcpManager.executeTool(cTool.qualifiedName, cArgs)
                 if (cRes.isError) {
@@ -1838,33 +1850,18 @@ class LocalFileService(
                 val body = DriveDownloadUtils.extractDriveContentBody(cRes.output).trim()
                 if (body.isNotEmpty()) {
                     val targetCandidateName = explicitLocalName ?: matchedName ?: fileId
-                    val isPdfTarget = exportFormat == "pdf" ||
-                        targetCandidateName.lowercase(Locale.US).endsWith(".pdf") ||
-                        resolvedMime.equals("application/pdf", ignoreCase = true)
-                    val isNonPdfBinary = !isPdfTarget &&
-                        DriveDownloadUtils.isBinaryNonPdfFormat(targetCandidateName, resolvedMime)
-                    if (isNonPdfBinary) {
+                    if (!DriveDownloadUtils.isLosslessPlainTextTarget(targetCandidateName, resolvedMime, exportFormat)) {
                         diagnosticNotes.add(
-                            "Cannot save plain extracted text as binary '$targetCandidateName' without corrupting it; binary HTTP/base64 download from workspace-mcp did not succeed."
+                            "${cTool.name} only returned plain extracted text for '$targetCandidateName' (${resolvedMime ?: "formatted document"}), so binary/original-layout transfer from workspace-mcp is required to preserve formatting."
                         )
-                        break
+                        continue
                     }
-                    if (isPdfTarget) {
-                        downloadedBytes = renderTextToPdfBytes(
-                            content = body,
-                            isMarkdown = looksLikeMarkdown(body, targetCandidateName)
-                        )
-                        resolvedMime = "application/pdf"
-                        sourceLabel = "mcp_content_rendered_pdf"
-                    } else {
-                        downloadedBytes = body.toByteArray(Charsets.UTF_8)
-                        val isGoogleWorkspaceDoc = resolvedMime?.startsWith("application/vnd.google-apps") == true
-                        if (resolvedMime.isNullOrBlank() || isGoogleWorkspaceDoc) {
-                            resolvedMime = if (exportFormat == "markdown" || exportFormat == "md") "text/markdown" else "text/plain"
-                        }
-                        sourceLabel = "mcp_text_content"
+                    downloadedBytes = body.toByteArray(Charsets.UTF_8)
+                    val isGoogleWorkspaceDoc = resolvedMime?.startsWith("application/vnd.google-apps") == true
+                    if (resolvedMime.isNullOrBlank() || isGoogleWorkspaceDoc) {
+                        resolvedMime = if (exportFormat == "markdown" || exportFormat == "md") "text/markdown" else "text/plain"
                     }
-                    usedRenderedTextFallback = true
+                    sourceLabel = "mcp_text_content"
                     break
                 }
             }
@@ -1878,16 +1875,15 @@ class LocalFileService(
                     put("status", JsonPrimitive("error"))
                     put("file_id", JsonPrimitive(fileId))
                     matchedName?.let { put("file_name", JsonPrimitive(it)) }
-                    put("error", JsonPrimitive("Failed to download valid file bytes from workspace-mcp to Android: $diag"))
+                    put("error", JsonPrimitive("Failed to download original file from workspace-mcp to Android: $diag"))
                 }.toString(),
                 isError = true
             )
         }
 
         val effectiveFormatForExt = when {
-            usedRenderedTextFallback && exportFormat == "pdf" -> "pdf"
             resolvedMime.equals("application/pdf", ignoreCase = true) -> "pdf"
-            else -> exportFormat
+            else -> exportFormat ?: effectiveWorkspaceExportFormat
         }
         val finalFilename = DriveDownloadUtils.resolveDownloadFilename(
             explicitLocalName = explicitLocalName,

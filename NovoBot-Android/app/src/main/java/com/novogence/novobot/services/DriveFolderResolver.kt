@@ -525,6 +525,7 @@ object DriveDownloadUtils {
     private val DOWNLOAD_URL_NAMES = setOf("get_drive_file_download_url")
     private val LOOPBACK_HOSTS = setOf("localhost", "127.0.0.1", "0.0.0.0", "::1", "[::1]")
     private val URL_REGEX = Regex("""https?://[^\s"'<>)\]]+""", RegexOption.IGNORE_CASE)
+    private val RELATIVE_DOWNLOAD_PATH_REGEX = Regex("""(?:Download\s+URL|URL|Path)\s*[:=]\s*["']?(/[^\s"'<>)\]]+)""", RegexOption.IGNORE_CASE)
     private val PLAIN_TEXT_FILE_ID_REGEX = Regex(
         """(?:file\s*id|["']?(?:file_id|fileId|id)["']?)\s*(?:[:=]|\s+)\s*["']?([A-Za-z0-9_-]{10,})["']?""",
         RegexOption.IGNORE_CASE
@@ -534,6 +535,12 @@ object DriveDownloadUtils {
     private val META_FILE_NAME_LINE_REGEX = Regex("""(?:^|\n)\s*File\s*Name\s*:\s*["']?([^"'\r\n]+?)["']?(?:\r?\n|$)""", RegexOption.IGNORE_CASE)
     private val LINE_TYPE_REGEX = Regex("""(?:MIME\s*Type|MimeType|Type)\s*[:=]\s*["']?([a-z0-9.+_-]+/[a-z0-9.+_-]+)""", RegexOption.IGNORE_CASE)
     private val BASE64_JSON_KEYS = listOf("base64_content", "content_base64", "file_bytes_base64", "base64", "data_base64", "bytes_base64")
+    private val BASE64_BOOL_PARAM_CANDIDATES = listOf("return_base64", "include_base64", "as_base64", "base64", "raw_bytes", "raw")
+    private val PLAIN_TEXT_MIME_TYPES = setOf(
+        "text/plain", "text/markdown", "text/csv", "text/tab-separated-values",
+        "application/json", "application/xml", "text/xml", "application/yaml", "text/html"
+    )
+    private val PLAIN_TEXT_EXTENSIONS = setOf("txt", "md", "markdown", "csv", "tsv", "json", "xml", "yaml", "yml", "log", "html", "htm")
     private val BINARY_NON_PDF_EXTENSIONS = setOf(
         "docx", "xlsx", "pptx", "zip", "png", "jpg", "jpeg", "gif", "webp", "bmp", "heic", "bin", "exe", "apk"
     )
@@ -663,7 +670,9 @@ object DriveDownloadUtils {
         if (parsed is JsonObject) {
             for (k in listOf("download_url", "downloadUrl", "url", "href")) {
                 val cand = parsed[k]?.jsonPrimitive?.contentOrNull?.trim()
-                if (!cand.isNullOrBlank() && (cand.startsWith("http://", true) || cand.startsWith("https://", true))) {
+                if (!cand.isNullOrBlank() &&
+                    (cand.startsWith("http://", true) || cand.startsWith("https://", true) || cand.startsWith("/"))
+                ) {
                     return cand
                 }
             }
@@ -677,6 +686,8 @@ object DriveDownloadUtils {
             .toList()
         return candidates.firstOrNull { it.contains("/download", ignoreCase = true) }
             ?: candidates.firstOrNull()
+            ?: RELATIVE_DOWNLOAD_PATH_REGEX.find(rawOutput)?.groupValues?.getOrNull(1)
+                ?.trimEnd('.', ',', ';', ')', '"', '\'', '*', '`')
     }
 
     fun extractInlineBase64FromOutput(rawOutput: String): String? {
@@ -690,9 +701,50 @@ object DriveDownloadUtils {
         return null
     }
 
-    private fun isLoopbackHost(host: String?): Boolean {
+    fun applyBase64ParamIfSupported(
+        inputSchema: JsonObject?,
+        builder: kotlinx.serialization.json.JsonObjectBuilder
+    ) {
+        val props = inputSchema?.get("properties") as? JsonObject ?: return
+        for (candidate in BASE64_BOOL_PARAM_CANDIDATES) {
+            val propObj = props[candidate] as? JsonObject ?: continue
+            val typeStr = propObj["type"]?.jsonPrimitive?.contentOrNull?.lowercase(Locale.US)
+            if (typeStr == "boolean") {
+                builder.put(candidate, JsonPrimitive(true))
+                return
+            }
+        }
+        for (fmtKey in listOf("encoding", "output_format", "response_format", "format")) {
+            val propObj = props[fmtKey] as? JsonObject ?: continue
+            val rawDesc = propObj.toString().lowercase(Locale.US)
+            if (rawDesc.contains("base64")) {
+                builder.put(fmtKey, JsonPrimitive("base64"))
+                return
+            }
+        }
+    }
+
+    fun isLosslessPlainTextTarget(filename: String, mimeType: String?, exportFormat: String?): Boolean {
+        val fmt = exportFormat?.trim()?.lowercase(Locale.US)
+        if (fmt in setOf("text", "txt", "markdown", "md", "csv", "tsv", "json")) return true
+        val mime = mimeType?.substringBefore(';')?.trim()?.lowercase(Locale.US)
+        if (mime != null && mime in PLAIN_TEXT_MIME_TYPES) return true
+        val ext = filename.substringAfterLast('.', "").lowercase(Locale.US)
+        return ext in PLAIN_TEXT_EXTENSIONS
+    }
+
+    private fun isInternalOrPrivateServerHost(host: String?): Boolean {
         val low = host?.lowercase(Locale.US)?.trim() ?: return false
-        return low in LOOPBACK_HOSTS || low.startsWith("127.") || low.endsWith(".localhost")
+        if (low in LOOPBACK_HOSTS || low.startsWith("127.") || low.endsWith(".localhost") || low.endsWith(".local")) {
+            return true
+        }
+        if (low.startsWith("10.") || low.startsWith("192.168.")) return true
+        if (low.startsWith("172.")) {
+            val second = low.removePrefix("172.").substringBefore('.').toIntOrNull()
+            if (second != null && second in 16..31) return true
+        }
+        // Single-label Docker/internal hostname without a dot (e.g. "workspace-mcp", "shiva")
+        return !low.contains('.') && !low.contains(':')
     }
 
     private fun effectivePort(uri: URI): Int {
@@ -705,14 +757,12 @@ object DriveDownloadUtils {
     }
 
     /**
-     * Rewrites loopback download URLs returned by a remote `workspace-mcp` server (such as
-     * `http://localhost:8000/download/<token>`) onto the configured [mcpServerUrl] host/origin so
-     * Android fetches strictly from the user-configured MCP server and never leaks requests externally.
+     * Rewrites loopback, internal Docker/private, or relative download URLs returned by a remote
+     * `workspace-mcp` server onto the configured [mcpServerUrl] host/origin so Android fetches
+     * strictly from the user-configured MCP server and never leaks requests externally.
      */
     fun buildCandidateFetchUrls(rawDownloadUrl: String, mcpServerUrl: String?): List<String> {
-        val rawUri = runCatching { URI(rawDownloadUrl.trim()) }.getOrNull() ?: return emptyList()
-        val rawScheme = rawUri.scheme?.lowercase(Locale.US)
-        if (rawScheme != "http" && rawScheme != "https") return emptyList()
+        val trimmedUrl = rawDownloadUrl.trim()
         val mcpUri = mcpServerUrl?.trim()?.takeIf { it.isNotEmpty() }
             ?.let { runCatching { URI(it) }.getOrNull() }
             ?: return emptyList()
@@ -722,27 +772,38 @@ object DriveDownloadUtils {
             return emptyList()
         }
 
-        val rawHost = rawUri.host ?: return emptyList()
-        if (!isLoopbackHost(rawHost)) {
-            // Only fetch directly when the download URL targets the configured MCP server host.
-            return if (rawHost.equals(mcpHost, ignoreCase = true)) {
-                listOf(rawDownloadUrl.trim())
-            } else {
-                emptyList()
-            }
-        }
-
         val mcpPortSuffix = if (mcpUri.port != -1) ":${mcpUri.port}" else ""
         val mcpOrigin = "$mcpScheme://$mcpHost$mcpPortSuffix"
-        val rawPath = rawUri.rawPath.orEmpty().ifEmpty { "/" }
-        val rawQuerySuffix = rawUri.rawQuery?.let { "?$it" } ?: ""
-        val pathAndQuery = rawPath + rawQuerySuffix
-
         val mcpBasePrefix = mcpUri.rawPath.orEmpty()
             .removeSuffix("/")
             .removeSuffix("/mcp")
             .removeSuffix("/sse")
             .trimEnd('/')
+
+        if (trimmedUrl.startsWith("/")) {
+            val out = LinkedHashSet<String>()
+            if (mcpBasePrefix.isNotEmpty() && !trimmedUrl.startsWith(mcpBasePrefix)) {
+                out.add("$mcpOrigin$mcpBasePrefix$trimmedUrl")
+            }
+            out.add("$mcpOrigin$trimmedUrl")
+            return out.toList()
+        }
+
+        val rawUri = runCatching { URI(trimmedUrl) }.getOrNull() ?: return emptyList()
+        val rawScheme = rawUri.scheme?.lowercase(Locale.US)
+        if (rawScheme != "http" && rawScheme != "https") return emptyList()
+
+        val rawHost = rawUri.host ?: return emptyList()
+        if (rawHost.equals(mcpHost, ignoreCase = true) && rawHost !in LOOPBACK_HOSTS) {
+            return listOf(trimmedUrl)
+        }
+        if (!isInternalOrPrivateServerHost(rawHost)) {
+            return emptyList()
+        }
+
+        val rawPath = rawUri.rawPath.orEmpty().ifEmpty { "/" }
+        val rawQuerySuffix = rawUri.rawQuery?.let { "?$it" } ?: ""
+        val pathAndQuery = rawPath + rawQuerySuffix
 
         val out = LinkedHashSet<String>()
         if (mcpBasePrefix.isNotEmpty() && !rawPath.startsWith(mcpBasePrefix)) {

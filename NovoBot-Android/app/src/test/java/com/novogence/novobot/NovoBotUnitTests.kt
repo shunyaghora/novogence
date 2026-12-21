@@ -1401,5 +1401,33 @@ class NovoBotUnitTests {
         assertNotNull(dlUtils.validateDownloadedBinaryBytes("Plain text".toByteArray(), null, "Proposal.docx"))
         assertTrue(dlUtils.isBinaryNonPdfFormat("Proposal.docx", null))
         assertEquals(false, dlUtils.isBinaryNonPdfFormat("Report.pdf", "application/pdf"))
+
+        // Relative download paths and Docker/private internal URLs rewrite onto MCP server origin
+        assertEquals(
+            "http://shiva:8000/download/rel123",
+            dlUtils.buildCandidateFetchUrls(
+                "/download/rel123",
+                "http://shiva:8000/mcp"
+            ).single()
+        )
+        assertEquals(
+            listOf("https://mcp.novogence.com/download/dock123"),
+            dlUtils.buildCandidateFetchUrls(
+                "http://172.17.0.2:8000/download/dock123",
+                "https://mcp.novogence.com/mcp"
+            ).take(1)
+        )
+        assertEquals("/download/tok1", dlUtils.extractDownloadUrl("Download URL: /download/tok1"))
+
+        // No subfolder parameter in download_drive_file_to_local schema
+        val downloadProps = com.novogence.novobot.services.LocalFileUtils.toolSchemas
+            .first { it.name == "download_drive_file_to_local" }
+            .parameters.jsonObject["properties"]!!.jsonObject
+        assertEquals(false, downloadProps.containsKey("subfolder"))
+
+        // Lossless plain-text target vs formatted binary document guard
+        assertTrue(dlUtils.isLosslessPlainTextTarget("notes.md", "text/markdown", null))
+        assertTrue(dlUtils.isLosslessPlainTextTarget("Doc", "application/vnd.google-apps.document", "text"))
+        assertEquals(false, dlUtils.isLosslessPlainTextTarget("Annual Report.pdf", "application/pdf", null))
     }
 }
