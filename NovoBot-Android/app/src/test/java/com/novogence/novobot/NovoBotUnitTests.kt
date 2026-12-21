@@ -1002,7 +1002,7 @@ class NovoBotUnitTests {
         assertTrue(binErr.contains("upload_local_file_to_drive"))
         assertTrue(binErr.contains("without passing `base64_content` through the LLM"))
 
-        val instructions = utils.buildRoutingInstructions("/storage/emulated/0/Download", "/storage/emulated/0/Download", true)
+        val instructions = utils.buildRoutingInstructions("/storage/emulated/0/Download", "/storage/emulated/0/Download", true, "/NovoBot/")
         assertTrue(instructions.contains("NEVER pass Android local file paths"))
         assertTrue(instructions.contains("upload_local_file_to_drive"))
         assertTrue(instructions.contains("NEVER call `read_local_file(returnBase64 = true)` to upload files"))
@@ -1011,6 +1011,8 @@ class NovoBotUnitTests {
         assertTrue(instructions.contains("file_name"))
         assertTrue(instructions.contains("content_mime_type"))
         assertTrue(instructions.contains("base64_content"))
+        assertTrue(instructions.contains("Configured Default Google Drive Folder: `NovoBot`"))
+        assertTrue(instructions.contains("injects this folder's Drive `folder_id`"))
         assertTrue(instructions.contains("NEVER claim upload success"))
     }
 
@@ -1172,5 +1174,111 @@ class NovoBotUnitTests {
         assertEquals("0", errObj["bytes_uploaded"]!!.jsonPrimitive.content)
         assertEquals("1PartialFileId123", errObj["id"]!!.jsonPrimitive.content)
         assertEquals("true", errObj["partial_file_warning"]!!.jsonPrimitive.content)
+    }
+
+    @Test
+    fun defaultDriveFolderSettingResolverParsingCacheAndSchemaInjection() {
+        val driveUtils = com.novogence.novobot.services.DriveFolderUtils
+        val json = kotlinx.serialization.json.Json { ignoreUnknownKeys = true; encodeDefaults = true }
+
+        // AppConfig defaultDriveFolder defaults to "NovoBot", strips leading/trailing slashes, and round-trips
+        val legacy = json.decodeFromString(com.novogence.novobot.data.models.AppConfig.serializer(), "{}")
+        assertEquals("NovoBot", legacy.defaultDriveFolder)
+        val normalized = legacy.copy(defaultDriveFolder = " /NovoBot/ ").normalized()
+        assertEquals("NovoBot", normalized.defaultDriveFolder)
+        val custom = legacy.copy(defaultDriveFolder = " \\WorkDocs/ ").normalized()
+        assertEquals("WorkDocs", custom.defaultDriveFolder)
+        val encoded = json.encodeToString(com.novogence.novobot.data.models.AppConfig.serializer(), custom)
+        val decoded = json.decodeFromString(com.novogence.novobot.data.models.AppConfig.serializer(), encoded)
+        assertEquals("WorkDocs", decoded.defaultDriveFolder)
+
+        // Drive query + JSON and plain-text search parsing (ignores trashed / non-folder entries)
+        val q = driveUtils.buildDriveFolderSearchQuery("/NovoBot/")
+        assertEquals("name = 'NovoBot' and mimeType = 'application/vnd.google-apps.folder' and trashed = false", q)
+
+        val jsonSearch = """
+            {"files":[
+                {"id":"trashedId12345","name":"NovoBot","mimeType":"application/vnd.google-apps.folder","trashed":true},
+                {"id":"wrongMime12345","name":"NovoBot","mimeType":"application/pdf","trashed":false},
+                {"id":"realFolderId999","name":"NovoBot","mimeType":"application/vnd.google-apps.folder","trashed":false}
+            ]}
+        """.trimIndent()
+        assertEquals("realFolderId999", driveUtils.parseDriveFolderIdFromSearchOutput(jsonSearch, "NovoBot"))
+
+        val textSearch = """
+            Found 2 files:
+            - Name: Other (ID: 1OtherFolderId00, Type: application/vnd.google-apps.folder)
+            - Name: NovoBot (ID: 1NovoBotFolderId, Type: application/vnd.google-apps.folder)
+        """.trimIndent()
+        assertEquals("1NovoBotFolderId", driveUtils.parseDriveFolderIdFromSearchOutput(textSearch, "NovoBot"))
+
+        // Create output parsing + create_doc tool matching
+        assertEquals("1CreatedFolderId", driveUtils.parseDriveFolderIdFromCreateOutput("""{"id":"1CreatedFolderId","name":"NovoBot"}"""))
+        assertTrue(driveUtils.isCreateDocTool("create_doc"))
+        assertTrue(driveUtils.isCreateDocTool("workspace_mcp__create_doc"))
+        assertEquals(false, driveUtils.isCreateDocTool("get_doc_content"))
+
+        // Schema-aware folder ID injection: replaces raw "/NovoBot", preserves real explicit Drive IDs
+        val folderIdSchema = json.parseToJsonElement(
+            """{"type":"object","properties":{"file_name":{"type":"string"},"folder_id":{"type":"string"}}}"""
+        ).jsonObject
+        val (rawPathReplaced, didReplace) = driveUtils.injectFolderIdIntoArgs(
+            argumentsJSON = """{"file_name":"a.pdf","folder_id":"/NovoBot"}""",
+            inputSchema = folderIdSchema,
+            resolvedFolderId = "1RealFolderIdABC",
+            defaultFolderName = "NovoBot"
+        )
+        assertTrue(didReplace)
+        assertEquals("1RealFolderIdABC", json.parseToJsonElement(rawPathReplaced).jsonObject["folder_id"]!!.jsonPrimitive.content)
+
+        val (keptExplicit, didInjectExplicit) = driveUtils.injectFolderIdIntoArgs(
+            argumentsJSON = """{"file_name":"a.pdf","folder_id":"1UserChosenFolderXYZ"}""",
+            inputSchema = folderIdSchema,
+            resolvedFolderId = "1RealFolderIdABC",
+            defaultFolderName = "NovoBot"
+        )
+        assertEquals(false, didInjectExplicit)
+        assertEquals("1UserChosenFolderXYZ", json.parseToJsonElement(keptExplicit).jsonObject["folder_id"]!!.jsonPrimitive.content)
+
+        val parentArraySchema = json.parseToJsonElement(
+            """{"type":"object","properties":{"name":{"type":"string"},"parents":{"type":"array","items":{"type":"string"}}}}"""
+        ).jsonObject
+        val (arrayInjected, didInjectArray) = driveUtils.injectFolderIdIntoArgs(
+            argumentsJSON = """{"name":"a.pdf"}""",
+            inputSchema = parentArraySchema,
+            resolvedFolderId = "1RealFolderIdABC",
+            defaultFolderName = "NovoBot"
+        )
+        assertTrue(didInjectArray)
+        assertEquals("[\"1RealFolderIdABC\"]", json.parseToJsonElement(arrayInjected).jsonObject["parents"]!!.toString())
+
+        // No unknown param injected when schema lacks a folder ID parameter (e.g. basic create_doc)
+        val noFolderSchema = json.parseToJsonElement(
+            """{"type":"object","properties":{"title":{"type":"string"},"content":{"type":"string"}}}"""
+        ).jsonObject
+        val (unchanged, didInjectNone) = driveUtils.injectFolderIdIntoArgs(
+            argumentsJSON = """{"title":"Notes"}""",
+            inputSchema = noFolderSchema,
+            resolvedFolderId = "1RealFolderIdABC",
+            defaultFolderName = "NovoBot"
+        )
+        assertEquals(false, didInjectNone)
+        assertEquals("""{"title":"Notes"}""", unchanged)
+
+        // Persistent file-backed cache scoped by email + folderName with invalidation
+        val tempFile = java.nio.file.Files.createTempFile("novobot_drive_cache_", ".json").toFile()
+        try {
+            val cache1 = com.novogence.novobot.services.DriveFolderCache(tempFile)
+            cache1.put("me@novogence.com", "/NovoBot/", "1CachedFolder123")
+            val cache2 = com.novogence.novobot.services.DriveFolderCache(tempFile)
+            assertEquals("1CachedFolder123", cache2.get("me@novogence.com", "NovoBot"))
+            assertEquals(null, cache2.get("other@novogence.com", "NovoBot"))
+            cache2.invalidate("me@novogence.com", "NovoBot")
+            assertEquals(null, cache2.get("me@novogence.com", "NovoBot"))
+        } finally {
+            tempFile.delete()
+        }
+
+        assertTrue(driveUtils.looksLikeFolderNotFoundError("HTTP 404: File not found: 1CachedFolder123"))
     }
 }

@@ -101,6 +101,14 @@ fun ToolsAndParsingSettingsTab(
         }
     }
 
+    var driveFolderInput by remember { mutableStateOf(state.config.defaultDriveFolder) }
+    LaunchedEffect(state.config.defaultDriveFolder) {
+        val cleaned = state.config.defaultDriveFolder.replace('\\', '/').trim().trim('/')
+        if (driveFolderInput.replace('\\', '/').trim().trim('/') != cleaned) {
+            driveFolderInput = state.config.defaultDriveFolder
+        }
+    }
+
     val sourceFolderPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocumentTree()
     ) { uri ->
@@ -250,6 +258,24 @@ fun ToolsAndParsingSettingsTab(
                 Spacer(modifier = Modifier.padding(start = 6.dp))
                 Text("Select Destination Folder")
             }
+
+            OutlinedTextField(
+                value = driveFolderInput,
+                onValueChange = { raw ->
+                    driveFolderInput = raw
+                    val normalized = raw.replace('\\', '/').trim().trim('/').trim()
+                        .ifEmpty { AppConfig.DEFAULT_DRIVE_FOLDER }
+                    viewModel.updateConfig { it.copy(defaultDriveFolder = normalized) }
+                },
+                label = { Text("Default Google Drive Folder") },
+                placeholder = { Text(AppConfig.DEFAULT_DRIVE_FOLDER) },
+                supportingText = {
+                    Text("Uploads automatically resolve (or create) and cache this folder's Drive ID.")
+                },
+                singleLine = true,
+                textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                modifier = Modifier.fillMaxWidth()
+            )
 
             Text(
                 text = "Files stay strictly on-device except when shared with your configured local LLM or explicitly enabled MCP servers.",

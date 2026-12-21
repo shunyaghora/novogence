@@ -55,7 +55,8 @@ data class ChatRunConfiguration(
     val activeMCPServerIDs: Set<String>,
     val activeSkills: List<SkillDefinition> = emptyList(),
     val defaultSourceDir: String = AppConfig.DEFAULT_SOURCE_DIR,
-    val defaultDestinationDir: String = AppConfig.DEFAULT_DESTINATION_DIR
+    val defaultDestinationDir: String = AppConfig.DEFAULT_DESTINATION_DIR,
+    val defaultDriveFolder: String = AppConfig.DEFAULT_DRIVE_FOLDER
 )
 
 private data class ToolExecResult(
@@ -141,7 +142,8 @@ class ChatOrchestrator(
             LocalFileUtils.buildRoutingInstructions(
                 defaultSourceDir = localFileService.resolveSourceDir(),
                 defaultDestinationDir = localFileService.resolveDestinationDir(),
-                allFilesAccessGranted = localFileService.hasAllFilesAccess()
+                allFilesAccessGranted = localFileService.hasAllFilesAccess(),
+                defaultDriveFolder = localFileService.resolveDriveFolder()
             )
         } else {
             null
@@ -883,15 +885,79 @@ class ChatOrchestrator(
 
         val isCreateDriveFile = LocalFileUtils.isCreateDriveFileTool(effectiveMcpToolName) ||
             LocalFileUtils.isCreateDriveFileTool(name)
+        val isCreateDoc = DriveFolderUtils.isCreateDocTool(effectiveMcpToolName) ||
+            DriveFolderUtils.isCreateDocTool(name)
         if (isCreateDriveFile) {
-            val validation = LocalFileUtils.validateAndSanitizeCreateDriveFileArgs(argumentsJSON)
+            val validation = LocalFileUtils.validateAndSanitizeCreateDriveFileArgs(effectiveArgsJSON)
             if (validation.blockedError != null) {
                 return ToolExecResult(validation.blockedError, true, null)
             }
             effectiveArgsJSON = validation.sanitizedArgumentsJSON
         }
 
-        val res = mcpManager.executeTool(name, effectiveArgsJSON)
+        // Enforce default Google Drive folder by resolved Drive folder_id (never raw "/NovoBot")
+        var injectedCachedFolderId = false
+        var injectedFolderName: String? = null
+        var injectedUserEmail: String? = null
+        val baseArgsBeforeFolderInjection = effectiveArgsJSON
+        if (localFileService != null && (isCreateDriveFile || isCreateDoc)) {
+            val schemaObj = mcpTool?.inputSchema as? JsonObject
+            if (DriveFolderUtils.findFolderIdParameter(schemaObj) != null) {
+                val parsedArgs = runCatching { json.parseToJsonElement(effectiveArgsJSON) as? JsonObject }.getOrNull()
+                val defaultFolder = localFileService.resolveDriveFolder()
+                val hasExplicit = parsedArgs != null &&
+                    DriveFolderUtils.extractExistingExplicitFolderId(parsedArgs, defaultFolder) != null
+                if (!hasExplicit) {
+                    val userEmail = LocalFileUtils.extractUserGoogleEmailFromJson(effectiveArgsJSON)
+                        ?: LocalFileUtils.schemaDefaultString(schemaObj, "user_google_email")
+                        ?: inferredUserGoogleEmail
+                    injectedCachedFolderId = localFileService.driveFolderResolver.cache.get(userEmail, defaultFolder) != null
+                    injectedFolderName = defaultFolder
+                    injectedUserEmail = userEmail
+                    val resolvedFolderId = localFileService.driveFolderResolver.ensureDriveFolderId(
+                        folderName = defaultFolder,
+                        userEmail = userEmail,
+                        mcpManager = mcpManager,
+                        mcpConfigs = mcpConfigs,
+                        activeMcpServerIDs = activeMCPServerIDs
+                    ).getOrElse { err ->
+                        return ToolExecResult(
+                            "Failed to resolve default Google Drive folder '$defaultFolder': ${err.localizedMessage ?: err.message}",
+                            true,
+                            null
+                        )
+                    }
+                    effectiveArgsJSON = DriveFolderUtils.injectFolderIdIntoArgs(
+                        argumentsJSON = effectiveArgsJSON,
+                        inputSchema = schemaObj,
+                        resolvedFolderId = resolvedFolderId,
+                        defaultFolderName = defaultFolder
+                    ).first
+                }
+            }
+        }
+
+        var res = mcpManager.executeTool(name, effectiveArgsJSON)
+        if (injectedCachedFolderId && injectedFolderName != null && DriveFolderUtils.looksLikeFolderNotFoundError(res.output)) {
+            localFileService?.driveFolderResolver?.invalidate(injectedUserEmail, injectedFolderName)
+            val schemaObj = mcpTool?.inputSchema as? JsonObject
+            val refreshedId = localFileService?.driveFolderResolver?.ensureDriveFolderId(
+                folderName = injectedFolderName,
+                userEmail = injectedUserEmail,
+                mcpManager = mcpManager,
+                mcpConfigs = mcpConfigs,
+                activeMcpServerIDs = activeMCPServerIDs
+            )?.getOrNull()
+            if (!refreshedId.isNullOrBlank()) {
+                val retriedArgs = DriveFolderUtils.injectFolderIdIntoArgs(
+                    argumentsJSON = baseArgsBeforeFolderInjection,
+                    inputSchema = schemaObj,
+                    resolvedFolderId = refreshedId,
+                    defaultFolderName = injectedFolderName
+                ).first
+                res = mcpManager.executeTool(name, retriedArgs)
+            }
+        }
         if (isCreateDriveFile) {
             val (failed, checkedOutput) = LocalFileUtils.evaluateCreateDriveFileResponse(res.output, res.isError)
             return ToolExecResult(checkedOutput, failed, null)

@@ -112,7 +112,8 @@ data class AppConfig(
     val additionalSkillTreeUris: List<String> = emptyList(),
     val defaultEnabledSkillIDs: Set<String> = emptySet(),
     val defaultSourceDir: String = DEFAULT_SOURCE_DIR,
-    val defaultDestinationDir: String = DEFAULT_DESTINATION_DIR
+    val defaultDestinationDir: String = DEFAULT_DESTINATION_DIR,
+    val defaultDriveFolder: String = DEFAULT_DRIVE_FOLDER
 ) {
     fun normalized(): AppConfig {
         val safeProviders = providers.ifEmpty { listOf(APIProviderConfig.defaultLMStudio()) }
@@ -120,16 +121,20 @@ data class AppConfig(
             ?: safeProviders.first().id
         val safeSourceDir = defaultSourceDir.trim().trimEnd('/').ifEmpty { DEFAULT_SOURCE_DIR }
         val safeDestDir = defaultDestinationDir.trim().trimEnd('/').ifEmpty { DEFAULT_DESTINATION_DIR }
+        val safeDriveFolder = defaultDriveFolder.replace('\\', '/').trim().trim('/').trim()
+            .ifEmpty { DEFAULT_DRIVE_FOLDER }
         return copy(
             providers = safeProviders,
             defaultProviderID = safeDefaultProvider,
             defaultSourceDir = safeSourceDir,
-            defaultDestinationDir = safeDestDir
+            defaultDestinationDir = safeDestDir,
+            defaultDriveFolder = safeDriveFolder
         )
     }
 
     companion object {
         const val DEFAULT_SOURCE_DIR = "/storage/emulated/0/Download"
         const val DEFAULT_DESTINATION_DIR = "/storage/emulated/0/Download"
+        const val DEFAULT_DRIVE_FOLDER = "NovoBot"
     }
 }

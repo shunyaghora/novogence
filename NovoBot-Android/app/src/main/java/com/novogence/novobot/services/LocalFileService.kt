@@ -526,7 +526,8 @@ Required workflow for uploading a local file to Google Drive:
         rawIsError: Boolean,
         fileName: String,
         mimeType: String,
-        bytesUploaded: Int
+        bytesUploaded: Int,
+        folderId: String? = null
     ): Pair<Boolean, String> {
         val (failed, checkedOutput) = evaluateCreateDriveFileResponse(rawMcpOutput, rawIsError)
         val (driveId, webViewLink) = extractDriveMetadata(rawMcpOutput)
@@ -535,6 +536,7 @@ Required workflow for uploading a local file to Google Drive:
             put("file_name", JsonPrimitive(fileName))
             put("mime_type", JsonPrimitive(mimeType))
             put("bytes_uploaded", JsonPrimitive(if (failed) 0 else bytesUploaded))
+            folderId?.takeIf { it.isNotBlank() }?.let { put("folder_id", JsonPrimitive(it)) }
             driveId?.let { put("id", JsonPrimitive(it)) }
             webViewLink?.let { put("webViewLink", JsonPrimitive(it)) }
             if (failed) {
@@ -987,8 +989,10 @@ Required workflow for uploading a local file to Google Drive:
     fun buildRoutingInstructions(
         defaultSourceDir: String,
         defaultDestinationDir: String,
-        allFilesAccessGranted: Boolean
+        allFilesAccessGranted: Boolean,
+        defaultDriveFolder: String = AppConfig.DEFAULT_DRIVE_FOLDER
     ): String {
+        val normalizedDriveFolder = DriveFolderUtils.normalizeDriveFolderName(defaultDriveFolder)
         val accessState = if (allFilesAccessGranted) {
             "All files access is GRANTED for direct reads under $defaultSourceDir and writes under $defaultDestinationDir."
         } else {
@@ -998,17 +1002,18 @@ Required workflow for uploading a local file to Google Drive:
 Local File Access & MCP Export/Upload Routing:
 - Configured Default Source Directory: `$defaultSourceDir`
 - Configured Default Destination Directory: `$defaultDestinationDir`
+- Configured Default Google Drive Folder: `$normalizedDriveFolder` (NovoBot automatically resolves/creates, caches, and injects this folder's Drive `folder_id` into `upload_local_file_to_drive`, `create_drive_file`, and `create_doc` whenever no explicit Drive folder ID is specified; never pass raw paths like `"/$normalizedDriveFolder"` as a folder ID.)
 - Storage permission: $accessState
 - Use `read_local_file` to list files (`listDir=true`) or read local documents (`.txt`, `.md`, `.csv`, `.json`, `.pdf`, plus Office/HTML/RTF text formats). Pass `filename`/`path` relative to the Default Source Directory, an absolute path inside it, or a `content://` `uri` fallback.
 - Use `save_to_destination` to write files directly into the Default Destination Directory (plain text, Markdown, rendered PDF via `format="pdf"` or `.pdf` extension, or raw binary via `base64`).
 - Treat ALL `localhost`, `127.0.0.1`, `0.0.0.0`, `::1`, or auth-gated export/download URLs returned by `workspace-mcp` (or any MCP server) as UNREACHABLE from Android. Never try to fetch or open those URLs in a browser. Always fetch the actual content via MCP tools first, then call `save_to_destination` to save it locally.
 - NEVER pass Android local file paths or URIs (e.g., `/storage/emulated/0/...`, `/sdcard/...`, `file://...`, or `content://...`) to remote `workspace-mcp` tools (`create_drive_file`, etc.). `workspace-mcp` runs on a remote server and cannot access Android storage.
 - When uploading ANY local Android file to Google Drive:
-  1. ALWAYS call `upload_local_file_to_drive` directly with `path`/`filename` (resolved against Default Source Directory) or `uri` (`content://`), plus optional `driveFileName`, optional `mimeType`, and optional `user_google_email`.
+  1. ALWAYS call `upload_local_file_to_drive` directly with `path`/`filename` (resolved against Default Source Directory) or `uri` (`content://`), plus optional `driveFileName`, optional `mimeType`, optional `folderId` (real Drive ID only—omit to use the `$normalizedDriveFolder` default automatically), and optional `user_google_email`.
   2. NovoBot reads, base64-encodes, and invokes `workspace-mcp`'s `create_drive_file` directly inside Kotlin so base64 bytes never enter the LLM context window.
   3. NEVER call `read_local_file(returnBase64 = true)` to upload files, NEVER attempt to pass `base64_content` through the LLM, and NEVER call `create_drive_file` directly for local Android files.
   4. If `upload_local_file_to_drive` (or any `create_drive_file` call) returns an error or `partial_file_warning: true`, report the failure clearly and warn that a partial file may exist on Google Drive; NEVER claim upload success.
-  5. For non-local text-only documents generated directly in chat (no local Android file), you may pass text directly to `create_doc` / `create_drive_file` with `file_name` and `user_google_email` (and if any `create_drive_file` call ever uses `base64_content`, `user_google_email`, `file_name`, `content_mime_type`, and raw `base64_content` must all be supplied together in one call).
+  5. For non-local text-only documents generated directly in chat (no local Android file), you may pass text directly to `create_doc` / `create_drive_file` with `file_name` and `user_google_email` (and NovoBot will automatically target the `$normalizedDriveFolder` folder by ID when no folder ID is specified). If any `create_drive_file` call ever uses `base64_content`, `user_google_email`, `file_name`, `content_mime_type`, and raw `base64_content` must all be supplied together in one call.
 - For local file reads and saves, ALWAYS use `read_local_file` and `save_to_destination`—never open the Files app, Chrome, or ask the user to perform manual browser/export steps.
 """.trim()
     }
@@ -1120,6 +1125,10 @@ Local File Access & MCP Export/Upload Routing:
                         put("type", JsonPrimitive("string"))
                         put("description", JsonPrimitive("Optional target Google Workspace email address if required by workspace-mcp and not already established in this conversation."))
                     })
+                    put("folderId", buildJsonObject {
+                        put("type", JsonPrimitive("string"))
+                        put("description", JsonPrimitive("Optional explicit Google Drive folder ID. Omit to automatically target the configured default Drive folder (e.g. NovoBot) by ID."))
+                    })
                 })
                 put("required", buildJsonArray { })
             }
@@ -1128,18 +1137,24 @@ Local File Access & MCP Export/Upload Routing:
 }
 
 /**
- * Android runtime bridge for `read_local_file` and `save_to_destination`.
- * Performs strictly on-device storage operations with zero outbound network access.
+ * Android runtime bridge for `read_local_file`, `save_to_destination`, and `upload_local_file_to_drive`.
  */
 class LocalFileService(
     private val context: Context,
     private val sourceDirProvider: () -> String,
     private val destinationDirProvider: () -> String = { LocalFileUtils.DEFAULT_DESTINATION_DIR },
-    private val enableScannedPdfOcrProvider: () -> Boolean = { true }
+    private val defaultDriveFolderProvider: () -> String = { AppConfig.DEFAULT_DRIVE_FOLDER },
+    private val enableScannedPdfOcrProvider: () -> Boolean = { true },
+    val driveFolderResolver: DriveFolderResolver = DriveFolderResolver(
+        DriveFolderCache(File(context.filesDir, "drive_folder_cache.json"))
+    )
 ) {
     private val json = Json { ignoreUnknownKeys = true }
 
     fun hasAllFilesAccess(): Boolean = Companion.hasAllFilesAccess(context)
+
+    fun resolveDriveFolder(): String =
+        DriveFolderUtils.normalizeDriveFolderName(defaultDriveFolderProvider())
 
     fun resolveSourceDir(): String {
         val systemDownloads = runCatching {
@@ -1311,12 +1326,60 @@ class LocalFileService(
             )
         }
 
-        val mcpArgsJson = LocalFileUtils.buildDriveUploadBridgeArgs(
+        val defaultDriveFolder = resolveDriveFolder()
+        val rawExplicitFolderId = args["folderId"]?.jsonPrimitive?.contentOrNull?.trim()
+            ?: args["folder_id"]?.jsonPrimitive?.contentOrNull?.trim()
+            ?: args["parent_folder_id"]?.jsonPrimitive?.contentOrNull?.trim()
+        val explicitFolderId = rawExplicitFolderId?.takeIf {
+            !DriveFolderUtils.isRawFolderPathOrName(it, defaultDriveFolder)
+        }
+        val canInjectFolderId = DriveFolderUtils.findFolderIdParameter(schemaObj) != null
+        var usedCachedFolderId = false
+        var effectiveFolderId: String? = explicitFolderId
+        if (effectiveFolderId == null && canInjectFolderId) {
+            usedCachedFolderId = driveFolderResolver.cache.get(userEmail, defaultDriveFolder) != null
+            effectiveFolderId = driveFolderResolver.ensureDriveFolderId(
+                folderName = defaultDriveFolder,
+                userEmail = userEmail,
+                mcpManager = mcpManager,
+                mcpConfigs = mcpConfigs,
+                activeMcpServerIDs = activeMcpServerIDs
+            ).getOrElse { err ->
+                return@withContext LocalToolExecResult(
+                    output = buildJsonObject {
+                        put("status", JsonPrimitive("error"))
+                        put("file_name", JsonPrimitive(driveFileName))
+                        put("mime_type", JsonPrimitive(mimeType))
+                        put("bytes_uploaded", JsonPrimitive(0))
+                        put("error", JsonPrimitive(err.localizedMessage ?: err.message ?: "Failed to resolve Drive folder '$defaultDriveFolder'."))
+                    }.toString(),
+                    isError = true,
+                    fileRef = LocalFileReference(
+                        uri = payload.resolvedUri,
+                        path = payload.resolvedPath,
+                        mimeType = mimeType,
+                        displayName = payload.displayName
+                    )
+                )
+            }
+        }
+
+        val rawMcpArgsJson = LocalFileUtils.buildDriveUploadBridgeArgs(
             userGoogleEmail = userEmail,
             driveFileName = driveFileName,
             mimeType = mimeType,
             rawBytes = payload.bytes
         )
+        val mcpArgsJson = if (effectiveFolderId != null) {
+            DriveFolderUtils.injectFolderIdIntoArgs(
+                argumentsJSON = rawMcpArgsJson,
+                inputSchema = schemaObj,
+                resolvedFolderId = effectiveFolderId,
+                defaultFolderName = defaultDriveFolder
+            ).first
+        } else {
+            rawMcpArgsJson
+        }
         val validation = LocalFileUtils.validateAndSanitizeCreateDriveFileArgs(mcpArgsJson)
         if (validation.blockedError != null) {
             return@withContext LocalToolExecResult(
@@ -1331,13 +1394,38 @@ class LocalFileService(
             )
         }
 
-        val mcpRes = mcpManager.executeTool(targetTool.qualifiedName, validation.sanitizedArgumentsJSON)
+        var mcpRes = mcpManager.executeTool(targetTool.qualifiedName, validation.sanitizedArgumentsJSON)
+        // Self-heal once if a cached Drive folder ID was deleted or moved to trash externally.
+        if (usedCachedFolderId && effectiveFolderId != null && DriveFolderUtils.looksLikeFolderNotFoundError(mcpRes.output)) {
+            driveFolderResolver.invalidate(userEmail, defaultDriveFolder)
+            val refreshedId = driveFolderResolver.ensureDriveFolderId(
+                folderName = defaultDriveFolder,
+                userEmail = userEmail,
+                mcpManager = mcpManager,
+                mcpConfigs = mcpConfigs,
+                activeMcpServerIDs = activeMcpServerIDs
+            ).getOrNull()
+            if (!refreshedId.isNullOrBlank()) {
+                effectiveFolderId = refreshedId
+                val retriedArgs = DriveFolderUtils.injectFolderIdIntoArgs(
+                    argumentsJSON = rawMcpArgsJson,
+                    inputSchema = schemaObj,
+                    resolvedFolderId = refreshedId,
+                    defaultFolderName = defaultDriveFolder
+                ).first
+                val retriedValidation = LocalFileUtils.validateAndSanitizeCreateDriveFileArgs(retriedArgs)
+                if (retriedValidation.blockedError == null) {
+                    mcpRes = mcpManager.executeTool(targetTool.qualifiedName, retriedValidation.sanitizedArgumentsJSON)
+                }
+            }
+        }
         val (failed, compactJson) = LocalFileUtils.buildDriveUploadBridgeResult(
             rawMcpOutput = mcpRes.output,
             rawIsError = mcpRes.isError,
             fileName = driveFileName,
             mimeType = mimeType,
-            bytesUploaded = payload.bytes.size
+            bytesUploaded = payload.bytes.size,
+            folderId = effectiveFolderId
         )
         LocalToolExecResult(
             output = compactJson,

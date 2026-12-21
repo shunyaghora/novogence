@@ -162,6 +162,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         context = appContext,
         sourceDirProvider = { _uiState.value.config.defaultSourceDir },
         destinationDirProvider = { _uiState.value.config.defaultDestinationDir },
+        defaultDriveFolderProvider = { _uiState.value.config.defaultDriveFolder },
         enableScannedPdfOcrProvider = { _uiState.value.config.generation.enableScannedPDFOCR }
     )
     private val database = DatabaseManager(appContext)
@@ -884,7 +885,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             activeMCPServerIDs = state.activeMCPServerIDs,
             activeSkills = skillsForTurn,
             defaultSourceDir = state.config.defaultSourceDir,
-            defaultDestinationDir = state.config.defaultDestinationDir
+            defaultDestinationDir = state.config.defaultDestinationDir,
+            defaultDriveFolder = state.config.defaultDriveFolder
         )
 
         _uiState.update {
@@ -1656,7 +1658,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                         activeMCPServerIDs = resolvedMcpIDs,
                         activeSkills = resolvedSkills,
                         defaultSourceDir = curState.config.defaultSourceDir,
-                        defaultDestinationDir = curState.config.defaultDestinationDir
+                        defaultDestinationDir = curState.config.defaultDestinationDir,
+                        defaultDriveFolder = curState.config.defaultDriveFolder
                     )
                     val baseCalls = assistantMsg.toolCalls
                     val finalMsg = orchestrator.runAssistantTurn(

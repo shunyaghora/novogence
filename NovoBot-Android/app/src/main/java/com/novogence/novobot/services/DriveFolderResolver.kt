@@ -1,0 +1,508 @@
+package com.novogence.novobot.services
+
+import com.novogence.novobot.data.models.AppConfig
+import com.novogence.novobot.data.models.MCPServerConfig
+import com.novogence.novobot.services.mcp.MCPManager
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonPrimitive
+import java.io.File
+import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
+
+data class FolderIdParamSpec(
+    val name: String,
+    val isArray: Boolean
+)
+
+/**
+ * Pure-JVM helpers for normalizing the default Google Drive folder name,
+ * parsing `workspace-mcp` Drive search/create responses, and schema-aware
+ * `folder_id` parameter injection.
+ */
+object DriveFolderUtils {
+    const val DEFAULT_DRIVE_FOLDER = AppConfig.DEFAULT_DRIVE_FOLDER
+    const val DRIVE_FOLDER_MIME_TYPE = "application/vnd.google-apps.folder"
+
+    val FOLDER_ID_PARAM_CANDIDATES = listOf(
+        "folder_id",
+        "folderId",
+        "parent_folder_id",
+        "parentFolderId",
+        "parent_id",
+        "parentId",
+        "parents"
+    )
+
+    private val SEARCH_TOOL_CANDIDATES = listOf(
+        "search_drive_files",
+        "list_drive_items"
+    )
+    private val CREATE_FOLDER_TOOL_CANDIDATES = listOf(
+        "create_drive_folder",
+        "create_folder"
+    )
+
+    private val PLAIN_TEXT_ID_REGEX = Regex(
+        """(?:file\s*id|folder\s*id|\bid\b)\s*(?:[:=]|\s+)\s*["']?([A-Za-z0-9_-]{10,})["']?""",
+        RegexOption.IGNORE_CASE
+    )
+    private val FOLDER_NOT_FOUND_PATTERNS = listOf(
+        Regex("""\bfile\s+not\s+found\b""", RegexOption.IGNORE_CASE),
+        Regex("""\bfolder\s+not\s+found\b""", RegexOption.IGNORE_CASE),
+        Regex("""\bparent.*not\s+found\b""", RegexOption.IGNORE_CASE),
+        Regex("""\b404\b"""),
+        Regex("""\bnotFound\b""", RegexOption.IGNORE_CASE)
+    )
+
+    fun normalizeDriveFolderName(raw: String?): String {
+        val cleaned = raw?.replace('\\', '/')?.trim()?.trim('/')?.trim().orEmpty()
+        return cleaned.ifEmpty { DEFAULT_DRIVE_FOLDER }
+    }
+
+    fun cacheKey(userEmail: String?, folderName: String): String {
+        val emailPart = userEmail?.trim()?.lowercase(Locale.US).orEmpty()
+        return "$emailPart|${normalizeDriveFolderName(folderName)}"
+    }
+
+    fun isCreateDocTool(name: String): Boolean =
+        name.equals("create_doc", ignoreCase = true) ||
+            name.endsWith("__create_doc", ignoreCase = true) ||
+            name.endsWith("_create_doc", ignoreCase = true) ||
+            name.equals("create_google_doc", ignoreCase = true) ||
+            name.endsWith("__create_google_doc", ignoreCase = true) ||
+            name.endsWith("_create_google_doc", ignoreCase = true)
+
+    fun buildDriveFolderSearchQuery(folderName: String): String {
+        val normalized = normalizeDriveFolderName(folderName)
+        val escaped = normalized.replace("\\", "\\\\").replace("'", "\\'")
+        return "name = '$escaped' and mimeType = '$DRIVE_FOLDER_MIME_TYPE' and trashed = false"
+    }
+
+    fun findFolderIdParameter(inputSchema: JsonObject?): FolderIdParamSpec? {
+        val props = inputSchema?.get("properties") as? JsonObject ?: return null
+        for (candidate in FOLDER_ID_PARAM_CANDIDATES) {
+            val el = props[candidate] as? JsonObject ?: continue
+            val typeStr = el["type"]?.jsonPrimitive?.contentOrNull?.lowercase(Locale.US)
+            val isArray = typeStr == "array" || (el["anyOf"] as? JsonArray)?.any {
+                (it as? JsonObject)?.get("type")?.jsonPrimitive?.contentOrNull?.equals("array", ignoreCase = true) == true
+            } == true
+            return FolderIdParamSpec(name = candidate, isArray = isArray)
+        }
+        return null
+    }
+
+    fun isRawFolderPathOrName(value: String, defaultFolderName: String): Boolean {
+        val trimmed = value.trim()
+        if (trimmed.isEmpty()) return true
+        if (trimmed.contains('/') || trimmed.contains('\\')) return true
+        val normalizedDefault = normalizeDriveFolderName(defaultFolderName)
+        return trimmed.equals(normalizedDefault, ignoreCase = true)
+    }
+
+    fun extractExistingExplicitFolderId(
+        parsed: JsonObject,
+        defaultFolderName: String
+    ): String? {
+        for (candidate in FOLDER_ID_PARAM_CANDIDATES) {
+            val el = parsed[candidate] ?: continue
+            val raw = when (el) {
+                is JsonPrimitive -> el.contentOrNull?.trim()
+                is JsonArray -> el.firstOrNull()?.let { (it as? JsonPrimitive)?.contentOrNull?.trim() }
+                else -> null
+            } ?: continue
+            if (!isRawFolderPathOrName(raw, defaultFolderName)) {
+                return raw
+            }
+        }
+        return null
+    }
+
+    /**
+     * Injects [resolvedFolderId] using the exact parameter name expected by [inputSchema]
+     * whenever no explicit real Drive folder ID is present (also replacing raw folder paths
+     * like `"/NovoBot"` or `"NovoBot"`).
+     *
+     * Returns `(updatedArgumentsJson, didInject)`.
+     */
+    fun injectFolderIdIntoArgs(
+        argumentsJSON: String,
+        inputSchema: JsonObject?,
+        resolvedFolderId: String,
+        defaultFolderName: String
+    ): Pair<String, Boolean> {
+        val paramSpec = findFolderIdParameter(inputSchema) ?: return argumentsJSON to false
+        val parsed = runCatching {
+            Json.parseToJsonElement(argumentsJSON) as? JsonObject
+        }.getOrNull() ?: return argumentsJSON to false
+
+        if (extractExistingExplicitFolderId(parsed, defaultFolderName) != null) {
+            return argumentsJSON to false
+        }
+
+        val updated = buildJsonObject {
+            for ((k, v) in parsed) {
+                if (k in FOLDER_ID_PARAM_CANDIDATES) {
+                    // Drop blank or raw path/name placeholders so only the real folder ID is sent.
+                    continue
+                }
+                put(k, v)
+            }
+            if (paramSpec.isArray) {
+                put(paramSpec.name, buildJsonArray { add(JsonPrimitive(resolvedFolderId)) })
+            } else {
+                put(paramSpec.name, JsonPrimitive(resolvedFolderId))
+            }
+        }
+        return updated.toString() to true
+    }
+
+    /**
+     * Extracts a non-trashed folder ID matching [expectedFolderName] from either JSON or
+     * `workspace-mcp` plain-text search/list outputs.
+     */
+    fun parseDriveFolderIdFromSearchOutput(
+        rawOutput: String,
+        expectedFolderName: String
+    ): String? {
+        val target = normalizeDriveFolderName(expectedFolderName)
+        val trimmed = rawOutput.trim()
+        if (trimmed.isEmpty()) return null
+
+        val parsed = runCatching { Json.parseToJsonElement(trimmed) }.getOrNull()
+        if (parsed != null) {
+            var exactMatch: String? = null
+            var caseInsensitiveMatch: String? = null
+
+            fun scan(el: JsonElement, depth: Int) {
+                if (depth > 4 || exactMatch != null) return
+                when (el) {
+                    is JsonObject -> {
+                        val name = el["name"]?.jsonPrimitive?.contentOrNull
+                            ?: el["title"]?.jsonPrimitive?.contentOrNull
+                        val id = el["id"]?.jsonPrimitive?.contentOrNull
+                            ?: el["file_id"]?.jsonPrimitive?.contentOrNull
+                            ?: el["fileId"]?.jsonPrimitive?.contentOrNull
+                        val mime = el["mimeType"]?.jsonPrimitive?.contentOrNull
+                            ?: el["mime_type"]?.jsonPrimitive?.contentOrNull
+                        val trashed = el["trashed"]?.jsonPrimitive?.contentOrNull
+                            ?.equals("true", ignoreCase = true) == true
+                        val isFolderMime = mime == null || mime.equals(DRIVE_FOLDER_MIME_TYPE, ignoreCase = true)
+                        if (!trashed && isFolderMime && !name.isNullOrBlank() && !id.isNullOrBlank()) {
+                            if (name.trim() == target) {
+                                exactMatch = id.trim()
+                                return
+                            } else if (caseInsensitiveMatch == null && name.trim().equals(target, ignoreCase = true)) {
+                                caseInsensitiveMatch = id.trim()
+                            }
+                        }
+                        for ((_, v) in el) {
+                            scan(v, depth + 1)
+                        }
+                    }
+                    is JsonArray -> el.forEach { scan(it, depth + 1) }
+                    else -> Unit
+                }
+            }
+
+            scan(parsed, 0)
+            return exactMatch ?: caseInsensitiveMatch
+        }
+
+        // Plain-text output (common from workspace-mcp `search_drive_files` / `list_drive_items`)
+        for (line in trimmed.lineSequence()) {
+            val lowLine = line.lowercase(Locale.US)
+            if (!lowLine.contains(target.lowercase(Locale.US))) continue
+            if (lowLine.contains("trashed=true") || lowLine.contains("trashed: true") || lowLine.contains("(trashed)")) {
+                continue
+            }
+            // Skip lines that explicitly declare a non-folder MIME type
+            val explicitMime = Regex("""(?:mime\s*type|type)\s*[:=]\s*["']?([a-z0-9.+-]+/[a-z0-9.+-]+)""", RegexOption.IGNORE_CASE)
+                .find(line)?.groupValues?.getOrNull(1)
+            if (explicitMime != null && !explicitMime.equals(DRIVE_FOLDER_MIME_TYPE, ignoreCase = true)) {
+                continue
+            }
+            val match = PLAIN_TEXT_ID_REGEX.find(line)?.groupValues?.getOrNull(1)
+            if (!match.isNullOrBlank()) {
+                return match
+            }
+        }
+        return null
+    }
+
+    fun parseDriveFolderIdFromCreateOutput(rawOutput: String): String? {
+        val trimmed = rawOutput.trim()
+        if (trimmed.isEmpty()) return null
+        val parsed = runCatching { Json.parseToJsonElement(trimmed) }.getOrNull()
+        if (parsed != null) {
+            var found: String? = null
+            fun scan(el: JsonElement, depth: Int) {
+                if (depth > 4 || found != null) return
+                when (el) {
+                    is JsonObject -> {
+                        val id = el["id"]?.jsonPrimitive?.contentOrNull
+                            ?: el["folder_id"]?.jsonPrimitive?.contentOrNull
+                            ?: el["file_id"]?.jsonPrimitive?.contentOrNull
+                            ?: el["fileId"]?.jsonPrimitive?.contentOrNull
+                        if (!id.isNullOrBlank()) {
+                            found = id.trim()
+                            return
+                        }
+                        el.values.forEach { scan(it, depth + 1) }
+                    }
+                    is JsonArray -> el.forEach { scan(it, depth + 1) }
+                    else -> Unit
+                }
+            }
+            scan(parsed, 0)
+            if (found != null) return found
+        }
+        return PLAIN_TEXT_ID_REGEX.find(trimmed)?.groupValues?.getOrNull(1)
+    }
+
+    fun buildSearchToolArgs(
+        inputSchema: JsonObject?,
+        folderName: String,
+        userEmail: String?
+    ): String {
+        val props = inputSchema?.get("properties") as? JsonObject
+        val query = buildDriveFolderSearchQuery(folderName)
+        return buildJsonObject {
+            userEmail?.trim()?.takeIf { it.isNotEmpty() }?.let { email ->
+                if (props == null || props.containsKey("user_google_email")) {
+                    put("user_google_email", JsonPrimitive(email))
+                }
+            }
+            when {
+                props == null || props.containsKey("query") -> put("query", JsonPrimitive(query))
+                props.containsKey("q") -> put("q", JsonPrimitive(query))
+            }
+            if (props != null && props.containsKey("page_size")) {
+                put("page_size", JsonPrimitive(10))
+            } else if (props != null && props.containsKey("pageSize")) {
+                put("pageSize", JsonPrimitive(10))
+            }
+            if (props != null && props.containsKey("folder_id") && !props.containsKey("query") && !props.containsKey("q")) {
+                put("folder_id", JsonPrimitive("root"))
+            }
+        }.toString()
+    }
+
+    fun buildCreateFolderToolArgs(
+        inputSchema: JsonObject?,
+        folderName: String,
+        userEmail: String?,
+        isCreateDriveFileFallback: Boolean
+    ): String {
+        val props = inputSchema?.get("properties") as? JsonObject
+        val normalized = normalizeDriveFolderName(folderName)
+        return buildJsonObject {
+            userEmail?.trim()?.takeIf { it.isNotEmpty() }?.let { email ->
+                if (props == null || props.containsKey("user_google_email")) {
+                    put("user_google_email", JsonPrimitive(email))
+                }
+            }
+            when {
+                props?.containsKey("folder_name") == true -> put("folder_name", JsonPrimitive(normalized))
+                props?.containsKey("file_name") == true -> put("file_name", JsonPrimitive(normalized))
+                props?.containsKey("name") == true -> put("name", JsonPrimitive(normalized))
+                isCreateDriveFileFallback -> put("file_name", JsonPrimitive(normalized))
+                else -> put("folder_name", JsonPrimitive(normalized))
+            }
+            if (isCreateDriveFileFallback) {
+                when {
+                    props?.containsKey("mime_type") == true -> put("mime_type", JsonPrimitive(DRIVE_FOLDER_MIME_TYPE))
+                    props?.containsKey("content_mime_type") == true -> put("content_mime_type", JsonPrimitive(DRIVE_FOLDER_MIME_TYPE))
+                    else -> put("mime_type", JsonPrimitive(DRIVE_FOLDER_MIME_TYPE))
+                }
+            }
+            if (props?.containsKey("parent_folder_id") == true) {
+                put("parent_folder_id", JsonPrimitive("root"))
+            } else if (props?.containsKey("folder_id") == true) {
+                put("folder_id", JsonPrimitive("root"))
+            } else if (props?.containsKey("parent_id") == true) {
+                put("parent_id", JsonPrimitive("root"))
+            }
+        }.toString()
+    }
+
+    fun looksLikeFolderNotFoundError(output: String): Boolean =
+        FOLDER_NOT_FOUND_PATTERNS.any { it.containsMatchIn(output) }
+
+    fun searchToolCandidates(): List<String> = SEARCH_TOOL_CANDIDATES
+    fun createFolderToolCandidates(): List<String> = CREATE_FOLDER_TOOL_CANDIDATES
+}
+
+/**
+ * Lightweight persistent cache mapping `(userEmail, folderName)` -> resolved Drive `folder_id`
+ * so repeat uploads avoid extra Drive search round-trips.
+ */
+class DriveFolderCache(private val cacheFile: File? = null) {
+    private val json = Json { prettyPrint = true; ignoreUnknownKeys = true }
+    private val map = ConcurrentHashMap<String, String>()
+    private val lock = Any()
+    @Volatile
+    private var loaded = false
+
+    private fun ensureLoaded() {
+        if (loaded) return
+        synchronized(lock) {
+            if (loaded) return
+            val file = cacheFile
+            if (file != null && file.exists()) {
+                runCatching {
+                    val decoded = json.decodeFromString<Map<String, String>>(file.readText(Charsets.UTF_8))
+                    map.putAll(decoded)
+                }
+            }
+            loaded = true
+        }
+    }
+
+    private fun persistLocked() {
+        val file = cacheFile ?: return
+        runCatching {
+            file.parentFile?.mkdirs()
+            val encoded = json.encodeToString(map.toMap())
+            val tmp = File(file.parentFile, "${file.name}.tmp")
+            tmp.writeText(encoded, Charsets.UTF_8)
+            if (!tmp.renameTo(file)) {
+                file.writeText(encoded, Charsets.UTF_8)
+                tmp.delete()
+            }
+        }
+    }
+
+    fun get(userEmail: String?, folderName: String): String? {
+        ensureLoaded()
+        return map[DriveFolderUtils.cacheKey(userEmail, folderName)]?.takeIf { it.isNotBlank() }
+    }
+
+    fun put(userEmail: String?, folderName: String, folderId: String) {
+        val cleanedId = folderId.trim()
+        if (cleanedId.isEmpty()) return
+        ensureLoaded()
+        synchronized(lock) {
+            map[DriveFolderUtils.cacheKey(userEmail, folderName)] = cleanedId
+            persistLocked()
+        }
+    }
+
+    fun invalidate(userEmail: String?, folderName: String) {
+        ensureLoaded()
+        synchronized(lock) {
+            if (map.remove(DriveFolderUtils.cacheKey(userEmail, folderName)) != null) {
+                persistLocked()
+            }
+        }
+    }
+}
+
+/**
+ * Ensures the configured default Google Drive folder (default `"NovoBot"`) exists at Drive root
+ * using `workspace-mcp` tools and caches its resolved `folder_id` locally.
+ */
+class DriveFolderResolver(
+    val cache: DriveFolderCache = DriveFolderCache(null)
+) {
+    private val mutex = Mutex()
+
+    suspend fun ensureDriveFolderId(
+        folderName: String,
+        userEmail: String?,
+        mcpManager: MCPManager,
+        mcpConfigs: List<MCPServerConfig>,
+        activeMcpServerIDs: Set<String>
+    ): Result<String> {
+        val normalized = DriveFolderUtils.normalizeDriveFolderName(folderName)
+        cache.get(userEmail, normalized)?.let { return Result.success(it) }
+
+        return mutex.withLock {
+            // Re-check inside lock to avoid duplicate searches/creations from concurrent calls.
+            cache.get(userEmail, normalized)?.let { return@withLock Result.success(it) }
+
+            // 1. Search existing non-trashed folder named `normalized`.
+            var searchTool = null as com.novogence.novobot.data.models.MCPToolDefinition?
+            for (candidate in DriveFolderUtils.searchToolCandidates()) {
+                val found = mcpManager.findEnabledToolByName(mcpConfigs, activeMcpServerIDs, candidate)
+                if (found != null) {
+                    searchTool = found
+                    break
+                }
+            }
+            if (searchTool != null) {
+                val searchArgs = DriveFolderUtils.buildSearchToolArgs(
+                    inputSchema = searchTool.inputSchema as? JsonObject,
+                    folderName = normalized,
+                    userEmail = userEmail
+                )
+                val searchRes = mcpManager.executeTool(searchTool.qualifiedName, searchArgs)
+                if (!searchRes.isError) {
+                    val existingId = DriveFolderUtils.parseDriveFolderIdFromSearchOutput(searchRes.output, normalized)
+                    if (!existingId.isNullOrBlank()) {
+                        cache.put(userEmail, normalized, existingId)
+                        return@withLock Result.success(existingId)
+                    }
+                }
+            }
+
+            // 2. Folder missing -> create at Drive root.
+            var createTool = null as com.novogence.novobot.data.models.MCPToolDefinition?
+            var isCreateDriveFileFallback = false
+            for (candidate in DriveFolderUtils.createFolderToolCandidates()) {
+                val found = mcpManager.findEnabledToolByName(mcpConfigs, activeMcpServerIDs, candidate)
+                if (found != null) {
+                    createTool = found
+                    break
+                }
+            }
+            if (createTool == null) {
+                createTool = mcpManager.findEnabledToolByName(mcpConfigs, activeMcpServerIDs, "create_drive_file")
+                isCreateDriveFileFallback = createTool != null
+            }
+            if (createTool == null) {
+                return@withLock Result.failure(
+                    IllegalStateException(
+                        "Cannot ensure default Drive folder '$normalized': no enabled workspace-mcp folder create/search tool is connected."
+                    )
+                )
+            }
+
+            val createArgs = DriveFolderUtils.buildCreateFolderToolArgs(
+                inputSchema = createTool.inputSchema as? JsonObject,
+                folderName = normalized,
+                userEmail = userEmail,
+                isCreateDriveFileFallback = isCreateDriveFileFallback
+            )
+            val createRes = mcpManager.executeTool(createTool.qualifiedName, createArgs)
+            val (failed, checkedOutput) = LocalFileUtils.evaluateCreateDriveFileResponse(createRes.output, createRes.isError)
+            if (failed) {
+                return@withLock Result.failure(
+                    IllegalStateException("Failed to create default Drive folder '$normalized': $checkedOutput")
+                )
+            }
+
+            val createdId = DriveFolderUtils.parseDriveFolderIdFromCreateOutput(createRes.output)
+            if (createdId.isNullOrBlank()) {
+                return@withLock Result.failure(
+                    IllegalStateException("Created Drive folder '$normalized' but could not parse its folder ID from workspace-mcp response.")
+                )
+            }
+            cache.put(userEmail, normalized, createdId)
+            Result.success(createdId)
+        }
+    }
+
+    fun invalidate(userEmail: String?, folderName: String) {
+        cache.invalidate(userEmail, folderName)
+    }
+}
