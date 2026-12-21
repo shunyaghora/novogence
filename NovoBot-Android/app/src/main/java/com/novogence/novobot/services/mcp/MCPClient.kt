@@ -16,7 +16,10 @@ import java.util.concurrent.atomic.AtomicLong
 
 data class MCPToolCallResult(
     val output: String,
-    val isError: Boolean
+    val isError: Boolean,
+    val base64Data: String? = null,
+    val base64MimeType: String? = null,
+    val structuredJson: String? = null
 )
 
 class MCPClient(val config: MCPServerConfig) {
@@ -81,6 +84,8 @@ class MCPClient(val config: MCPServerConfig) {
         val isError = obj?.get("isError")?.jsonPrimitive?.booleanOrNull ?: false
 
         val parts = mutableListOf<String>()
+        var extractedBase64: String? = null
+        var extractedBase64Mime: String? = null
         val contentArray = obj?.get("content") as? JsonArray
         if (contentArray != null) {
             for (el in contentArray) {
@@ -89,22 +94,34 @@ class MCPClient(val config: MCPServerConfig) {
                     parts.add(el.toString())
                     continue
                 }
-                val type = block["type"]?.jsonPrimitive?.contentOrNull ?: "text"
+                val type = (block["type"] as? JsonPrimitive)?.contentOrNull ?: "text"
                 when (type) {
-                    "text" -> block["text"]?.jsonPrimitive?.contentOrNull?.let(parts::add)
+                    "text" -> (block["text"] as? JsonPrimitive)?.contentOrNull?.let(parts::add)
                     "resource" -> {
                         val res = block["resource"] as? JsonObject
-                        val text = res?.get("text")?.jsonPrimitive?.contentOrNull
-                        val uri = res?.get("uri")?.jsonPrimitive?.contentOrNull
+                        val text = (res?.get("text") as? JsonPrimitive)?.contentOrNull
+                        val uri = (res?.get("uri") as? JsonPrimitive)?.contentOrNull
+                        val blob = (res?.get("blob") as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+                        val mime = (res?.get("mimeType") as? JsonPrimitive)?.contentOrNull
+                        if (blob != null && extractedBase64 == null) {
+                            extractedBase64 = blob
+                            extractedBase64Mime = mime
+                        }
                         when {
                             text != null -> parts.add(text)
                             uri != null -> parts.add("[Resource: $uri]")
+                            blob != null -> parts.add("[Binary resource (${mime ?: "application/octet-stream"})]")
                             else -> parts.add(block.toString())
                         }
                     }
 
                     "image" -> {
-                        val mime = block["mimeType"]?.jsonPrimitive?.contentOrNull ?: "image"
+                        val mime = (block["mimeType"] as? JsonPrimitive)?.contentOrNull ?: "image"
+                        val data = (block["data"] as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+                        if (data != null && extractedBase64 == null) {
+                            extractedBase64 = data
+                            extractedBase64Mime = mime
+                        }
                         parts.add("[Image returned ($mime)]")
                     }
 
@@ -115,10 +132,14 @@ class MCPClient(val config: MCPServerConfig) {
             parts.add(result.toString())
         }
 
+        val structured = (obj?.get("structuredContent") as? JsonObject)?.toString()
         val output = parts.joinToString("\n").trim()
         return MCPToolCallResult(
-            output = output.ifEmpty { "(Tool returned empty output)" },
-            isError = isError
+            output = output.ifEmpty { structured ?: "(Tool returned empty output)" },
+            isError = isError,
+            base64Data = extractedBase64,
+            base64MimeType = extractedBase64Mime,
+            structuredJson = structured
         )
     }
 

@@ -1490,35 +1490,48 @@ class LocalFileService(
         if (candidates.isEmpty()) {
             return null to "Download URL '$rawDownloadUrl' is not on the configured workspace-mcp host (${serverConfig?.url ?: "unknown"})."
         }
-        val client = HttpClientFactory.create(timeoutSeconds = 60.0, allowSelfSignedTLS = true)
-        var lastErr: String? = null
+        val errors = mutableListOf<String>()
         for (url in candidates) {
+            val sameOrigin = serverConfig != null && DriveDownloadUtils.isSameOrigin(url, serverConfig.url)
+            val client = if (sameOrigin) {
+                HttpClientFactory.create(
+                    timeoutSeconds = 60.0,
+                    allowSelfSignedTLS = true,
+                    connectTimeoutSeconds = 12.0
+                )
+            } else {
+                HttpClientFactory.create(
+                    timeoutSeconds = 15.0,
+                    allowSelfSignedTLS = true,
+                    connectTimeoutSeconds = 5.0
+                )
+            }
             try {
                 val reqBuilder = Request.Builder().url(url).get()
-                if (serverConfig != null && DriveDownloadUtils.isSameOrigin(url, serverConfig.url)) {
-                    for (h in serverConfig.headers) {
+                if (sameOrigin) {
+                    for (h in serverConfig!!.headers) {
                         val k = h.key.trim()
                         if (k.isNotEmpty()) reqBuilder.header(k, h.value)
                     }
                 }
                 client.newCall(reqBuilder.build()).execute().use { response ->
                     if (!response.isSuccessful) {
-                        lastErr = "HTTP ${response.code} from $url"
+                        errors.add("HTTP ${response.code} from $url")
                         return@use
                     }
                     val contentType = response.header("Content-Type")?.substringBefore(';')?.trim()
                     val bodyStream = response.body?.byteStream()
                     if (bodyStream == null) {
-                        lastErr = "Empty response body from $url"
+                        errors.add("Empty response body from $url")
                         return@use
                     }
                     var bytes = readBounded(bodyStream, LocalFileUtils.MAX_READ_BYTES)
                     if (bytes.isEmpty()) {
-                        lastErr = "Downloaded 0 bytes from $url"
+                        errors.add("Downloaded 0 bytes from $url")
                         return@use
                     }
                     if (DriveDownloadUtils.isHtmlErrorOrLoginPage(contentType, bytes)) {
-                        lastErr = "Endpoint $url returned an HTML login/error page instead of file bytes"
+                        errors.add("Endpoint $url returned an HTML login/error page instead of file bytes")
                         return@use
                     }
                     val cdName = DriveDownloadUtils.parseFilenameFromContentDisposition(
@@ -1546,7 +1559,7 @@ class LocalFileService(
                         filename = probeName
                     )
                     if (validationErr != null) {
-                        lastErr = "$validationErr ($url)"
+                        errors.add("$validationErr ($url)")
                         return@use
                     }
                     return FetchedHttpBinary(
@@ -1556,10 +1569,39 @@ class LocalFileService(
                     ) to null
                 }
             } catch (e: Exception) {
-                lastErr = "${e.localizedMessage ?: e.message} ($url)"
+                errors.add("${e.localizedMessage ?: e.message} ($url)")
             }
         }
-        return null to lastErr
+        return null to errors.distinct().joinToString("; ")
+    }
+
+    private fun tryDecodeValidInlineBase64(
+        res: com.novogence.novobot.services.mcp.MCPToolCallResult,
+        toolName: String,
+        expectedMimeType: String?,
+        filename: String,
+        diagnosticNotes: MutableList<String>
+    ): Pair<ByteArray, String?>? {
+        val rawB64 = res.base64Data
+            ?: res.structuredJson?.let { DriveDownloadUtils.extractInlineBase64FromOutput(it) }
+            ?: DriveDownloadUtils.extractInlineBase64FromOutput(res.output)
+            ?: return null
+        val bytes = runCatching { LocalFileUtils.decodeBase64Payload(rawB64) }.getOrNull()
+        if (bytes == null || bytes.isEmpty()) {
+            diagnosticNotes.add("$toolName returned empty/unparseable base64 payload")
+            return null
+        }
+        val effectiveMime = res.base64MimeType ?: expectedMimeType
+        val bErr = DriveDownloadUtils.validateDownloadedBinaryBytes(
+            bytes = bytes,
+            expectedMimeType = effectiveMime,
+            filename = filename
+        )
+        if (bErr != null) {
+            diagnosticNotes.add("$toolName base64 invalid: $bErr")
+            return null
+        }
+        return bytes to res.base64MimeType
     }
 
     /**
@@ -1752,39 +1794,38 @@ class LocalFileService(
             if (matchedName == null && metaName != null) matchedName = metaName
             if (resolvedMime == null && metaMime != null) resolvedMime = metaMime
 
-            val inlineB64 = DriveDownloadUtils.extractInlineBase64FromOutput(bRes.output)
-            if (inlineB64 != null) {
-                runCatching { LocalFileUtils.decodeBase64Payload(inlineB64) }.getOrNull()?.let { bytes ->
-                    val bErr = DriveDownloadUtils.validateDownloadedBinaryBytes(
-                        bytes = bytes,
-                        expectedMimeType = resolvedMime,
-                        filename = explicitLocalName ?: matchedName ?: fileId
-                    )
-                    if (bytes.isNotEmpty() && bErr == null) {
-                        downloadedBytes = bytes
-                        sourceLabel = "mcp_base64"
-                    } else if (bErr != null) {
-                        diagnosticNotes.add("${bTool.name} base64 invalid: $bErr")
-                    }
-                }
+            val b64Decoded = tryDecodeValidInlineBase64(
+                res = bRes,
+                toolName = bTool.name,
+                expectedMimeType = resolvedMime,
+                filename = explicitLocalName ?: matchedName ?: fileId,
+                diagnosticNotes = diagnosticNotes
+            )
+            if (b64Decoded != null) {
+                downloadedBytes = b64Decoded.first
+                if (!b64Decoded.second.isNullOrBlank()) resolvedMime = b64Decoded.second
+                sourceLabel = "mcp_base64"
             }
             if (downloadedBytes == null) {
-                val rawUrl = DriveDownloadUtils.extractDownloadUrl(bRes.output)
-                if (rawUrl != null) {
+                val rawUrls = DriveDownloadUtils.extractDownloadUrls(bRes.structuredJson ?: bRes.output)
+                if (rawUrls.isNotEmpty()) {
                     val toolServerConfig = mcpConfigs.firstOrNull { it.id == bTool.serverID } ?: serverConfig
-                    val (fetched, fetchErr) = fetchBinaryFromMcpOrigin(
-                        rawDownloadUrl = rawUrl,
-                        serverConfig = toolServerConfig,
-                        expectedMimeType = resolvedMime,
-                        expectedFilenameHint = explicitLocalName ?: matchedName
-                    )
-                    if (fetched != null) {
-                        downloadedBytes = fetched.bytes
-                        contentDispName = fetched.contentDispositionFilename
-                        if (!fetched.mimeType.isNullOrBlank()) resolvedMime = fetched.mimeType
-                        sourceLabel = "mcp_http_download"
-                    } else if (fetchErr != null) {
-                        diagnosticNotes.add("HTTP fetch (${bTool.name}): $fetchErr")
+                    for (rawUrl in rawUrls) {
+                        val (fetched, fetchErr) = fetchBinaryFromMcpOrigin(
+                            rawDownloadUrl = rawUrl,
+                            serverConfig = toolServerConfig,
+                            expectedMimeType = resolvedMime,
+                            expectedFilenameHint = explicitLocalName ?: matchedName
+                        )
+                        if (fetched != null) {
+                            downloadedBytes = fetched.bytes
+                            contentDispName = fetched.contentDispositionFilename
+                            if (!fetched.mimeType.isNullOrBlank()) resolvedMime = fetched.mimeType
+                            sourceLabel = "mcp_http_download"
+                            break
+                        } else if (fetchErr != null) {
+                            diagnosticNotes.add("HTTP fetch (${bTool.name}): $fetchErr")
+                        }
                     }
                 } else {
                     diagnosticNotes.add("${bTool.name} did not return a downloadable HTTP URL or base64 payload")
@@ -1829,23 +1870,18 @@ class LocalFileService(
                 if (matchedName == null && cMetaName != null) matchedName = cMetaName
                 if (resolvedMime == null && cMetaMime != null) resolvedMime = cMetaMime
 
-                val inlineB64 = DriveDownloadUtils.extractInlineBase64FromOutput(cRes.output)
-                if (inlineB64 != null) {
-                    val decoded = runCatching { LocalFileUtils.decodeBase64Payload(inlineB64) }.getOrNull()
-                    if (decoded != null && decoded.isNotEmpty()) {
-                        val bErr = DriveDownloadUtils.validateDownloadedBinaryBytes(
-                            bytes = decoded,
-                            expectedMimeType = resolvedMime,
-                            filename = explicitLocalName ?: matchedName ?: fileId
-                        )
-                        if (bErr == null) {
-                            downloadedBytes = decoded
-                            sourceLabel = "mcp_content_base64"
-                            break
-                        } else {
-                            diagnosticNotes.add("${cTool.name} base64 invalid: $bErr")
-                        }
-                    }
+                val cB64Decoded = tryDecodeValidInlineBase64(
+                    res = cRes,
+                    toolName = cTool.name,
+                    expectedMimeType = resolvedMime,
+                    filename = explicitLocalName ?: matchedName ?: fileId,
+                    diagnosticNotes = diagnosticNotes
+                )
+                if (cB64Decoded != null) {
+                    downloadedBytes = cB64Decoded.first
+                    if (!cB64Decoded.second.isNullOrBlank()) resolvedMime = cB64Decoded.second
+                    sourceLabel = "mcp_content_base64"
+                    break
                 }
                 val body = DriveDownloadUtils.extractDriveContentBody(cRes.output).trim()
                 if (body.isNotEmpty()) {

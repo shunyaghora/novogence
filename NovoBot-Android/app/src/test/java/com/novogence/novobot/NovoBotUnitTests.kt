@@ -1429,5 +1429,46 @@ class NovoBotUnitTests {
         assertTrue(dlUtils.isLosslessPlainTextTarget("notes.md", "text/markdown", null))
         assertTrue(dlUtils.isLosslessPlainTextTarget("Doc", "application/vnd.google-apps.document", "text"))
         assertEquals(false, dlUtils.isLosslessPlainTextTarget("Annual Report.pdf", "application/pdf", null))
+
+        // Pydantic anyOf/union boolean detection for return_base64
+        val anyOfSchema = kotlinx.serialization.json.Json.parseToJsonElement(
+            """{"type":"object","properties":{"return_base64":{"anyOf":[{"type":"boolean"},{"type":"null"}]}}}"""
+        ).jsonObject
+        val builtArgs = kotlinx.serialization.json.buildJsonObject {
+            dlUtils.applyBase64ParamIfSupported(anyOfSchema, this)
+        }
+        assertEquals(true, kotlinx.serialization.json.JsonPrimitive::class.java.let { builtArgs["return_base64"]?.jsonPrimitive?.content == "true" })
+
+        // Nested JSON, data URI, and plain-text labeled base64 extraction
+        assertEquals(
+            "JVBERi0xLjcKAAA=",
+            dlUtils.extractInlineBase64FromOutput("""{"result":{"file":{"base64_content":"JVBERi0xLjcKAAA="}}}""")
+        )
+        assertEquals(
+            "JVBERi0xLjcKAAA=",
+            dlUtils.extractInlineBase64FromOutput("File ready.\nBase64 Content:\nJVBERi0xLjcKAAA=\nDone.")
+        )
+
+        // Prioritize /attachments over Google Drive view links & try reachable MCP origin before port fallback
+        assertEquals(
+            "http://localhost:8000/attachments/att99",
+            dlUtils.extractDownloadUrls(
+                "View: https://drive.google.com/file/d/abc123/view\nDownload: http://localhost:8000/attachments/att99"
+            ).first()
+        )
+        assertEquals(
+            "/attachments/att42",
+            dlUtils.extractDownloadUrl("Ready at /attachments/att42")
+        )
+        assertEquals(
+            listOf(
+                "https://mcp.novogence.com/attachments/att1",
+                "http://mcp.novogence.com:8000/attachments/att1"
+            ),
+            dlUtils.buildCandidateFetchUrls(
+                "http://mcp.novogence.com:8000/attachments/att1",
+                "https://mcp.novogence.com/mcp"
+            )
+        )
     }
 }

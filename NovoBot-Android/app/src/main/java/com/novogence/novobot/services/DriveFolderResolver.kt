@@ -525,7 +525,10 @@ object DriveDownloadUtils {
     private val DOWNLOAD_URL_NAMES = setOf("get_drive_file_download_url")
     private val LOOPBACK_HOSTS = setOf("localhost", "127.0.0.1", "0.0.0.0", "::1", "[::1]")
     private val URL_REGEX = Regex("""https?://[^\s"'<>)\]]+""", RegexOption.IGNORE_CASE)
-    private val RELATIVE_DOWNLOAD_PATH_REGEX = Regex("""(?:Download\s+URL|URL|Path)\s*[:=]\s*["']?(/[^\s"'<>)\]]+)""", RegexOption.IGNORE_CASE)
+    private val RELATIVE_DOWNLOAD_PATH_REGEX = Regex(
+        """(?:(?:Download\s+URL|Attachment\s+URL|URL|Path)\s*[:=]\s*["']?(/[^\s"'<>)\]]+)|["']?(/(?:download|attachments|files|export)/[^\s"'<>)\]]+)["']?)""",
+        RegexOption.IGNORE_CASE
+    )
     private val PLAIN_TEXT_FILE_ID_REGEX = Regex(
         """(?:file\s*id|["']?(?:file_id|fileId|id)["']?)\s*(?:[:=]|\s+)\s*["']?([A-Za-z0-9_-]{10,})["']?""",
         RegexOption.IGNORE_CASE
@@ -534,7 +537,19 @@ object DriveDownloadUtils {
     private val META_FILE_HEADER_REGEX = Regex("""(?:^|\n)\s*(?:File|Document)\s*:\s*["']?([^"'\r\n(]+?)["']?\s*(?:\(|$)""", RegexOption.IGNORE_CASE)
     private val META_FILE_NAME_LINE_REGEX = Regex("""(?:^|\n)\s*File\s*Name\s*:\s*["']?([^"'\r\n]+?)["']?(?:\r?\n|$)""", RegexOption.IGNORE_CASE)
     private val LINE_TYPE_REGEX = Regex("""(?:MIME\s*Type|MimeType|Type)\s*[:=]\s*["']?([a-z0-9.+_-]+/[a-z0-9.+_-]+)""", RegexOption.IGNORE_CASE)
-    private val BASE64_JSON_KEYS = listOf("base64_content", "content_base64", "file_bytes_base64", "base64", "data_base64", "bytes_base64")
+    private val BASE64_JSON_KEYS = listOf(
+        "base64_content", "content_base64", "file_bytes_base64",
+        "base64", "data_base64", "bytes_base64", "inline_base64",
+        "file_base64", "encoded_content", "blob"
+    )
+    private val BASE64_DATA_URI_REGEX = Regex(
+        """data:[^;,\s]+;base64,([A-Za-z0-9+/=_\r\n-]{16,})""",
+        RegexOption.IGNORE_CASE
+    )
+    private val BASE64_LABELED_BLOCK_REGEX = Regex(
+        """(?:base64(?:[_\s]+(?:content|data|payload))?|content_base64|file_bytes_base64|encoded_content)\s*[:=][ \t]*(?:\r?\n(?:[ \t]*```[a-zA-Z0-9_-]*[ \t]*\r?\n)?)?((?:[ \t]*[A-Za-z0-9+/=_-]{4,}[ \t]*(?:\r?\n|$))+)""",
+        RegexOption.IGNORE_CASE
+    )
     private val BASE64_BOOL_PARAM_CANDIDATES = listOf("return_base64", "include_base64", "as_base64", "base64", "raw_bytes", "raw")
     private val PLAIN_TEXT_MIME_TYPES = setOf(
         "text/plain", "text/markdown", "text/csv", "text/tab-separated-values",
@@ -665,40 +680,114 @@ object DriveDownloadUtils {
         return null
     }
 
-    fun extractDownloadUrl(rawOutput: String): String? {
+    private fun downloadUrlPriority(url: String): Int {
+        val low = url.lowercase(Locale.US)
+        if (low.contains("/attachments") || low.contains("/download")) return 0
+        if (low.contains("/export") || low.contains("/uc?")) return 1
+        if (low.contains("drive.google.com/file/") || low.contains("docs.google.com/document/d/") && low.contains("/edit")) return 3
+        return 2
+    }
+
+    /**
+     * Extracts candidate HTTP(S) or server-relative download URLs from a tool output in priority
+     * order (direct `/attachments` and `/download` endpoints first, generic URLs next, excluding docs).
+     */
+    fun extractDownloadUrls(rawOutput: String): List<String> {
+        val prioritized = LinkedHashSet<String>()
         val parsed = runCatching { Json.parseToJsonElement(rawOutput.trim()) }.getOrNull()
         if (parsed is JsonObject) {
-            for (k in listOf("download_url", "downloadUrl", "url", "href")) {
-                val cand = parsed[k]?.jsonPrimitive?.contentOrNull?.trim()
+            for (k in listOf("download_url", "downloadUrl", "attachment_url", "attachmentUrl", "url", "href")) {
+                val cand = (parsed[k] as? JsonPrimitive)?.contentOrNull?.trim()
                 if (!cand.isNullOrBlank() &&
                     (cand.startsWith("http://", true) || cand.startsWith("https://", true) || cand.startsWith("/"))
                 ) {
-                    return cand
+                    prioritized.add(cand)
                 }
             }
         }
-        val candidates = URL_REGEX.findAll(rawOutput)
+        val textUrls = URL_REGEX.findAll(rawOutput)
             .map { it.value.trimEnd('.', ',', ';', ')', '"', '\'', '*', '`') }
             .filter { url ->
                 val low = url.lowercase(Locale.US)
                 !low.startsWith("https://developers.") && !low.startsWith("https://support.google.com")
             }
-            .toList()
-        return candidates.firstOrNull { it.contains("/download", ignoreCase = true) }
-            ?: candidates.firstOrNull()
-            ?: RELATIVE_DOWNLOAD_PATH_REGEX.find(rawOutput)?.groupValues?.getOrNull(1)
+            .sortedBy { downloadUrlPriority(it) }
+        textUrls.forEach { prioritized.add(it) }
+        RELATIVE_DOWNLOAD_PATH_REGEX.findAll(rawOutput).forEach { m ->
+            val rel = (m.groupValues.getOrNull(1)?.takeIf { it.isNotBlank() }
+                ?: m.groupValues.getOrNull(2)?.takeIf { it.isNotBlank() })
                 ?.trimEnd('.', ',', ';', ')', '"', '\'', '*', '`')
+            if (!rel.isNullOrBlank()) prioritized.add(rel)
+        }
+        return prioritized.toList()
     }
 
+    fun extractDownloadUrl(rawOutput: String): String? = extractDownloadUrls(rawOutput).firstOrNull()
+
     fun extractInlineBase64FromOutput(rawOutput: String): String? {
-        val parsed = runCatching { Json.parseToJsonElement(rawOutput.trim()) }.getOrNull()
-        if (parsed is JsonObject) {
-            for (k in BASE64_JSON_KEYS) {
-                val v = parsed[k]?.jsonPrimitive?.contentOrNull?.trim()
-                if (!v.isNullOrBlank()) return v
+        val trimmed = rawOutput.trim()
+        if (trimmed.isEmpty()) return null
+
+        val parsed = runCatching { Json.parseToJsonElement(trimmed) }.getOrNull()
+        if (parsed != null) {
+            fun scanJson(el: JsonElement, depth: Int): String? {
+                if (depth > 5) return null
+                when (el) {
+                    is JsonObject -> {
+                        for (k in BASE64_JSON_KEYS) {
+                            val v = (el[k] as? JsonPrimitive)?.contentOrNull?.trim()
+                            if (!v.isNullOrBlank()) return v
+                        }
+                        val enc = (el["encoding"] as? JsonPrimitive)?.contentOrNull
+                            ?.lowercase(Locale.US)
+                        val isB64Hint = enc == "base64" ||
+                            (el["is_base64"] as? JsonPrimitive)?.contentOrNull?.equals("true", true) == true
+                        if (isB64Hint) {
+                            for (k in listOf("data", "content", "body")) {
+                                val v = (el[k] as? JsonPrimitive)?.contentOrNull?.trim()
+                                if (!v.isNullOrBlank()) return v
+                            }
+                        }
+                        for (child in el.values) {
+                            scanJson(child, depth + 1)?.let { return it }
+                        }
+                    }
+                    is JsonArray -> {
+                        for (item in el) {
+                            scanJson(item, depth + 1)?.let { return it }
+                        }
+                    }
+                    else -> Unit
+                }
+                return null
             }
+            scanJson(parsed, 0)?.let { return it }
+        }
+
+        BASE64_DATA_URI_REGEX.find(trimmed)?.groupValues?.getOrNull(1)?.let { raw ->
+            val compact = raw.replace(Regex("""\s+"""), "")
+            if (compact.length >= 16) return compact
+        }
+        BASE64_LABELED_BLOCK_REGEX.find(trimmed)?.groupValues?.getOrNull(1)?.let { raw ->
+            val compact = raw.replace(Regex("""\s+"""), "")
+            if (compact.length >= 16) return compact
         }
         return null
+    }
+
+    private fun schemaDeclaresType(schemaObj: JsonObject?, expectedType: String): Boolean {
+        if (schemaObj == null) return false
+        val directType = schemaObj["type"]
+        when (directType) {
+            is JsonPrimitive -> if (directType.contentOrNull.equals(expectedType, ignoreCase = true)) return true
+            is JsonArray -> if (directType.any { (it as? JsonPrimitive)?.contentOrNull.equals(expectedType, ignoreCase = true) }) return true
+            else -> Unit
+        }
+        for (unionKey in listOf("anyOf", "oneOf")) {
+            val unionArr = schemaObj[unionKey] as? JsonArray ?: continue
+            if (unionArr.any { schemaDeclaresType(it as? JsonObject, expectedType) }) return true
+        }
+        return false
     }
 
     fun applyBase64ParamIfSupported(
@@ -708,8 +797,7 @@ object DriveDownloadUtils {
         val props = inputSchema?.get("properties") as? JsonObject ?: return
         for (candidate in BASE64_BOOL_PARAM_CANDIDATES) {
             val propObj = props[candidate] as? JsonObject ?: continue
-            val typeStr = propObj["type"]?.jsonPrimitive?.contentOrNull?.lowercase(Locale.US)
-            if (typeStr == "boolean") {
+            if (schemaDeclaresType(propObj, "boolean")) {
                 builder.put(candidate, JsonPrimitive(true))
                 return
             }
@@ -794,10 +882,8 @@ object DriveDownloadUtils {
         if (rawScheme != "http" && rawScheme != "https") return emptyList()
 
         val rawHost = rawUri.host ?: return emptyList()
-        if (rawHost.equals(mcpHost, ignoreCase = true) && rawHost !in LOOPBACK_HOSTS) {
-            return listOf(trimmedUrl)
-        }
-        if (!isInternalOrPrivateServerHost(rawHost)) {
+        val sameHost = rawHost.equals(mcpHost, ignoreCase = true) && rawHost !in LOOPBACK_HOSTS
+        if (!sameHost && !isInternalOrPrivateServerHost(rawHost)) {
             return emptyList()
         }
 
@@ -810,7 +896,9 @@ object DriveDownloadUtils {
             out.add("$mcpOrigin$mcpBasePrefix$pathAndQuery")
         }
         out.add("$mcpOrigin$pathAndQuery")
-        if (rawUri.port != -1 && rawUri.port != effectivePort(mcpUri)) {
+        if (sameHost) {
+            out.add(trimmedUrl)
+        } else if (rawUri.port != -1 && rawUri.port != effectivePort(mcpUri)) {
             out.add("$mcpScheme://$mcpHost:${rawUri.port}$pathAndQuery")
         }
         return out.toList()

@@ -18,10 +18,11 @@ object HttpClientFactory {
 
     fun create(
         timeoutSeconds: Double = 120.0,
-        allowSelfSignedTLS: Boolean = false
+        allowSelfSignedTLS: Boolean = false,
+        connectTimeoutSeconds: Double? = null
     ): OkHttpClient {
         val readSec = timeoutSeconds.toLong().coerceAtLeast(10L)
-        val connectSec = minOf(readSec, 30L)
+        val connectSec = connectTimeoutSeconds?.toLong()?.coerceAtLeast(2L) ?: minOf(readSec, 30L)
         val builder = baseClient.newBuilder()
             .connectTimeout(connectSec, TimeUnit.SECONDS)
             .readTimeout(readSec, TimeUnit.SECONDS)
