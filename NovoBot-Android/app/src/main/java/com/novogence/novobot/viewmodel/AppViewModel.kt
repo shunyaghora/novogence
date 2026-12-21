@@ -109,6 +109,7 @@ data class AppUiState(
     val availableSkills: List<SkillDefinition> = emptyList(),
     val activeSkillIDs: Set<String> = emptySet(),
     val savedAutomations: List<SavedAutomation> = emptyList(),
+    val sessionReasoningLevel: ReasoningLevel? = null,
     val isGenerating: Boolean = false,
     val returnToChatEventCount: Int = 0,
     val pendingApproval: PendingApprovalPrompt? = null,
@@ -148,6 +149,9 @@ data class AppUiState(
 
     val activeSkills: List<SkillDefinition>
         get() = availableSkills.filter { it.id in activeSkillIDs }
+
+    val effectiveReasoningLevel: ReasoningLevel
+        get() = sessionReasoningLevel ?: config.generation.reasoningLevel
 }
 
 class AppViewModel(application: Application) : AndroidViewModel(application) {
@@ -448,6 +452,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 pendingAttachments = emptyList(),
                 composerText = "",
                 errorBanner = null,
+                sessionReasoningLevel = null,
                 activeSkillIDs = it.config.defaultEnabledSkillIDs.intersect(validSkillIDs)
             )
         }
@@ -482,6 +487,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                         selectedProviderID = newPid,
                         selectedModelID = newMid,
                         pendingAttachments = emptyList(),
+                        sessionReasoningLevel = null,
                         errorBanner = null
                     )
                 }
@@ -628,6 +634,17 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     fun setReasoningLevel(level: ReasoningLevel) {
         updateConfig { it.copy(generation = it.generation.copy(reasoningLevel = level)) }
         showToast("Reasoning level: ${level.label}")
+    }
+
+    fun setSessionReasoningLevel(level: ReasoningLevel) {
+        val defaultLevel = _uiState.value.config.generation.reasoningLevel
+        val override = if (level == defaultLevel) null else level
+        _uiState.update { it.copy(sessionReasoningLevel = override) }
+        if (override == null) {
+            showToast("Session reasoning: ${defaultLevel.label} (default)")
+        } else {
+            showToast("Session reasoning: ${override.label} (temporary)")
+        }
     }
 
     // MARK: - Voice Exchange & Hands-Free Mode
@@ -877,7 +894,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             provider = provider,
             apiKey = state.apiKeys[provider.id],
             modelID = modelID,
-            generation = state.config.generation,
+            generation = state.config.generation.copy(reasoningLevel = state.effectiveReasoningLevel),
             phoneUseEnabled = state.phoneUseEnabled,
             phoneUseVisionScreenshots = state.config.phoneUseVisionScreenshots,
             webSearchEnabled = state.webSearchEnabled,
@@ -1650,7 +1667,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                         provider = provider,
                         apiKey = curState.apiKeys[provider.id],
                         modelID = modelID,
-                        generation = curState.config.generation,
+                        generation = curState.config.generation.copy(reasoningLevel = curState.effectiveReasoningLevel),
                         phoneUseEnabled = true,
                         phoneUseVisionScreenshots = curState.config.phoneUseVisionScreenshots,
                         webSearchEnabled = resolvedWebSearch,

@@ -1493,4 +1493,20 @@ class NovoBotUnitTests {
         assertEquals("Hindu.pdf", unquotedName)
         assertEquals("application/pdf", unquotedMime)
     }
+
+    @Test
+    fun appUiStateEffectiveReasoningLevelPrefersSessionOverrideWithoutMutatingDefault() {
+        val baseConfig = com.novogence.novobot.data.models.AppConfig(
+            generation = GenerationSettings(reasoningLevel = ReasoningLevel.LOW)
+        ).normalized()
+        val defaultState = com.novogence.novobot.viewmodel.AppUiState(config = baseConfig)
+        assertEquals(ReasoningLevel.LOW, defaultState.effectiveReasoningLevel)
+
+        val tempState = defaultState.copy(sessionReasoningLevel = ReasoningLevel.HIGH)
+        assertEquals(ReasoningLevel.HIGH, tempState.effectiveReasoningLevel)
+        assertEquals(ReasoningLevel.LOW, tempState.config.generation.reasoningLevel)
+
+        val resetState = tempState.copy(sessionReasoningLevel = null)
+        assertEquals(ReasoningLevel.LOW, resetState.effectiveReasoningLevel)
+    }
 }

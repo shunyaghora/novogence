@@ -408,10 +408,14 @@ fun ToolsQuickBottomSheet(
 
             HorizontalDivider()
 
-            // Reasoning Level Quick Control
+            // Reasoning Level Quick Control (Temporary for current session)
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text(
-                    text = "Reasoning Level",
+                    text = if (state.sessionReasoningLevel != null && state.sessionReasoningLevel != state.config.generation.reasoningLevel) {
+                        "Reasoning Level (Temporary · Default: ${state.config.generation.reasoningLevel.label})"
+                    } else {
+                        "Reasoning Level (Current Session)"
+                    },
                     style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold)
                 )
                 Row(
@@ -422,8 +426,8 @@ fun ToolsQuickBottomSheet(
                 ) {
                     ReasoningLevel.entries.forEach { level ->
                         FilterChip(
-                            selected = state.config.generation.reasoningLevel == level,
-                            onClick = { viewModel.setReasoningLevel(level) },
+                            selected = state.effectiveReasoningLevel == level,
+                            onClick = { viewModel.setSessionReasoningLevel(level) },
                             label = { Text(level.label) }
                         )
                     }

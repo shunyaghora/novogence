@@ -25,20 +25,27 @@ import androidx.compose.material.icons.filled.AttachFile
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.Cancel
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Extension
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.PhotoLibrary
+import androidx.compose.material.icons.filled.Psychology
 import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.Smartphone
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -51,6 +58,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.novogence.novobot.data.models.ChatAttachment
+import com.novogence.novobot.data.models.ReasoningLevel
 import com.novogence.novobot.viewmodel.AppUiState
 import com.novogence.novobot.viewmodel.AppViewModel
 import com.novogence.novobot.viewmodel.HandsFreePhase
@@ -360,6 +368,52 @@ fun ComposerBar(
                         activeColor = MaterialTheme.colorScheme.tertiary,
                         onClick = { viewModel.openSettings(SettingsTab.MCP) }
                     )
+
+                    // Temporary Session Reasoning Level Selector
+                    val effectiveReasoning = state.effectiveReasoningLevel
+                    val isSessionOverride = state.sessionReasoningLevel != null &&
+                        state.sessionReasoningLevel != state.config.generation.reasoningLevel
+                    var showReasoningMenu by remember { mutableStateOf(false) }
+                    Box {
+                        ComposerPill(
+                            icon = Icons.Default.Psychology,
+                            label = "Reasoning: ${effectiveReasoning.label}",
+                            active = isSessionOverride,
+                            activeColor = Color(0xFF7C3AED),
+                            onClick = { showReasoningMenu = true }
+                        )
+                        DropdownMenu(
+                            expanded = showReasoningMenu,
+                            onDismissRequest = { showReasoningMenu = false }
+                        ) {
+                            ReasoningLevel.entries.forEach { level ->
+                                val isSelected = effectiveReasoning == level
+                                val isDefault = state.config.generation.reasoningLevel == level
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            text = if (isDefault) "${level.label} (Default)" else level.label,
+                                            fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal
+                                        )
+                                    },
+                                    trailingIcon = if (isSelected) {
+                                        {
+                                            Icon(
+                                                imageVector = Icons.Default.Check,
+                                                contentDescription = "Selected",
+                                                modifier = Modifier.size(16.dp),
+                                                tint = MaterialTheme.colorScheme.primary
+                                            )
+                                        }
+                                    } else null,
+                                    onClick = {
+                                        showReasoningMenu = false
+                                        viewModel.setSessionReasoningLevel(level)
+                                    }
+                                )
+                            }
+                        }
+                    }
                 }
 
                 Spacer(modifier = Modifier.width(6.dp))
