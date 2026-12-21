@@ -17,6 +17,7 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonPrimitive
 import java.io.File
 import java.net.URI
+import java.net.URLDecoder
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 
@@ -529,8 +530,14 @@ object DriveDownloadUtils {
         RegexOption.IGNORE_CASE
     )
     private val LINE_NAME_REGEX = Regex("""Name:\s*([^(\n\r]+?)(?:\s*\(|$)""", RegexOption.IGNORE_CASE)
+    private val META_FILE_HEADER_REGEX = Regex("""(?:^|\n)\s*(?:File|Document)\s*:\s*["']?([^"'\r\n(]+?)["']?\s*(?:\(|$)""", RegexOption.IGNORE_CASE)
+    private val META_FILE_NAME_LINE_REGEX = Regex("""(?:^|\n)\s*File\s*Name\s*:\s*["']?([^"'\r\n]+?)["']?(?:\r?\n|$)""", RegexOption.IGNORE_CASE)
     private val LINE_TYPE_REGEX = Regex("""(?:MIME\s*Type|MimeType|Type)\s*[:=]\s*["']?([a-z0-9.+_-]+/[a-z0-9.+_-]+)""", RegexOption.IGNORE_CASE)
     private val BASE64_JSON_KEYS = listOf("base64_content", "content_base64", "file_bytes_base64", "base64", "data_base64", "bytes_base64")
+    private val BINARY_NON_PDF_EXTENSIONS = setOf(
+        "docx", "xlsx", "pptx", "zip", "png", "jpg", "jpeg", "gif", "webp", "bmp", "heic", "bin", "exe", "apk"
+    )
+    private val GENERIC_FILENAMES = setOf("download", "file", "attachment", "export", "document", "untitled", "blob")
 
     fun isRemoteDriveDownloadTool(name: String): Boolean {
         val low = name.lowercase(Locale.US)
@@ -756,6 +763,136 @@ object DriveDownloadUtils {
             effectivePort(a) == effectivePort(b)
     }
 
+    fun parseDriveMetadataFromOutput(rawOutput: String): Pair<String?, String?> {
+        val trimmed = rawOutput.trim()
+        if (trimmed.isEmpty()) return null to null
+        var foundName: String? = null
+        var foundMime: String? = null
+
+        val parsed = runCatching { Json.parseToJsonElement(trimmed) }.getOrNull()
+        if (parsed != null) {
+            fun scan(el: JsonElement, depth: Int) {
+                if (depth > 3 || (foundName != null && foundMime != null)) return
+                when (el) {
+                    is JsonObject -> {
+                        if (foundName == null) {
+                            foundName = (el["file_name"]?.jsonPrimitive?.contentOrNull
+                                ?: el["filename"]?.jsonPrimitive?.contentOrNull
+                                ?: el["name"]?.jsonPrimitive?.contentOrNull
+                                ?: el["title"]?.jsonPrimitive?.contentOrNull)
+                                ?.trim()?.takeIf { it.isNotEmpty() }
+                        }
+                        if (foundMime == null) {
+                            foundMime = (el["mimeType"]?.jsonPrimitive?.contentOrNull
+                                ?: el["mime_type"]?.jsonPrimitive?.contentOrNull
+                                ?: el["content_mime_type"]?.jsonPrimitive?.contentOrNull)
+                                ?.trim()?.takeIf { it.contains("/") }
+                        }
+                        el.values.forEach { scan(it, depth + 1) }
+                    }
+                    is JsonArray -> el.forEach { scan(it, depth + 1) }
+                    else -> Unit
+                }
+            }
+            scan(parsed, 0)
+            if (foundName != null || foundMime != null) return foundName to foundMime
+        }
+
+        val headerOnly = rawOutput.substringBefore("--- CONTENT ---").take(600)
+        foundName = META_FILE_NAME_LINE_REGEX.find(headerOnly)?.groupValues?.getOrNull(1)?.trim()
+            ?: META_FILE_HEADER_REGEX.find(headerOnly)?.groupValues?.getOrNull(1)?.trim()
+            ?: LINE_NAME_REGEX.find(headerOnly)?.groupValues?.getOrNull(1)?.trim()
+        foundMime = LINE_TYPE_REGEX.find(headerOnly)?.groupValues?.getOrNull(1)?.trim()
+        return foundName?.takeIf { it.isNotEmpty() } to foundMime?.takeIf { it.isNotEmpty() }
+    }
+
+    fun validateDownloadedBinaryBytes(
+        bytes: ByteArray,
+        expectedMimeType: String?,
+        filename: String
+    ): String? {
+        if (bytes.isEmpty()) return "Downloaded payload is empty (0 bytes)."
+        val ext = filename.substringAfterLast('.', "").lowercase(Locale.US)
+        val mime = expectedMimeType?.substringBefore(';')?.trim()?.lowercase(Locale.US).orEmpty()
+
+        val probeLen = minOf(bytes.size, 256)
+        val headText = String(bytes, 0, probeLen, Charsets.UTF_8).trimStart()
+        val lowHead = headText.lowercase(Locale.US)
+
+        if (ext != "html" && ext != "htm" && mime != "text/html") {
+            if (lowHead.startsWith("<!doctype html") || lowHead.startsWith("<html")) {
+                return "Server returned an HTML page instead of file bytes."
+            }
+        }
+        if (ext != "json" && mime != "application/json" && headText.startsWith("{")) {
+            if (lowHead.contains("\"error\"") || lowHead.contains("\"detail\"") || lowHead.contains("\"status\"")) {
+                return "Server returned a JSON error payload instead of binary file bytes."
+            }
+        }
+
+        val wantsPdf = ext == "pdf" || mime == "application/pdf"
+        if (wantsPdf) {
+            val pdfHeader = String(bytes, 0, minOf(bytes.size, 32), Charsets.US_ASCII)
+            if (!pdfHeader.trimStart().startsWith("%PDF-")) {
+                return "Downloaded bytes are not a valid PDF (missing %PDF- header)."
+            }
+        }
+
+        val wantsZipContainer = ext in setOf("docx", "xlsx", "pptx", "zip") ||
+            mime.contains("openxmlformats-officedocument") || mime == "application/zip"
+        if (wantsZipContainer) {
+            if (bytes.size < 4 || bytes[0] != 0x50.toByte() || bytes[1] != 0x4B.toByte()) {
+                return "Downloaded bytes are not a valid compressed Office/ZIP file (missing PK header)."
+            }
+        }
+
+        if (ext == "png" || mime == "image/png") {
+            if (bytes.size < 4 ||
+                bytes[0] != 0x89.toByte() || bytes[1] != 0x50.toByte() ||
+                bytes[2] != 0x4E.toByte() || bytes[3] != 0x47.toByte()
+            ) {
+                return "Downloaded bytes are not a valid PNG image."
+            }
+        }
+        if (ext == "jpg" || ext == "jpeg" || mime == "image/jpeg") {
+            if (bytes.size < 3 || bytes[0] != 0xFF.toByte() || bytes[1] != 0xD8.toByte()) {
+                return "Downloaded bytes are not a valid JPEG image."
+            }
+        }
+        if (ext == "gif" || mime == "image/gif") {
+            val gifHead = String(bytes, 0, minOf(bytes.size, 6), Charsets.US_ASCII)
+            if (!gifHead.startsWith("GIF8")) {
+                return "Downloaded bytes are not a valid GIF image."
+            }
+        }
+        return null
+    }
+
+    fun isBinaryNonPdfFormat(filename: String, mimeType: String?): Boolean {
+        val ext = filename.substringAfterLast('.', "").lowercase(Locale.US)
+        if (ext in BINARY_NON_PDF_EXTENSIONS) return true
+        val mime = mimeType?.substringBefore(';')?.trim()?.lowercase(Locale.US).orEmpty()
+        return mime.contains("openxmlformats-officedocument") ||
+            mime == "application/zip" ||
+            mime.startsWith("image/") ||
+            mime.startsWith("audio/") ||
+            mime.startsWith("video/")
+    }
+
+    fun isGenericOrTokenFilename(rawName: String?): Boolean {
+        val name = rawName?.trim().orEmpty()
+        if (name.isEmpty()) return true
+        val stem = name.substringBeforeLast('.').trim().lowercase(Locale.US)
+        if (stem in GENERIC_FILENAMES) return true
+        // Treat opaque token/UUID stems (no spaces/periods, long alphanumeric/hex) as unstable names.
+        val hasSpaces = name.contains(' ')
+        if (!hasSpaces && !name.contains('.') && stem.length >= 16 && stem.all { it.isLetterOrDigit() || it == '-' || it == '_' }) {
+            return true
+        }
+        return Regex("""^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(\.[a-z0-9]+)?$""", RegexOption.IGNORE_CASE)
+            .matches(name)
+    }
+
     fun isHtmlErrorOrLoginPage(contentType: String?, bodyPrefixBytes: ByteArray): Boolean {
         val lowCt = contentType?.lowercase(Locale.US).orEmpty()
         if (lowCt.contains("text/html") || lowCt.contains("application/xhtml")) return true
@@ -785,9 +922,9 @@ object DriveDownloadUtils {
         }
         // Handle `workspace-mcp` single header line `Document: "Title" (ID: ...)\n---\n<body>`
         val firstBreak = rawOutput.indexOf("\n---\n")
-        if (firstBreak in 1..280) {
+        if (firstBreak in 1..400) {
             val head = rawOutput.substring(0, firstBreak).lowercase(Locale.US)
-            if (head.contains("id:") || head.contains("document:") || head.contains("file:")) {
+            if (head.contains("id:") || head.contains("document:") || head.contains("file:") || head.contains("mime")) {
                 return rawOutput.substring(firstBreak + 5).trimStart('\r', '\n')
             }
         }
@@ -796,9 +933,24 @@ object DriveDownloadUtils {
 
     fun parseFilenameFromContentDisposition(header: String?): String? {
         if (header.isNullOrBlank()) return null
-        val m = Regex("""filename\*?=(?:UTF-8'')?["']?([^"';\r\n]+)["']?""", RegexOption.IGNORE_CASE)
+        // Prefer RFC 5987 `filename*=` with URL decoding before plain `filename=`.
+        val extMatch = Regex("""filename\*\s*=\s*([^;\r\n]+)""", RegexOption.IGNORE_CASE).find(header)
+        if (extMatch != null) {
+            val rawVal = extMatch.groupValues[1].trim().trim('"', '\'')
+            val encodedPart = if (rawVal.contains("''")) rawVal.substringAfter("''") else rawVal
+            val decoded = runCatching { URLDecoder.decode(encodedPart, Charsets.UTF_8.name()) }
+                .getOrDefault(encodedPart)
+                .trim()
+            if (decoded.isNotEmpty()) return decoded
+        }
+        val plainMatch = Regex("""filename\s*=\s*["']?([^"';\r\n]+)["']?""", RegexOption.IGNORE_CASE)
             .find(header)
-        return m?.groupValues?.getOrNull(1)?.trim()?.takeIf { it.isNotEmpty() }
+        val plain = plainMatch?.groupValues?.getOrNull(1)?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        return if (plain.contains('%')) {
+            runCatching { URLDecoder.decode(plain, Charsets.UTF_8.name()) }.getOrDefault(plain).trim()
+        } else {
+            plain
+        }
     }
 
     fun extensionForMimeType(mimeType: String?): String? = when (mimeType?.substringBefore(';')?.trim()?.lowercase(Locale.US)) {
@@ -816,6 +968,10 @@ object DriveDownloadUtils {
         else -> null
     }
 
+    /**
+     * Picks the cleanest destination filename while preserving the original Drive filename
+     * (never letting opaque download tokens or percent-encoded strings override real metadata names).
+     */
     fun resolveDownloadFilename(
         explicitLocalName: String?,
         contentDispositionFilename: String?,
@@ -824,12 +980,28 @@ object DriveDownloadUtils {
         responseMimeType: String?,
         fallbackId: String?
     ): String {
-        val base = explicitLocalName?.trim()?.takeIf { it.isNotEmpty() }
-            ?: contentDispositionFilename?.trim()?.takeIf { it.isNotEmpty() }
-            ?: searchMatchedName?.trim()?.takeIf { it.isNotEmpty() }
-            ?: fallbackId?.takeIf { it.isNotEmpty() }?.let { "drive_$it" }
-            ?: "drive_download"
-        val cleanBase = LocalFileUtils.sanitizeDownloadFilename(base, exportFormat ?: "auto")
+        val cleanExplicit = explicitLocalName?.trim()?.takeIf { it.isNotEmpty() }
+        val cleanMeta = searchMatchedName?.trim()?.takeIf { it.isNotEmpty() && !isGenericOrTokenFilename(it) }
+        val cleanCd = contentDispositionFilename?.trim()?.takeIf { it.isNotEmpty() && !isGenericOrTokenFilename(it) }
+
+        val chosenBase = when {
+            cleanExplicit != null -> cleanExplicit
+            cleanMeta != null -> {
+                val metaHasExt = cleanMeta.contains('.') && cleanMeta.substringAfterLast('.').isNotEmpty()
+                if (!metaHasExt && cleanCd != null && cleanCd.contains('.') &&
+                    cleanCd.substringBeforeLast('.').equals(cleanMeta, ignoreCase = true)
+                ) {
+                    cleanCd
+                } else {
+                    cleanMeta
+                }
+            }
+            cleanCd != null -> cleanCd
+            !fallbackId.isNullOrBlank() -> "drive_$fallbackId"
+            else -> "drive_download"
+        }
+
+        val cleanBase = LocalFileUtils.sanitizeDownloadFilename(chosenBase, exportFormat ?: "auto")
         if (cleanBase.contains('.') && cleanBase.substringAfterLast('.').isNotEmpty()) {
             return cleanBase
         }

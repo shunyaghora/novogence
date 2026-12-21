@@ -1358,12 +1358,48 @@ class NovoBotUnitTests {
             "Report.pdf",
             dlUtils.resolveDownloadFilename(
                 explicitLocalName = null,
-                contentDispositionFilename = "attachment; filename=\"Report.pdf\"".let { dlUtils.parseFilenameFromContentDisposition(it) },
-                searchMatchedName = "Report",
+                contentDispositionFilename = "attachment; filename*=UTF-8''Report%20Token.pdf; filename=\"tok123.bin\"".let { dlUtils.parseFilenameFromContentDisposition(it) },
+                searchMatchedName = "Report.pdf",
                 exportFormat = null,
                 responseMimeType = "application/pdf",
                 fallbackId = "123"
             )
         )
+
+        // Preserve metadata filename instead of letting server download token/UUID rename it
+        assertEquals(
+            "Quarterly Report.pdf",
+            dlUtils.resolveDownloadFilename(
+                explicitLocalName = null,
+                contentDispositionFilename = "a1b2c3d4e5f60718293a4b5c6d7e8f90",
+                searchMatchedName = "Quarterly Report.pdf",
+                exportFormat = null,
+                responseMimeType = "application/pdf",
+                fallbackId = "1FileId123"
+            )
+        )
+        assertEquals(
+            "My Notes.pdf",
+            dlUtils.parseFilenameFromContentDisposition("attachment; filename*=UTF-8''My%20Notes.pdf; filename=\"My_Notes.pdf\"")
+        )
+        assertTrue(dlUtils.isGenericOrTokenFilename("download"))
+        assertTrue(dlUtils.isGenericOrTokenFilename("a1b2c3d4-e5f6-7890-abcd-ef1234567890.pdf"))
+        assertEquals(false, dlUtils.isGenericOrTokenFilename("Report.pdf"))
+
+        // Parse Drive metadata from workspace-mcp text & JSON responses
+        val (metaName, metaMime) = dlUtils.parseDriveMetadataFromOutput(
+            "File: Annual Budget.pdf (ID: 1XyZ999)\nMIME Type: application/pdf\nDownload URL: http://localhost:8000/download/abc"
+        )
+        assertEquals("Annual Budget.pdf", metaName)
+        assertEquals("application/pdf", metaMime)
+
+        // Binary magic-byte validation rejects fake/corrupted PDFs, DOCXs, PNGs, and JSON error payloads
+        assertEquals(null, dlUtils.validateDownloadedBinaryBytes("%PDF-1.7\n...".toByteArray(), "application/pdf", "Report.pdf"))
+        assertNotNull(dlUtils.validateDownloadedBinaryBytes("Plain text pretending to be PDF".toByteArray(), "application/pdf", "Report.pdf"))
+        assertNotNull(dlUtils.validateDownloadedBinaryBytes("""{"error":"not found"}""".toByteArray(), "application/pdf", "Report.pdf"))
+        assertEquals(null, dlUtils.validateDownloadedBinaryBytes(byteArrayOf(0x50, 0x4B, 0x03, 0x04), null, "Proposal.docx"))
+        assertNotNull(dlUtils.validateDownloadedBinaryBytes("Plain text".toByteArray(), null, "Proposal.docx"))
+        assertTrue(dlUtils.isBinaryNonPdfFormat("Proposal.docx", null))
+        assertEquals(false, dlUtils.isBinaryNonPdfFormat("Report.pdf", "application/pdf"))
     }
 }
