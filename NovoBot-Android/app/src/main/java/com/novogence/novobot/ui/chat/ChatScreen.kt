@@ -167,11 +167,6 @@ fun ChatScreen(
         }
     }
 
-    LaunchedEffect(scheduledAutomationTrigger?.first) {
-        val autoId = scheduledAutomationTrigger?.second ?: return@LaunchedEffect
-        viewModel.runSavedAutomationById(autoId)
-    }
-
     // Detect when streaming finishes (normal chat or phone-use) or returning from automation.
     LaunchedEffect(state.isGenerating) {
         if (wasGenerating && !state.isGenerating) {

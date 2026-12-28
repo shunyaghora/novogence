@@ -8,6 +8,7 @@ import android.media.ToneGenerator
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.novogence.novobot.automation.AutomationRunCoordinator
 import com.novogence.novobot.automation.AutomationScheduler
 import com.novogence.novobot.data.models.APIProviderConfig
 import com.novogence.novobot.data.models.AppConfig
@@ -58,6 +59,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 enum class SettingsTab(val label: String) {
     CONNECTIONS("Connections"),
@@ -188,6 +190,11 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     private var generationJob: Job? = null
     private var toastJob: Job? = null
+    private var modelRefreshJob: Job? = null
+    private var mcpSyncJob: Job? = null
+    private val bootstrapCompleted = CompletableDeferred<Unit>()
+    private val pendingScheduledAutomationIds = ArrayDeque<String>()
+    private var activeScheduledAutomationId: String? = null
 
     init {
         viewModelScope.launch {
@@ -225,48 +232,63 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
         viewModelScope.launch {
+            AutomationRunCoordinator.foregroundTriggers.collect { autoId ->
+                runSavedAutomationById(autoId)
+            }
+        }
+        viewModelScope.launch {
+            AutomationRunCoordinator.dataRefreshEvents.collect {
+                reloadAutomations()
+                reloadSidebar()
+            }
+        }
+        viewModelScope.launch {
             bootstrap()
         }
     }
 
     private suspend fun bootstrap() {
-        val loaded = configStore.load()
-        secretStore.setUseKeystore(loaded.useKeystoreForSecrets)
-        ScrollConfig.setFraction(loaded.scrollDistanceFraction)
-        ManualFocusConfig.enabled = loaded.manualFocusDialogEnabled
+        try {
+            val loaded = configStore.load()
+            secretStore.setUseKeystore(loaded.useKeystoreForSecrets)
+            ScrollConfig.setFraction(loaded.scrollDistanceFraction)
+            ManualFocusConfig.enabled = loaded.manualFocusDialogEnabled
 
-        val keys = mutableMapOf<String, String>()
-        for (provider in loaded.providers) {
-            secretStore.loadAPIKey(provider.id)?.let { keys[provider.id] = it }
-        }
+            val keys = mutableMapOf<String, String>()
+            for (provider in loaded.providers) {
+                secretStore.loadAPIKey(provider.id)?.let { keys[provider.id] = it }
+            }
 
-        val defaultProviderID = loaded.defaultProviderID ?: loaded.providers.firstOrNull()?.id
-        val defaultModelID = loaded.defaultModelID.orEmpty()
-        val enabledMCP = loaded.mcpServers.filter { it.enabled }.map { it.id }.toSet()
+            val defaultProviderID = loaded.defaultProviderID ?: loaded.providers.firstOrNull()?.id
+            val defaultModelID = loaded.defaultModelID.orEmpty()
+            val enabledMCP = loaded.mcpServers.filter { it.enabled }.map { it.id }.toSet()
 
-        _uiState.update {
-            it.copy(
-                config = loaded,
-                apiKeys = keys,
-                selectedProviderID = defaultProviderID,
-                selectedModelID = defaultModelID,
-                webSearchEnabled = loaded.webSearchEnabledByDefault,
-                phoneUseEnabled = loaded.phoneUseEnabledByDefault,
-                activeMCPServerIDs = enabledMCP
-            )
-        }
+            _uiState.update {
+                it.copy(
+                    config = loaded,
+                    apiKeys = keys,
+                    selectedProviderID = defaultProviderID,
+                    selectedModelID = defaultModelID,
+                    webSearchEnabled = loaded.webSearchEnabledByDefault,
+                    phoneUseEnabled = loaded.phoneUseEnabledByDefault,
+                    activeMCPServerIDs = enabledMCP
+                )
+            }
 
-        reloadSkills()
-        reloadAutomations()
-        startNewTemporaryChat()
-        reloadSidebar()
+            reloadSkillsSuspend()
+            reloadAutomationsSuspend(rearmSchedules = true)
+            startNewTemporaryChat()
+            reloadSidebar()
 
-        uiState.value.activeProvider?.let { provider ->
-            launchRefreshModels(provider, silent = true)
-        }
+            uiState.value.activeProvider?.let { provider ->
+                modelRefreshJob = viewModelScope.launch { refreshModels(provider, silent = true) }
+            }
 
-        if (loaded.mcpServers.isNotEmpty()) {
-            viewModelScope.launch { syncMCPServers() }
+            if (loaded.mcpServers.isNotEmpty()) {
+                mcpSyncJob = viewModelScope.launch { syncMCPServers() }
+            }
+        } finally {
+            bootstrapCompleted.complete(Unit)
         }
     }
 
@@ -494,6 +516,15 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             } catch (e: Exception) {
                 setError("Failed to open chat: ${e.localizedMessage ?: e.message}")
             }
+        }
+    }
+
+    fun openSavedConversationById(id: String) {
+        viewModelScope.launch {
+            bootstrapCompleted.await()
+            reloadSidebar()
+            _uiState.update { it.copy(showingSettings = false) }
+            selectSavedConversation(id)
         }
     }
 
@@ -1055,6 +1086,17 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 if (!_uiState.value.currentConversation.isTemporary) {
                     reloadSidebar()
                 }
+                val finishedScheduledId = activeScheduledAutomationId
+                if (finishedScheduledId != null) {
+                    activeScheduledAutomationId = null
+                    val errBanner = _uiState.value.errorBanner
+                    val statusText = when {
+                        wasCancelled -> "Cancelled"
+                        !errBanner.isNullOrBlank() -> "Failed: ${errBanner.take(120)}"
+                        else -> "Completed"
+                    }
+                    recordScheduledRunStatus(finishedScheduledId, statusText)
+                }
                 val activeHandsFree = _uiState.value.handsFreePhase
                 if (activeHandsFree == HandsFreePhase.THINKING) {
                     if (finalAssistantReply.isNotBlank()) {
@@ -1070,6 +1112,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                         speechRecognizer.startListening()
                     }
                 }
+                drainNextPendingScheduledAutomation()
             }
         }
     }
@@ -1126,19 +1169,21 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     // MARK: - Skills (.md) Management
 
     fun reloadSkills() {
+        viewModelScope.launch { reloadSkillsSuspend() }
+    }
+
+    private suspend fun reloadSkillsSuspend() {
         val treeUris = _uiState.value.config.additionalSkillTreeUris
-        viewModelScope.launch {
-            val loaded = withContext(Dispatchers.IO) {
-                SkillManager.loadSkills(appContext, treeUris)
+        val loaded = withContext(Dispatchers.IO) {
+            SkillManager.loadSkills(appContext, treeUris)
+        }
+        val validIDs = loaded.map { it.id }.toSet()
+        _uiState.update { state ->
+            var active = state.activeSkillIDs.intersect(validIDs)
+            if (state.currentConversation.messages.isEmpty()) {
+                active = active + state.config.defaultEnabledSkillIDs.intersect(validIDs)
             }
-            val validIDs = loaded.map { it.id }.toSet()
-            _uiState.update { state ->
-                var active = state.activeSkillIDs.intersect(validIDs)
-                if (state.currentConversation.messages.isEmpty()) {
-                    active = active + state.config.defaultEnabledSkillIDs.intersect(validIDs)
-                }
-                state.copy(availableSkills = loaded, activeSkillIDs = active)
-            }
+            state.copy(availableSkills = loaded, activeSkillIDs = active)
         }
     }
 
@@ -1245,10 +1290,17 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     // MARK: - Saved Automations (Direct Replay & Management)
 
     fun reloadAutomations() {
-        viewModelScope.launch {
-            val loaded = automationStore.loadAll()
-            _uiState.update { it.copy(savedAutomations = loaded) }
+        viewModelScope.launch { reloadAutomationsSuspend(rearmSchedules = false) }
+    }
+
+    private suspend fun reloadAutomationsSuspend(rearmSchedules: Boolean) {
+        val loaded = if (rearmSchedules) {
+            runCatching { AutomationScheduler.rescheduleAll(appContext) }
+                .getOrElse { automationStore.loadAll() }
+        } else {
+            automationStore.loadAll()
         }
+        _uiState.update { it.copy(savedAutomations = loaded) }
     }
 
     fun isPhoneUseToolName(toolName: String): Boolean = phoneUseExecutor.isPhoneUseTool(toolName)
@@ -1332,16 +1384,17 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             hasSavedRunContext = true
         )
         viewModelScope.launch {
-            val updated = listOf(item) + _uiState.value.savedAutomations
-            _uiState.update { it.copy(savedAutomations = updated) }
             val toastLabel = if (phoneSteps.isNotEmpty()) {
                 "Saved automation \"$cleaned\" (${phoneSteps.size} steps)"
             } else {
                 "Saved automation \"$cleaned\""
             }
-            runCatching { automationStore.saveAll(updated) }
-                .onSuccess { showToast(toastLabel) }
-                .onFailure { setError("Failed to save automation: ${it.localizedMessage ?: it.message}") }
+            runCatching {
+                automationStore.updateAll { current -> listOf(item) + current }
+            }.onSuccess { updated ->
+                _uiState.update { it.copy(savedAutomations = updated) }
+                showToast(toastLabel)
+            }.onFailure { setError("Failed to save automation: ${it.localizedMessage ?: it.message}") }
         }
     }
 
@@ -1350,24 +1403,28 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         if (cleaned.isEmpty()) return
         viewModelScope.launch {
             val now = System.currentTimeMillis()
-            val updated = _uiState.value.savedAutomations.map {
-                if (it.id == id) it.copy(name = cleaned, updatedAtEpochMs = now) else it
-            }.sortedByDescending { it.updatedAtEpochMs }
-            _uiState.update { it.copy(savedAutomations = updated) }
-            runCatching { automationStore.saveAll(updated) }
-                .onSuccess { showToast("Renamed automation to \"$cleaned\"") }
-                .onFailure { setError("Rename failed: ${it.localizedMessage ?: it.message}") }
+            runCatching {
+                automationStore.updateAll { current ->
+                    current.map {
+                        if (it.id == id) it.copy(name = cleaned, updatedAtEpochMs = now) else it
+                    }.sortedByDescending { it.updatedAtEpochMs }
+                }
+            }.onSuccess { updated ->
+                _uiState.update { it.copy(savedAutomations = updated) }
+                showToast("Renamed automation to \"$cleaned\"")
+            }.onFailure { setError("Rename failed: ${it.localizedMessage ?: it.message}") }
         }
     }
 
     fun deleteAutomation(id: String) {
         AutomationScheduler.cancel(appContext, id)
         viewModelScope.launch {
-            val updated = _uiState.value.savedAutomations.filterNot { it.id == id }
-            _uiState.update { it.copy(savedAutomations = updated) }
-            runCatching { automationStore.saveAll(updated) }
-                .onSuccess { showToast("Deleted automation") }
-                .onFailure { setError("Delete failed: ${it.localizedMessage ?: it.message}") }
+            runCatching {
+                automationStore.updateAll { current -> current.filterNot { it.id == id } }
+            }.onSuccess { updated ->
+                _uiState.update { it.copy(savedAutomations = updated) }
+                showToast("Deleted automation")
+            }.onFailure { setError("Delete failed: ${it.localizedMessage ?: it.message}") }
         }
     }
 
@@ -1380,52 +1437,112 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     ) {
         viewModelScope.launch {
             val now = System.currentTimeMillis()
-            val updated = _uiState.value.savedAutomations.map { item ->
-                if (item.id != id) {
-                    item
-                } else {
-                    val draft = item.copy(
-                        scheduleEnabled = enabled,
-                        scheduleHour = hour.coerceIn(0, 23),
-                        scheduleMinute = minute.coerceIn(0, 59),
-                        scheduleRepeatDaily = repeatDaily,
-                        updatedAtEpochMs = now
-                    )
-                    val nextRun = if (enabled) {
-                        AutomationScheduler.schedule(appContext, draft)
+            runCatching {
+                automationStore.updateAll { current ->
+                    current.map { item ->
+                        if (item.id != id) {
+                            item
+                        } else {
+                            val draft = item.copy(
+                                scheduleEnabled = enabled,
+                                scheduleHour = hour.coerceIn(0, 23),
+                                scheduleMinute = minute.coerceIn(0, 59),
+                                scheduleRepeatDaily = repeatDaily,
+                                updatedAtEpochMs = now
+                            )
+                            val nextRun = if (enabled) {
+                                AutomationScheduler.schedule(appContext, draft)
+                            } else {
+                                AutomationScheduler.cancel(appContext, draft.id)
+                                null
+                            }
+                            draft.copy(nextRunEpochMs = nextRun)
+                        }
+                    }.sortedByDescending { it.updatedAtEpochMs }
+                }
+            }.onSuccess { updated ->
+                _uiState.update { it.copy(savedAutomations = updated) }
+                val target = updated.firstOrNull { it.id == id }
+                val msg = target?.scheduleLabel?.let { label ->
+                    if (!AutomationScheduler.canScheduleExactAlarms(appContext)) {
+                        "Scheduled: $label (grant Alarms & reminders for exact timing)"
                     } else {
-                        AutomationScheduler.cancel(appContext, draft.id)
-                        null
+                        "Scheduled: $label"
                     }
-                    draft.copy(nextRunEpochMs = nextRun)
-                }
-            }.sortedByDescending { it.updatedAtEpochMs }
-            _uiState.update { it.copy(savedAutomations = updated) }
-            runCatching { automationStore.saveAll(updated) }
-                .onSuccess {
-                    val target = updated.firstOrNull { it.id == id }
-                    val msg = target?.scheduleLabel?.let { "Scheduled: $it" } ?: "Schedule cleared"
-                    showToast(msg)
-                }
-                .onFailure { setError("Failed to save schedule: ${it.localizedMessage ?: it.message}") }
+                } ?: "Schedule cleared"
+                showToast(msg)
+            }.onFailure { setError("Failed to save schedule: ${it.localizedMessage ?: it.message}") }
         }
     }
 
     fun runSavedAutomationById(id: String) {
         viewModelScope.launch {
-            val existing = _uiState.value.savedAutomations.firstOrNull { it.id == id }
-                ?: automationStore.loadAll().also { list ->
-                    _uiState.update { it.copy(savedAutomations = list) }
-                }.firstOrNull { it.id == id }
-            if (existing != null) {
-                runSavedAutomation(existing)
-            } else {
+            bootstrapCompleted.await()
+            val freshList = automationStore.loadAll()
+            _uiState.update { it.copy(savedAutomations = freshList) }
+            val existing = freshList.firstOrNull { it.id == id }
+            if (existing == null) {
                 showToast("Scheduled automation not found")
+                return@launch
+            }
+            if (_uiState.value.isGenerating) {
+                if (id !in pendingScheduledAutomationIds) {
+                    pendingScheduledAutomationIds.addLast(id)
+                }
+                showToast("Queued scheduled automation: ${existing.name}")
+                return@launch
+            }
+
+            // Ensure default/active model is resolved on cold start before launching the run.
+            if (_uiState.value.selectedModelID.isBlank()) {
+                withTimeoutOrNull(15_000L) { modelRefreshJob?.join() }
+                if (_uiState.value.selectedModelID.isBlank()) {
+                    _uiState.value.activeProvider?.let { provider ->
+                        withTimeoutOrNull(15_000L) { refreshModels(provider, silent = true) }
+                    }
+                }
+            }
+
+            // Ensure required MCP servers are connected on cold start.
+            val neededMcpIds = if (existing.hasSavedRunContext) {
+                existing.activeMCPServerIDs.toSet()
+            } else {
+                _uiState.value.config.mcpServers.filter { it.enabled }.map { it.id }.toSet()
+            }
+            if (neededMcpIds.isNotEmpty() && neededMcpIds.any { it !in _uiState.value.mcpSnapshots }) {
+                withTimeoutOrNull(15_000L) { mcpSyncJob?.join() }
+                if (neededMcpIds.any { it !in _uiState.value.mcpSnapshots }) {
+                    withTimeoutOrNull(15_000L) { syncMCPServers() }
+                }
+            }
+
+            runSavedAutomation(existing, fromSchedule = true)
+        }
+    }
+
+    private fun recordScheduledRunStatus(automationId: String, status: String) {
+        val now = System.currentTimeMillis()
+        viewModelScope.launch {
+            runCatching {
+                automationStore.updateAll { current ->
+                    current.map { item ->
+                        if (item.id == automationId) {
+                            item.copy(lastRunEpochMs = now, lastRunStatus = status)
+                        } else item
+                    }
+                }
+            }.onSuccess { updated ->
+                _uiState.update { it.copy(savedAutomations = updated) }
             }
         }
     }
 
-    fun runSavedAutomation(automation: SavedAutomation) {
+    private fun drainNextPendingScheduledAutomation() {
+        val nextId = pendingScheduledAutomationIds.removeFirstOrNull() ?: return
+        runSavedAutomationById(nextId)
+    }
+
+    fun runSavedAutomation(automation: SavedAutomation, fromSchedule: Boolean = false) {
         if (_uiState.value.isGenerating) {
             showToast("Another task is currently running")
             return
@@ -1454,7 +1571,14 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                         showingSettings = false
                     )
                 }
+                activeScheduledAutomationId = if (fromSchedule) automation.id else null
                 sendMessageInternal(responseFooter = "_${formatSkillsUsedLine(usedSkills)}_")
+                if (fromSchedule && !_uiState.value.isGenerating && activeScheduledAutomationId == automation.id) {
+                    activeScheduledAutomationId = null
+                    val err = _uiState.value.errorBanner ?: "Unable to start task (check provider/model)"
+                    recordScheduledRunStatus(automation.id, "Failed: ${err.take(120)}")
+                    drainNextPendingScheduledAutomation()
+                }
             }
             return
         }
@@ -1793,6 +1917,15 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 generationJob = null
                 persistCurrentIfSaved()
+                if (fromSchedule) {
+                    val statusText = when {
+                        wasCancelled -> "Cancelled"
+                        succeeded -> "Completed"
+                        else -> "Failed: ${(failedStepNote ?: "Did not complete").take(120)}"
+                    }
+                    recordScheduledRunStatus(automation.id, statusText)
+                }
+                drainNextPendingScheduledAutomation()
             }
         }
     }

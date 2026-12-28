@@ -1083,14 +1083,14 @@ fun ScheduleAutomationDialog(
                         ) {
                             Text("Minute", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                             Row(verticalAlignment = Alignment.CenterVertically) {
-                                IconButton(onClick = { minute = (minute + 55) % 60 }) {
+                                IconButton(onClick = { minute = (minute + 59) % 60 }) {
                                     Icon(Icons.Default.Remove, contentDescription = "Decrease minute")
                                 }
                                 Text(
                                     text = String.format("%02d", minute),
                                     style = MaterialTheme.typography.titleLarge.copy(fontFamily = FontFamily.Monospace)
                                 )
-                                IconButton(onClick = { minute = (minute + 5) % 60 }) {
+                                IconButton(onClick = { minute = (minute + 1) % 60 }) {
                                     Icon(Icons.Default.Add, contentDescription = "Increase minute")
                                 }
                             }

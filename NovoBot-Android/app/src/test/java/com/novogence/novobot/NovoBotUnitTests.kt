@@ -1509,4 +1509,109 @@ class NovoBotUnitTests {
         val resetState = tempState.copy(sessionReasoningLevel = null)
         assertEquals(ReasoningLevel.LOW, resetState.effectiveReasoningLevel)
     }
+
+    @Test
+    fun automationSchedulerEarlyFireProtectionAndStartupReconciliation() {
+        // Simulate an alarm scheduled for 09:00:00 that Android delivers 3 seconds early (08:59:57).
+        val cal = java.util.Calendar.getInstance().apply {
+            set(2026, java.util.Calendar.MAY, 10, 9, 0, 0)
+            set(java.util.Calendar.MILLISECOND, 0)
+        }
+        val scheduledFor = cal.timeInMillis
+        val firedEarly = scheduledFor - 3_000L
+
+        val nextAfterEarlyFire = AutomationScheduler.computeNextTriggerAfterFireEpochMs(
+            hour = 9,
+            minute = 0,
+            firedAtEpochMs = firedEarly,
+            scheduledForEpochMs = scheduledFor
+        )
+        // Must advance to the next day (not re-fire 3 seconds later on the same day).
+        assertTrue(nextAfterEarlyFire >= scheduledFor + 23L * 60L * 60L * 1000L)
+
+        // Startup reconciliation: daily task always re-arms in the future.
+        val daily = SavedAutomation(
+            id = "daily-1",
+            name = "Morning Brief",
+            prompt = "Summarize my day",
+            scheduleEnabled = true,
+            scheduleHour = 9,
+            scheduleMinute = 0,
+            scheduleRepeatDaily = true,
+            nextRunEpochMs = scheduledFor - 86_400_000L
+        )
+        val reconciledDaily = AutomationScheduler.reconcileScheduleOnStartup(daily, nowEpochMs = scheduledFor + 60_000L)
+        assertTrue(reconciledDaily.automation.scheduleEnabled)
+        assertTrue((reconciledDaily.armAtEpochMs ?: 0L) > scheduledFor + 60_000L)
+
+        // Startup reconciliation: future one-time task preserves its exact target timestamp.
+        val futureTarget = scheduledFor + 3_600_000L
+        val oneTimeFuture = SavedAutomation(
+            id = "once-future",
+            name = "One-Time Future",
+            prompt = "Check status",
+            scheduleEnabled = true,
+            scheduleHour = 10,
+            scheduleMinute = 0,
+            scheduleRepeatDaily = false,
+            nextRunEpochMs = futureTarget
+        )
+        val reconciledFuture = AutomationScheduler.reconcileScheduleOnStartup(oneTimeFuture, nowEpochMs = scheduledFor)
+        assertTrue(reconciledFuture.automation.scheduleEnabled)
+        assertEquals(futureTarget, reconciledFuture.armAtEpochMs)
+
+        // Startup reconciliation: missed one-time task in the past is disabled with a clear status.
+        val oneTimePast = oneTimeFuture.copy(id = "once-past", nextRunEpochMs = scheduledFor - 120_000L)
+        val reconciledPast = AutomationScheduler.reconcileScheduleOnStartup(oneTimePast, nowEpochMs = scheduledFor)
+        assertEquals(false, reconciledPast.automation.scheduleEnabled)
+        assertEquals(null, reconciledPast.armAtEpochMs)
+        assertEquals(null, reconciledPast.automation.nextRunEpochMs)
+        assertTrue(reconciledPast.automation.lastRunStatus?.contains("Missed") == true)
+    }
+
+    @Test
+    fun automationStoreAtomicUpdateAndCoordinatorForegroundTracking() = kotlinx.coroutines.runBlocking {
+        val tempDir = java.nio.file.Files.createTempDirectory("novobot-auto-test").toFile()
+        try {
+            val store = com.novogence.novobot.data.storage.AutomationStore(tempDir)
+            val initial = SavedAutomation(
+                id = "auto-atomic",
+                name = "Daily Digest",
+                prompt = "Summarize unread mail",
+                scheduleEnabled = true,
+                scheduleHour = 8,
+                scheduleMinute = 30
+            )
+            store.saveAll(listOf(initial))
+            store.updateAll { list ->
+                list.map {
+                    if (it.id == "auto-atomic") {
+                        it.copy(
+                            lastRunEpochMs = 1700000000000L,
+                            lastRunStatus = "Completed",
+                            lastRunConversationId = "conv-123"
+                        )
+                    } else it
+                }
+            }
+            val loaded = store.loadAll()
+            assertEquals(1, loaded.size)
+            assertEquals("Completed", loaded[0].lastRunStatus)
+            assertEquals("conv-123", loaded[0].lastRunConversationId)
+            assertEquals(1700000000000L, loaded[0].lastRunEpochMs)
+        } finally {
+            tempDir.deleteRecursively()
+        }
+
+        // Coordinator foreground reference counting stays non-negative and rejects dispatch while backgrounded.
+        val coord = com.novogence.novobot.automation.AutomationRunCoordinator
+        coord.onActivityStopped()
+        assertEquals(false, coord.isActivityInForeground)
+        assertEquals(false, coord.dispatchToForeground("auto-atomic"))
+        coord.onActivityStarted()
+        assertEquals(true, coord.isActivityInForeground)
+        coord.onActivityStopped()
+        assertEquals(false, coord.isActivityInForeground)
+    }
 }
+

@@ -26,6 +26,9 @@ data class SavedAutomation(
     val webSearchEnabled: Boolean = false,
     val activeMCPServerIDs: List<String> = emptyList(),
     val hasSavedRunContext: Boolean = false,
+    val lastRunEpochMs: Long? = null,
+    val lastRunStatus: String? = null,
+    val lastRunConversationId: String? = null,
     val createdAtEpochMs: Long = System.currentTimeMillis(),
     val updatedAtEpochMs: Long = System.currentTimeMillis()
 ) {
