@@ -154,9 +154,34 @@ class MCPManager {
             ?: matches.firstOrNull()
     }
 
+    suspend fun isServerConnected(serverID: String): Boolean = mutex.withLock {
+        clients[serverID] != null && states[serverID]?.isConnected == true
+    }
+
     suspend fun executeTool(qualifiedName: String, argumentsJSON: String): MCPToolCallResult {
+        return executeToolWithFallback(
+            qualifiedName = qualifiedName,
+            fallbackToolName = null,
+            serverID = null,
+            argumentsJSON = argumentsJSON
+        )
+    }
+
+    suspend fun executeToolWithFallback(
+        qualifiedName: String,
+        fallbackToolName: String?,
+        serverID: String?,
+        argumentsJSON: String
+    ): MCPToolCallResult {
         val (tool, client) = mutex.withLock {
-            val resolved = toolsByServer.values.flatten().firstOrNull { it.qualifiedName == qualifiedName }
+            val exact = toolsByServer.values.flatten().firstOrNull { it.qualifiedName == qualifiedName }
+            val resolved = exact ?: run {
+                val rawTarget = fallbackToolName?.takeIf { it.isNotBlank() }
+                    ?: com.novogence.novobot.data.models.AutomationMcpHelper.extractRawMcpToolName(qualifiedName)
+                val serverTools = serverID?.let { toolsByServer[it] }
+                serverTools?.firstOrNull { it.name.equals(rawTarget, ignoreCase = true) }
+                    ?: toolsByServer.values.flatten().firstOrNull { it.name.equals(rawTarget, ignoreCase = true) }
+            }
             resolved to (resolved?.let { clients[it.serverID] })
         }
         if (tool == null || client == null) {

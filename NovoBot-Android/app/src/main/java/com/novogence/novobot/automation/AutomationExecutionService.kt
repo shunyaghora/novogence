@@ -14,8 +14,10 @@ import android.os.IBinder
 import android.os.PowerManager
 import android.util.Log
 import androidx.core.app.ServiceCompat
+import com.novogence.novobot.data.models.AutomationMcpHelper
 import com.novogence.novobot.data.models.ChatMessage
 import com.novogence.novobot.data.models.Conversation
+import com.novogence.novobot.data.models.EffectiveAutomationMcpContext
 import com.novogence.novobot.data.models.MessageRole
 import com.novogence.novobot.data.models.SavedAutomation
 import com.novogence.novobot.data.models.ToolCallRecord
@@ -196,14 +198,14 @@ class AutomationExecutionService : Service() {
                 config.webSearchEnabledByDefault
             }
 
-            val resolvedMcpIDs = if (automation.hasSavedRunContext) {
-                val savedSet = automation.activeMCPServerIDs.toSet()
-                config.mcpServers.filter { it.enabled && it.id in savedSet }.map { it.id }.toSet()
-            } else {
-                config.mcpServers.filter { it.enabled }.map { it.id }.toSet()
-            }
+            val defaultEnabledMcpIDs = config.mcpServers.filter { it.enabled }.map { it.id }.toSet()
+            val mcpContext = AutomationMcpHelper.resolveEffectiveMcpContext(
+                automation = automation,
+                configuredServers = config.mcpServers,
+                currentChatActiveServerIDs = defaultEnabledMcpIDs
+            )
 
-            val serversToConnect = config.mcpServers.filter { it.enabled && it.id in resolvedMcpIDs }
+            val serversToConnect = mcpContext.effectiveServerConfigs.filter { it.id in mcpContext.activeServerIDs }
             if (serversToConnect.isNotEmpty()) {
                 promoteToForeground("Running: ${automation.name}", "Connecting MCP tools...")
                 withTimeoutOrNull(20_000L) {
@@ -226,7 +228,8 @@ class AutomationExecutionService : Service() {
             )
 
             // Guard against attempting phone-use UI replay while the screen is locked or Accessibility is disabled.
-            if (automation.steps.isNotEmpty()) {
+            // Pure MCP step automations can run cleanly in the background even while the screen is locked.
+            if (automation.hasPhoneUseSteps) {
                 val keyguard = appContext.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
                 val screenLocked = keyguard?.isKeyguardLocked == true
                 val accessibilityLive = NovoBotAccessibilityService.instance?.isConnectionLive() == true
@@ -262,7 +265,7 @@ class AutomationExecutionService : Service() {
                     resolvedSkills = resolvedSkills,
                     skillsFooter = skillsFooter,
                     resolvedWebSearch = resolvedWebSearch,
-                    resolvedMcpIDs = resolvedMcpIDs,
+                    mcpContext = mcpContext,
                     orchestrator = orchestrator
                 )
             } else {
@@ -275,7 +278,8 @@ class AutomationExecutionService : Service() {
                     resolvedSkills = resolvedSkills,
                     skillsFooter = skillsFooter,
                     resolvedWebSearch = resolvedWebSearch,
-                    resolvedMcpIDs = resolvedMcpIDs,
+                    mcpContext = mcpContext,
+                    mcpManager = mcpManager,
                     phoneUseExecutor = phoneUseExecutor,
                     orchestrator = orchestrator
                 )
@@ -333,7 +337,7 @@ class AutomationExecutionService : Service() {
         resolvedSkills: List<com.novogence.novobot.data.models.SkillDefinition>,
         skillsFooter: String,
         resolvedWebSearch: Boolean,
-        resolvedMcpIDs: Set<String>,
+        mcpContext: EffectiveAutomationMcpContext,
         orchestrator: ChatOrchestrator
     ): RunOutcome {
         val prompt = automation.prompt.trim()
@@ -368,8 +372,8 @@ class AutomationExecutionService : Service() {
                 NovoBotAccessibilityService.instance?.isConnectionLive() == true,
             phoneUseVisionScreenshots = config.phoneUseVisionScreenshots,
             webSearchEnabled = resolvedWebSearch,
-            mcpServerConfigs = config.mcpServers,
-            activeMCPServerIDs = resolvedMcpIDs,
+            mcpServerConfigs = mcpContext.effectiveServerConfigs,
+            activeMCPServerIDs = mcpContext.activeServerIDs,
             activeSkills = resolvedSkills,
             defaultSourceDir = config.defaultSourceDir,
             defaultDestinationDir = config.defaultDestinationDir,
@@ -439,12 +443,16 @@ class AutomationExecutionService : Service() {
         resolvedSkills: List<com.novogence.novobot.data.models.SkillDefinition>,
         skillsFooter: String,
         resolvedWebSearch: Boolean,
-        resolvedMcpIDs: Set<String>,
+        mcpContext: EffectiveAutomationMcpContext,
+        mcpManager: MCPManager,
         phoneUseExecutor: PhoneUseToolExecutor,
         orchestrator: ChatOrchestrator
     ): RunOutcome {
-        phoneUseExecutor.resetSession()
-        val overlay = NovoBotAccessibilityService.instance?.overlay
+        val hasPhoneSteps = automation.hasPhoneUseSteps
+        if (hasPhoneSteps) {
+            phoneUseExecutor.resetSession()
+        }
+        val overlay = if (hasPhoneSteps) NovoBotAccessibilityService.instance?.overlay else null
         if (overlay != null) {
             overlay.onStopRequested = { currentTaskCancelled = true }
             overlay.show("Scheduled: ${automation.name}")
@@ -454,7 +462,7 @@ class AutomationExecutionService : Service() {
         val toolCalls = mutableListOf<ToolCallRecord>()
         var completedCount = 0
         var failedStepNote: String? = null
-        var latestStepOutput = ""
+        val replayedStepOutputs = mutableListOf<String>()
         var finalAssistantMsg: ChatMessage? = null
         var aiTurnSucceeded = false
 
@@ -465,19 +473,43 @@ class AutomationExecutionService : Service() {
                     break
                 }
                 val callID = "sched_${automation.id.take(6)}_$idx"
-                val riskReason = phoneUseExecutor.checkRisk(step.toolName, step.argumentsJSON)
+                val isMcpStep = step.isMcpTool
+                val effectiveServerCfg = if (isMcpStep) {
+                    val prefixMatch = mcpContext.effectiveServerConfigs.firstOrNull { srv ->
+                        step.toolName.startsWith("mcp_${srv.sanitizedKey}__")
+                    }
+                    step.mcpServerID?.let { sid ->
+                        mcpContext.effectiveServerConfigs.firstOrNull { it.id == sid }
+                    } ?: prefixMatch ?: mcpContext.effectiveServerConfigs.firstOrNull {
+                        it.name.equals(step.source, ignoreCase = true)
+                    }
+                } else null
+
+                val riskReason = if (isMcpStep) {
+                    if (effectiveServerCfg?.requireApproval == true) {
+                        "MCP server \"${effectiveServerCfg.name}\" requires approval before running ${step.displayName}."
+                    } else null
+                } else {
+                    phoneUseExecutor.checkRisk(step.toolName, step.argumentsJSON)
+                }
+                val stepSource = if (isMcpStep) {
+                    effectiveServerCfg?.name ?: step.source.ifBlank { "MCP" }
+                } else {
+                    "Automation"
+                }
+
                 var record = ToolCallRecord(
                     id = callID,
                     toolName = step.toolName,
                     displayName = step.displayName,
-                    source = "Automation",
+                    source = stepSource,
                     argumentsJSON = step.argumentsJSON,
                     status = if (riskReason != null) ToolCallStatus.pendingApproval else ToolCallStatus.running
                 )
 
                 if (riskReason != null) {
                     val approved = requestApprovalFromOverlayIfAvailable(
-                        title = "Confirm Sensitive Automation Step?",
+                        title = if (isMcpStep) "Approve MCP Automation Step?" else "Confirm Sensitive Automation Step?",
                         subtitle = "${automation.name} -> ${step.displayName}",
                         riskSummary = riskReason,
                         argumentsJSON = step.argumentsJSON
@@ -499,22 +531,35 @@ class AutomationExecutionService : Service() {
                 val statusLabel = "Step ${idx + 1}/${automation.steps.size}: ${step.displayName}"
                 promoteToForeground("Running: ${automation.name}", statusLabel)
                 overlay?.updateStatus(statusLabel)
-                val res = phoneUseExecutor.execute(
-                    name = step.toolName,
-                    argumentsJSON = step.argumentsJSON,
-                    includeVisionScreenshots = false,
-                    onStatusUpdate = { s -> overlay?.updateStatus("Step ${idx + 1}/${automation.steps.size}: $s") }
-                )
+                val (stepOutput, stepIsError) = if (isMcpStep) {
+                    val mcpRes = mcpManager.executeToolWithFallback(
+                        qualifiedName = step.toolName,
+                        fallbackToolName = step.displayName,
+                        serverID = step.mcpServerID ?: effectiveServerCfg?.id,
+                        argumentsJSON = step.argumentsJSON
+                    )
+                    mcpRes.output to mcpRes.isError
+                } else {
+                    val res = phoneUseExecutor.execute(
+                        name = step.toolName,
+                        argumentsJSON = step.argumentsJSON,
+                        includeVisionScreenshots = false,
+                        onStatusUpdate = { s -> overlay?.updateStatus("Step ${idx + 1}/${automation.steps.size}: $s") }
+                    )
+                    res.output to res.isError
+                }
                 record = record.copy(
-                    output = res.output,
-                    isError = res.isError,
-                    status = if (res.isError) ToolCallStatus.failed else ToolCallStatus.completed,
+                    output = stepOutput,
+                    isError = stepIsError,
+                    status = if (stepIsError) ToolCallStatus.failed else ToolCallStatus.completed,
                     durationMs = (System.currentTimeMillis() - start).toInt()
                 )
                 toolCalls.add(record)
-                if (res.output.isNotBlank()) latestStepOutput = res.output
-                if (res.isError) {
-                    failedStepNote = "Stopped at step ${idx + 1} (${step.displayName}): ${res.output.lineSequence().firstOrNull().orEmpty()}"
+                if (stepOutput.isNotBlank()) {
+                    replayedStepOutputs.add("[Step ${idx + 1} - ${step.displayName} ($stepSource)]\n${stepOutput.take(3000)}")
+                }
+                if (stepIsError) {
+                    failedStepNote = "Stopped at step ${idx + 1} (${step.displayName}): ${stepOutput.lineSequence().firstOrNull().orEmpty()}"
                     break
                 }
                 completedCount += 1
@@ -528,22 +573,23 @@ class AutomationExecutionService : Service() {
                 } else {
                     "All $completedCount/${automation.steps.size} saved steps completed successfully."
                 }
+                val combinedOutputs = replayedStepOutputs.joinToString("\n\n").take(8000)
                 val intentPrompt = buildString {
                     appendLine("You are completing a saved automation named \"${automation.name}\".")
                     appendLine("Original user request / intent:")
                     appendLine(automation.prompt)
                     appendLine()
                     appendLine("Step replay status: $stepStatusLine")
-                    if (latestStepOutput.isNotBlank()) {
+                    if (combinedOutputs.isNotBlank()) {
                         appendLine()
-                        appendLine("Latest screen / tool output after replaying the steps:")
-                        appendLine(latestStepOutput.take(6000))
+                        appendLine("Replayed step / tool outputs:")
+                        appendLine(combinedOutputs)
                     }
                     appendLine()
                     if (failedStepNote != null) {
-                        append("Recover from the failure using phone-use tools if needed and complete the user's original request.")
+                        append("Recover from the failure using available tools if needed and complete the user's original request.")
                     } else {
-                        append("Fulfill the user's original request now based on the latest screen/output. Only call more phone-use tools if further steps are still needed.")
+                        append("Fulfill the user's original request now based on the replayed outputs above. Only call additional tools if further steps are still needed.")
                     }
                 }
                 val runConfig = ChatRunConfiguration(
@@ -551,11 +597,12 @@ class AutomationExecutionService : Service() {
                     apiKey = apiKey,
                     modelID = modelID,
                     generation = config.generation,
-                    phoneUseEnabled = true,
+                    phoneUseEnabled = hasPhoneSteps &&
+                        NovoBotAccessibilityService.instance?.isConnectionLive() == true,
                     phoneUseVisionScreenshots = config.phoneUseVisionScreenshots,
                     webSearchEnabled = resolvedWebSearch,
-                    mcpServerConfigs = config.mcpServers,
-                    activeMCPServerIDs = resolvedMcpIDs,
+                    mcpServerConfigs = mcpContext.effectiveServerConfigs,
+                    activeMCPServerIDs = mcpContext.activeServerIDs,
                     activeSkills = resolvedSkills,
                     defaultSourceDir = config.defaultSourceDir,
                     defaultDestinationDir = config.defaultDestinationDir,

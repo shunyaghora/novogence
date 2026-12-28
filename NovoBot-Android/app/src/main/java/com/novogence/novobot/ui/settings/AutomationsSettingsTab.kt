@@ -270,8 +270,14 @@ fun AutomationsSettingsTab(
                                 text = buildString {
                                     if (auto.steps.isNotEmpty()) {
                                         append("${auto.steps.size} step${if (auto.steps.size == 1) "" else "s"}")
+                                        if (auto.mcpStepCount > 0) {
+                                            append(" (${auto.mcpStepCount} MCP)")
+                                        }
                                     } else {
                                         append("Prompt automation")
+                                    }
+                                    if (auto.mcpStepCount == 0 && auto.activeMCPServerIDs.isNotEmpty()) {
+                                        append(" · ${auto.activeMCPServerIDs.size} MCP")
                                     }
                                     if (schedLabel != null) append(" · $schedLabel")
                                 },

@@ -12,6 +12,7 @@ import com.novogence.novobot.automation.AutomationRunCoordinator
 import com.novogence.novobot.automation.AutomationScheduler
 import com.novogence.novobot.data.models.APIProviderConfig
 import com.novogence.novobot.data.models.AppConfig
+import com.novogence.novobot.data.models.AutomationMcpHelper
 import com.novogence.novobot.data.models.ChatAttachment
 import com.novogence.novobot.data.models.ChatMessage
 import com.novogence.novobot.data.models.Conversation
@@ -195,6 +196,15 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     private val bootstrapCompleted = CompletableDeferred<Unit>()
     private val pendingScheduledAutomationIds = ArrayDeque<String>()
     private var activeScheduledAutomationId: String? = null
+    private var pendingChatToolRestore: ChatToolSettingsSnapshot? = null
+    private val temporarilyConnectedDisabledMcpIds = mutableSetOf<String>()
+
+    private data class ChatToolSettingsSnapshot(
+        val activeSkillIDs: Set<String>,
+        val webSearchEnabled: Boolean,
+        val phoneUseEnabled: Boolean,
+        val activeMCPServerIDs: Set<String>
+    )
 
     init {
         viewModelScope.launch {
@@ -810,7 +820,11 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     fun sendMessage() = sendMessageInternal(responseFooter = null)
 
-    private fun sendMessageInternal(responseFooter: String?) {
+    private fun sendMessageInternal(
+        responseFooter: String?,
+        mcpServerConfigsOverride: List<MCPServerConfig>? = null,
+        ensureMcpServerIDs: Set<String> = emptySet()
+    ) {
         val state = _uiState.value
         val text = state.composerText.trim()
         if (text.isEmpty() && state.pendingAttachments.isEmpty()) return
@@ -860,7 +874,14 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             )
         }
 
-        startAssistantGeneration(provider, model, turnExtraSkill, responseFooter)
+        startAssistantGeneration(
+            provider = provider,
+            modelID = model,
+            extraSkill = turnExtraSkill,
+            responseFooter = responseFooter,
+            mcpServerConfigsOverride = mcpServerConfigsOverride,
+            ensureMcpServerIDs = ensureMcpServerIDs
+        )
     }
 
     fun regenerateLastResponse() {
@@ -899,6 +920,75 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 currentConversation = state.currentConversation.copy(messages = msgs)
             )
         }
+        restoreChatToolSettingsSynchronously()
+    }
+
+    private fun captureChatToolSettingsSnapshot(): ChatToolSettingsSnapshot {
+        val cur = _uiState.value
+        return ChatToolSettingsSnapshot(
+            activeSkillIDs = cur.activeSkillIDs,
+            webSearchEnabled = cur.webSearchEnabled,
+            phoneUseEnabled = cur.phoneUseEnabled,
+            activeMCPServerIDs = cur.activeMCPServerIDs
+        )
+    }
+
+    private fun restoreChatToolSettingsSynchronously() {
+        val snapshot = pendingChatToolRestore ?: return
+        pendingChatToolRestore = null
+        _uiState.update { cur ->
+            cur.copy(
+                activeSkillIDs = snapshot.activeSkillIDs,
+                webSearchEnabled = snapshot.webSearchEnabled,
+                phoneUseEnabled = snapshot.phoneUseEnabled,
+                activeMCPServerIDs = snapshot.activeMCPServerIDs
+            )
+        }
+    }
+
+    private suspend fun cleanupTemporarilyConnectedMcpServers() {
+        val toDisconnect = temporarilyConnectedDisabledMcpIds.toList()
+        if (toDisconnect.isEmpty()) return
+        temporarilyConnectedDisabledMcpIds.clear()
+        for (id in toDisconnect) {
+            runCatching { mcpManager.disconnectServer(id) }
+        }
+        val snapshots = runCatching {
+            mcpManager.allSnapshots(_uiState.value.config.mcpServers.map { it.id })
+        }.getOrNull()
+        if (snapshots != null) {
+            _uiState.update { it.copy(mcpSnapshots = snapshots) }
+        }
+    }
+
+    private suspend fun ensureMcpServersConnectedForRun(
+        serverIDs: Set<String>,
+        effectiveServerConfigs: List<MCPServerConfig>
+    ) {
+        if (serverIDs.isEmpty()) return
+        val persistedConfigById = _uiState.value.config.mcpServers.associateBy { it.id }
+        val effectiveById = effectiveServerConfigs.associateBy { it.id }
+        val updatedSnapshots = _uiState.value.mcpSnapshots.toMutableMap()
+        var changed = false
+
+        for (id in serverIDs) {
+            val effectiveCfg = effectiveById[id] ?: continue
+            if (mcpManager.isServerConnected(id)) continue
+            val wasDisabledInSettings = persistedConfigById[id]?.enabled == false
+            val snap = withTimeoutOrNull(15_000L) {
+                runCatching { mcpManager.connectServer(effectiveCfg) }.getOrNull()
+            }
+            if (snap != null) {
+                updatedSnapshots[id] = snap
+                changed = true
+                if (wasDisabledInSettings) {
+                    temporarilyConnectedDisabledMcpIds.add(id)
+                }
+            }
+        }
+        if (changed) {
+            _uiState.update { it.copy(mcpSnapshots = updatedSnapshots) }
+        }
     }
 
     fun resolveToolApproval(approved: Boolean) {
@@ -912,7 +1002,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         provider: APIProviderConfig,
         modelID: String,
         extraSkill: SkillDefinition? = null,
-        responseFooter: String? = null
+        responseFooter: String? = null,
+        mcpServerConfigsOverride: List<MCPServerConfig>? = null,
+        ensureMcpServerIDs: Set<String> = emptySet()
     ) {
         val state = _uiState.value
         val history = state.currentConversation.messages
@@ -920,6 +1012,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         if (extraSkill != null && skillsForTurn.none { it.id == extraSkill.id }) {
             skillsForTurn.add(extraSkill)
         }
+        val effectiveMcpConfigs = mcpServerConfigsOverride ?: state.config.mcpServers
 
         val runConfig = ChatRunConfiguration(
             provider = provider,
@@ -929,7 +1022,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             phoneUseEnabled = state.phoneUseEnabled,
             phoneUseVisionScreenshots = state.config.phoneUseVisionScreenshots,
             webSearchEnabled = state.webSearchEnabled,
-            mcpServerConfigs = state.config.mcpServers,
+            mcpServerConfigs = effectiveMcpConfigs,
             activeMCPServerIDs = state.activeMCPServerIDs,
             activeSkills = skillsForTurn,
             defaultSourceDir = state.config.defaultSourceDir,
@@ -954,6 +1047,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             var wasCancelled = false
 
             try {
+                if (ensureMcpServerIDs.isNotEmpty()) {
+                    ensureMcpServersConnectedForRun(ensureMcpServerIDs, effectiveMcpConfigs)
+                }
                 val finalMsg = orchestrator.runAssistantTurn(
                     history = history,
                     config = runConfig,
@@ -1082,6 +1178,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     )
                 }
                 generationJob = null
+                restoreChatToolSettingsSynchronously()
+                cleanupTemporarilyConnectedMcpServers()
                 persistCurrentIfSaved()
                 if (!_uiState.value.currentConversation.isTemporary) {
                     reloadSidebar()
@@ -1305,6 +1403,26 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     fun isPhoneUseToolName(toolName: String): Boolean = phoneUseExecutor.isPhoneUseTool(toolName)
 
+    fun savableStepCounts(message: ChatMessage): Pair<Int, Int> {
+        val state = _uiState.value
+        var phoneCount = 0
+        var mcpCount = 0
+        for (call in message.toolCalls) {
+            if (phoneUseExecutor.isPhoneUseTool(call.toolName)) {
+                phoneCount += 1
+            } else if (AutomationMcpHelper.isMcpToolCall(
+                    call = call,
+                    isPhoneUseTool = { phoneUseExecutor.isPhoneUseTool(it) },
+                    mcpServers = state.config.mcpServers,
+                    mcpSnapshots = state.mcpSnapshots
+                )
+            ) {
+                mcpCount += 1
+            }
+        }
+        return phoneCount to mcpCount
+    }
+
     private fun originalPromptForMessage(message: ChatMessage): String {
         val msgs = _uiState.value.currentConversation.messages
         val idx = msgs.indexOfFirst { it.id == message.id }
@@ -1332,8 +1450,22 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         if (model.isBlank()) return fallback
         val userPrompt = originalPromptForMessage(message)
         val stepsSummary = message.toolCalls
-            .filter { phoneUseExecutor.isPhoneUseTool(it.toolName) }
-            .joinToString("; ") { it.displayName.ifBlank { phoneUseExecutor.displayNameFor(it.toolName) } }
+            .filter { call ->
+                phoneUseExecutor.isPhoneUseTool(call.toolName) ||
+                    AutomationMcpHelper.isMcpToolCall(
+                        call = call,
+                        isPhoneUseTool = { phoneUseExecutor.isPhoneUseTool(it) },
+                        mcpServers = state.config.mcpServers,
+                        mcpSnapshots = state.mcpSnapshots
+                    )
+            }
+            .joinToString("; ") { call ->
+                if (phoneUseExecutor.isPhoneUseTool(call.toolName)) {
+                    call.displayName.ifBlank { phoneUseExecutor.displayNameFor(call.toolName) }
+                } else {
+                    call.displayName.ifBlank { AutomationMcpHelper.extractRawMcpToolName(call.toolName) }
+                }
+            }
         val promptText = buildString {
             append("Automation task: ")
             append(userPrompt.ifBlank { fallback })
@@ -1359,33 +1491,76 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     fun saveAutomationFromMessage(name: String, message: ChatMessage) {
         val cleaned = name.trim()
         if (cleaned.isEmpty()) return
-        val phoneSteps = message.toolCalls
-            .filter { phoneUseExecutor.isPhoneUseTool(it.toolName) }
-            .map {
-                SavedAutomationStep(
-                    toolName = it.toolName,
-                    displayName = it.displayName.ifBlank { phoneUseExecutor.displayNameFor(it.toolName) },
-                    argumentsJSON = it.replayArgumentsJSON ?: it.argumentsJSON
+        val curState = _uiState.value
+        val savedSteps = mutableListOf<SavedAutomationStep>()
+        val usedMcpServerIDs = linkedSetOf<String>()
+        val usedMcpToolNames = linkedSetOf<String>()
+
+        for (call in message.toolCalls) {
+            if (phoneUseExecutor.isPhoneUseTool(call.toolName)) {
+                savedSteps.add(
+                    SavedAutomationStep(
+                        toolName = call.toolName,
+                        displayName = call.displayName.ifBlank { phoneUseExecutor.displayNameFor(call.toolName) },
+                        argumentsJSON = call.replayArgumentsJSON ?: call.argumentsJSON,
+                        source = "Phone-Use",
+                        mcpServerID = null
+                    )
+                )
+            } else if (AutomationMcpHelper.isMcpToolCall(
+                    call = call,
+                    isPhoneUseTool = { phoneUseExecutor.isPhoneUseTool(it) },
+                    mcpServers = curState.config.mcpServers,
+                    mcpSnapshots = curState.mcpSnapshots
+                )
+            ) {
+                val resolvedServerId = AutomationMcpHelper.resolveServerIdForToolCall(
+                    call = call,
+                    mcpServers = curState.config.mcpServers,
+                    mcpSnapshots = curState.mcpSnapshots
+                )
+                if (resolvedServerId != null) {
+                    usedMcpServerIDs.add(resolvedServerId)
+                }
+                usedMcpToolNames.add(call.toolName)
+                savedSteps.add(
+                    SavedAutomationStep(
+                        toolName = call.toolName,
+                        displayName = call.displayName.ifBlank {
+                            AutomationMcpHelper.extractRawMcpToolName(call.toolName)
+                        },
+                        argumentsJSON = call.replayArgumentsJSON ?: call.argumentsJSON,
+                        source = call.source.ifBlank { "MCP" },
+                        mcpServerID = resolvedServerId
+                    )
                 )
             }
+        }
+
         val fullPrompt = originalPromptForMessage(message)
-        if (phoneSteps.isEmpty() && fullPrompt.isBlank()) {
+        if (savedSteps.isEmpty() && fullPrompt.isBlank()) {
             showToast("No prompt or steps found to save")
             return
         }
-        val curState = _uiState.value
+        val combinedMcpServerIDs = (usedMcpServerIDs + curState.activeMCPServerIDs).distinct()
         val item = SavedAutomation(
             name = cleaned,
             prompt = fullPrompt,
-            steps = phoneSteps,
+            steps = savedSteps,
             skillIDs = curState.activeSkillIDs.toList(),
             webSearchEnabled = curState.webSearchEnabled,
-            activeMCPServerIDs = curState.activeMCPServerIDs.toList(),
+            activeMCPServerIDs = combinedMcpServerIDs,
+            mcpToolNames = usedMcpToolNames.toList(),
             hasSavedRunContext = true
         )
         viewModelScope.launch {
-            val toastLabel = if (phoneSteps.isNotEmpty()) {
-                "Saved automation \"$cleaned\" (${phoneSteps.size} steps)"
+            val toastLabel = if (savedSteps.isNotEmpty()) {
+                val mcpCount = savedSteps.count { it.isMcpTool }
+                if (mcpCount > 0) {
+                    "Saved automation \"$cleaned\" (${savedSteps.size} steps, $mcpCount MCP)"
+                } else {
+                    "Saved automation \"$cleaned\" (${savedSteps.size} steps)"
+                }
             } else {
                 "Saved automation \"$cleaned\""
             }
@@ -1504,16 +1679,15 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             }
 
             // Ensure required MCP servers are connected on cold start.
-            val neededMcpIds = if (existing.hasSavedRunContext) {
-                existing.activeMCPServerIDs.toSet()
-            } else {
-                _uiState.value.config.mcpServers.filter { it.enabled }.map { it.id }.toSet()
-            }
-            if (neededMcpIds.isNotEmpty() && neededMcpIds.any { it !in _uiState.value.mcpSnapshots }) {
+            val mcpContext = AutomationMcpHelper.resolveEffectiveMcpContext(
+                automation = existing,
+                configuredServers = _uiState.value.config.mcpServers,
+                currentChatActiveServerIDs = _uiState.value.activeMCPServerIDs
+            )
+            if (mcpContext.activeServerIDs.isNotEmpty() &&
+                mcpContext.activeServerIDs.any { !mcpManager.isServerConnected(it) }
+            ) {
                 withTimeoutOrNull(15_000L) { mcpSyncJob?.join() }
-                if (neededMcpIds.any { it !in _uiState.value.mcpSnapshots }) {
-                    withTimeoutOrNull(15_000L) { syncMCPServers() }
-                }
             }
 
             runSavedAutomation(existing, fromSchedule = true)
@@ -1547,50 +1721,59 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             showToast("Another task is currently running")
             return
         }
+        val initialState = _uiState.value
+        val mcpContext = AutomationMcpHelper.resolveEffectiveMcpContext(
+            automation = automation,
+            configuredServers = initialState.config.mcpServers,
+            currentChatActiveServerIDs = initialState.activeMCPServerIDs
+        )
+        val savedSkillIDSet = automation.skillIDs.toSet()
+        val resolvedSkillIDs = if (automation.hasSavedRunContext) {
+            initialState.availableSkills.map { it.id }.filter { it in savedSkillIDSet }.toSet()
+        } else {
+            initialState.activeSkillIDs
+        }
+        val resolvedSkills = initialState.availableSkills.filter { it.id in resolvedSkillIDs }
+        val resolvedWebSearch = if (automation.hasSavedRunContext) {
+            automation.webSearchEnabled
+        } else {
+            initialState.webSearchEnabled
+        }
+
         if (automation.steps.isEmpty()) {
             if (automation.prompt.isNotBlank()) {
-                var usedSkills: List<SkillDefinition> = emptyList()
+                pendingChatToolRestore = captureChatToolSettingsSnapshot()
                 _uiState.update { cur ->
-                    val nextSkillIDs = if (automation.hasSavedRunContext) {
-                        val savedSet = automation.skillIDs.toSet()
-                        cur.availableSkills.map { it.id }.filter { it in savedSet }.toSet()
-                    } else cur.activeSkillIDs
-                    usedSkills = cur.availableSkills.filter { it.id in nextSkillIDs }
-                    val nextWebSearch = if (automation.hasSavedRunContext) {
-                        automation.webSearchEnabled
-                    } else cur.webSearchEnabled
-                    val nextMcpIDs = if (automation.hasSavedRunContext) {
-                        val savedSet = automation.activeMCPServerIDs.toSet()
-                        cur.config.mcpServers.map { it.id }.filter { it in savedSet }.toSet()
-                    } else cur.activeMCPServerIDs
                     cur.copy(
                         composerText = automation.prompt,
-                        activeSkillIDs = nextSkillIDs,
-                        webSearchEnabled = nextWebSearch,
-                        activeMCPServerIDs = nextMcpIDs,
+                        activeSkillIDs = resolvedSkillIDs,
+                        webSearchEnabled = resolvedWebSearch,
+                        activeMCPServerIDs = mcpContext.activeServerIDs,
                         showingSettings = false
                     )
                 }
                 activeScheduledAutomationId = if (fromSchedule) automation.id else null
-                sendMessageInternal(responseFooter = "_${formatSkillsUsedLine(usedSkills)}_")
-                if (fromSchedule && !_uiState.value.isGenerating && activeScheduledAutomationId == automation.id) {
-                    activeScheduledAutomationId = null
-                    val err = _uiState.value.errorBanner ?: "Unable to start task (check provider/model)"
-                    recordScheduledRunStatus(automation.id, "Failed: ${err.take(120)}")
-                    drainNextPendingScheduledAutomation()
+                sendMessageInternal(
+                    responseFooter = "_${formatSkillsUsedLine(resolvedSkills)}_",
+                    mcpServerConfigsOverride = mcpContext.effectiveServerConfigs,
+                    ensureMcpServerIDs = mcpContext.activeServerIDs
+                )
+                if (!_uiState.value.isGenerating) {
+                    restoreChatToolSettingsSynchronously()
+                    if (fromSchedule && activeScheduledAutomationId == automation.id) {
+                        activeScheduledAutomationId = null
+                        val err = _uiState.value.errorBanner ?: "Unable to start task (check provider/model)"
+                        recordScheduledRunStatus(automation.id, "Failed: ${err.take(120)}")
+                        drainNextPendingScheduledAutomation()
+                    }
                 }
             }
             return
         }
 
-        val initialState = _uiState.value
-        val savedSkillIDSet = automation.skillIDs.toSet()
-        val resolvedSkills = if (automation.hasSavedRunContext) {
-            initialState.availableSkills.filter { it.id in savedSkillIDSet }
-        } else {
-            initialState.activeSkills
-        }
+        pendingChatToolRestore = captureChatToolSettingsSnapshot()
         val skillsFooter = "_${formatSkillsUsedLine(resolvedSkills)}_"
+        val hasPhoneSteps = automation.hasPhoneUseSteps
 
         val userMsg = ChatMessage(
             role = MessageRole.user,
@@ -1608,6 +1791,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 showingSettings = false,
                 isGenerating = true,
                 errorBanner = null,
+                activeSkillIDs = resolvedSkillIDs,
+                webSearchEnabled = resolvedWebSearch,
+                activeMCPServerIDs = mcpContext.activeServerIDs,
                 currentConversation = cur.currentConversation.copy(
                     messages = cur.currentConversation.messages + userMsg + assistantMsg,
                     updatedAtEpochMs = System.currentTimeMillis()
@@ -1616,8 +1802,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         generationJob = viewModelScope.launch {
-            phoneUseExecutor.resetSession()
-            val overlay = NovoBotAccessibilityService.instance?.overlay
+            if (hasPhoneSteps) {
+                phoneUseExecutor.resetSession()
+            }
+            val overlay = if (hasPhoneSteps) NovoBotAccessibilityService.instance?.overlay else null
             if (overlay != null) {
                 overlay.onStopRequested = { stopGeneration() }
                 overlay.show("Automation: ${automation.name}")
@@ -1625,20 +1813,48 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             var completedCount = 0
             var failedStepNote: String? = null
             var wasCancelled = false
-            var latestStepOutput = ""
+            val replayedStepOutputs = mutableListOf<String>()
             var aiTurnRan = false
             var aiTurnSucceeded = false
             val replayedToolCalls = mutableListOf<ToolCallRecord>()
 
             try {
+                if (mcpContext.activeServerIDs.isNotEmpty()) {
+                    ensureMcpServersConnectedForRun(mcpContext.activeServerIDs, mcpContext.effectiveServerConfigs)
+                }
+
                 for ((idx, step) in automation.steps.withIndex()) {
                     val callID = "auto_${automation.id.take(6)}_$idx"
-                    val riskReason = phoneUseExecutor.checkRisk(step.toolName, step.argumentsJSON)
+                    val isMcpStep = step.isMcpTool
+                    val effectiveServerCfg = if (isMcpStep) {
+                        val prefixMatch = mcpContext.effectiveServerConfigs.firstOrNull { srv ->
+                            step.toolName.startsWith("mcp_${srv.sanitizedKey}__")
+                        }
+                        step.mcpServerID?.let { sid ->
+                            mcpContext.effectiveServerConfigs.firstOrNull { it.id == sid }
+                        } ?: prefixMatch ?: mcpContext.effectiveServerConfigs.firstOrNull {
+                            it.name.equals(step.source, ignoreCase = true)
+                        }
+                    } else null
+
+                    val riskReason = if (isMcpStep) {
+                        if (effectiveServerCfg?.requireApproval == true) {
+                            "MCP server \"${effectiveServerCfg.name}\" requires approval before running ${step.displayName}."
+                        } else null
+                    } else {
+                        phoneUseExecutor.checkRisk(step.toolName, step.argumentsJSON)
+                    }
+                    val stepSource = if (isMcpStep) {
+                        effectiveServerCfg?.name ?: step.source.ifBlank { "MCP" }
+                    } else {
+                        "Automation"
+                    }
+
                     var record = ToolCallRecord(
                         id = callID,
                         toolName = step.toolName,
                         displayName = step.displayName,
-                        source = "Automation",
+                        source = stepSource,
                         argumentsJSON = step.argumentsJSON,
                         status = if (riskReason != null) ToolCallStatus.pendingApproval else ToolCallStatus.running
                     )
@@ -1654,7 +1870,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                                     request = ToolApprovalRequest(
                                         toolCallID = callID,
                                         toolDisplayName = step.displayName,
-                                        serverName = "Automation",
+                                        serverName = stepSource,
                                         argumentsJSON = step.argumentsJSON,
                                         riskSummary = riskReason
                                     ),
@@ -1665,7 +1881,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                         }
                         if (useOverlay) {
                             overlay.showApprovalModal(
-                                title = "Confirm Sensitive Automation Step?",
+                                title = if (isMcpStep) "Approve MCP Automation Step?" else "Confirm Sensitive Automation Step?",
                                 subtitle = "${automation.name} -> ${step.displayName}",
                                 riskSummary = riskReason,
                                 argumentsJSON = step.argumentsJSON,
@@ -1714,20 +1930,31 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
                     val start = System.currentTimeMillis()
                     overlay?.updateStatus("Step ${idx + 1}/${automation.steps.size}: ${step.displayName}")
-                    val res = phoneUseExecutor.execute(
-                        name = step.toolName,
-                        argumentsJSON = step.argumentsJSON,
-                        includeVisionScreenshots = false,
-                        onStatusUpdate = { s -> overlay?.updateStatus("Step ${idx + 1}/${automation.steps.size}: $s") }
-                    )
+                    val (stepOutput, stepIsError) = if (isMcpStep) {
+                        val mcpRes = mcpManager.executeToolWithFallback(
+                            qualifiedName = step.toolName,
+                            fallbackToolName = step.displayName,
+                            serverID = step.mcpServerID ?: effectiveServerCfg?.id,
+                            argumentsJSON = step.argumentsJSON
+                        )
+                        mcpRes.output to mcpRes.isError
+                    } else {
+                        val res = phoneUseExecutor.execute(
+                            name = step.toolName,
+                            argumentsJSON = step.argumentsJSON,
+                            includeVisionScreenshots = false,
+                            onStatusUpdate = { s -> overlay?.updateStatus("Step ${idx + 1}/${automation.steps.size}: $s") }
+                        )
+                        res.output to res.isError
+                    }
                     record = record.copy(
-                        output = res.output,
-                        isError = res.isError,
-                        status = if (res.isError) ToolCallStatus.failed else ToolCallStatus.completed,
+                        output = stepOutput,
+                        isError = stepIsError,
+                        status = if (stepIsError) ToolCallStatus.failed else ToolCallStatus.completed,
                         durationMs = (System.currentTimeMillis() - start).toInt()
                     )
-                    if (res.output.isNotBlank()) {
-                        latestStepOutput = res.output
+                    if (stepOutput.isNotBlank()) {
+                        replayedStepOutputs.add("[Step ${idx + 1} - ${step.displayName} ($stepSource)]\n${stepOutput.take(3000)}")
                     }
                     replayedToolCalls.add(record)
                     assistantMsg = assistantMsg.copy(
@@ -1735,8 +1962,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     )
                     updateAssistantMessageInState(assistantMsg)
 
-                    if (res.isError) {
-                        failedStepNote = "Stopped at step ${idx + 1} (${step.displayName}): ${res.output.lineSequence().firstOrNull().orEmpty()}"
+                    if (stepIsError) {
+                        failedStepNote = "Stopped at step ${idx + 1} (${step.displayName}): ${stepOutput.lineSequence().firstOrNull().orEmpty()}"
                         break
                     }
                     completedCount += 1
@@ -1755,48 +1982,39 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     } else {
                         "All $completedCount/${automation.steps.size} saved steps completed successfully."
                     }
-                    val trimmedOutput = latestStepOutput.take(6000)
+                    val combinedOutputs = replayedStepOutputs.joinToString("\n\n").take(8000)
                     val intentPrompt = buildString {
                         appendLine("You are completing a saved automation named \"${automation.name}\".")
                         appendLine("Original user request / intent:")
                         appendLine(automation.prompt)
                         appendLine()
                         appendLine("Step replay status: $stepStatusLine")
-                        if (trimmedOutput.isNotBlank()) {
+                        if (combinedOutputs.isNotBlank()) {
                             appendLine()
-                            appendLine("Latest screen / tool output after replaying the steps:")
-                            appendLine(trimmedOutput)
+                            appendLine("Replayed step / tool outputs:")
+                            appendLine(combinedOutputs)
                         }
-                        appendLine()
-                        appendLine("Full-list rule: Whenever the request involves a list or multiple items (listing, collecting, counting, comparing, summarizing all entries, or finding cheapest/highest/best), ALWAYS call `scroll_and_collect` with `direction=\"down\"` (never `\"up\"` when reading down a list; `\"down\"` reveals items below, not finger swipe direction) to scroll the entire page/screen all the way to the end—do NOT stop at the initial screen just because one or more items are already visible.")
+                        if (hasPhoneSteps) {
+                            appendLine()
+                            appendLine("Full-list rule: Whenever the request involves a list or multiple items (listing, collecting, counting, comparing, summarizing all entries, or finding cheapest/highest/best), ALWAYS call `scroll_and_collect` with `direction=\"down\"` (never `\"up\"` when reading down a list; `\"down\"` reveals items below, not finger swipe direction) to scroll the entire page/screen all the way to the end—do NOT stop at the initial screen just because one or more items are already visible.")
+                        }
                         appendLine()
                         if (failedStepNote != null) {
-                            append("Recover from the failure using phone-use tools if needed and complete the user's original request.")
+                            append("Recover from the failure using available tools if needed and complete the user's original request.")
                         } else {
-                            append("Fulfill the user's original request now based on the latest screen/output. Only call more phone-use tools if further steps are still needed.")
+                            append("Fulfill the user's original request now based on the replayed outputs above. Only call additional tools if further steps are still needed.")
                         }
-                    }
-                    val resolvedWebSearch = if (automation.hasSavedRunContext) {
-                        automation.webSearchEnabled
-                    } else {
-                        curState.webSearchEnabled
-                    }
-                    val savedMcpIDSet = automation.activeMCPServerIDs.toSet()
-                    val resolvedMcpIDs = if (automation.hasSavedRunContext) {
-                        curState.config.mcpServers.map { it.id }.filter { it in savedMcpIDSet }.toSet()
-                    } else {
-                        curState.activeMCPServerIDs
                     }
                     val runConfig = ChatRunConfiguration(
                         provider = provider,
                         apiKey = curState.apiKeys[provider.id],
                         modelID = modelID,
                         generation = curState.config.generation.copy(reasoningLevel = curState.effectiveReasoningLevel),
-                        phoneUseEnabled = true,
+                        phoneUseEnabled = hasPhoneSteps || initialState.phoneUseEnabled,
                         phoneUseVisionScreenshots = curState.config.phoneUseVisionScreenshots,
                         webSearchEnabled = resolvedWebSearch,
-                        mcpServerConfigs = curState.config.mcpServers,
-                        activeMCPServerIDs = resolvedMcpIDs,
+                        mcpServerConfigs = mcpContext.effectiveServerConfigs,
+                        activeMCPServerIDs = mcpContext.activeServerIDs,
                         activeSkills = resolvedSkills,
                         defaultSourceDir = curState.config.defaultSourceDir,
                         defaultDestinationDir = curState.config.defaultDestinationDir,
@@ -1906,7 +2124,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     if (succeeded) {
                         playCompletionDing()
                     }
-                    overlay?.bringNovoBotToFront()
+                    if (hasPhoneSteps) {
+                        overlay?.bringNovoBotToFront()
+                    }
                 }
                 _uiState.update { cur ->
                     cur.copy(
@@ -1916,6 +2136,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     )
                 }
                 generationJob = null
+                restoreChatToolSettingsSynchronously()
+                cleanupTemporarilyConnectedMcpServers()
                 persistCurrentIfSaved()
                 if (fromSchedule) {
                     val statusText = when {

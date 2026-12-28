@@ -1613,5 +1613,93 @@ class NovoBotUnitTests {
         coord.onActivityStopped()
         assertEquals(false, coord.isActivityInForeground)
     }
+
+    @Test
+    fun savedAutomationMcpStepsAndEffectiveRunContextOverrideChatOffState() {
+        val workspaceServer = com.novogence.novobot.data.models.MCPServerConfig(
+            id = "srv-ws",
+            name = "Google Workspace",
+            enabled = false, // Disabled in settings
+            url = "https://mcp.example.com",
+            disabledTools = setOf("search_gmail_messages", "delete_file")
+        )
+        val otherServer = com.novogence.novobot.data.models.MCPServerConfig(
+            id = "srv-other",
+            name = "Weather",
+            enabled = true,
+            url = "https://weather.example.com"
+        )
+        val qualifiedGmail = com.novogence.novobot.services.mcp.MCPClient.qualifiedToolName(
+            workspaceServer.sanitizedKey,
+            "search_gmail_messages"
+        )
+        assertEquals("mcp_google_workspace__search_gmail_messages", qualifiedGmail)
+
+        val mcpCall = com.novogence.novobot.data.models.ToolCallRecord(
+            id = "tc-1",
+            toolName = qualifiedGmail,
+            displayName = "search_gmail_messages",
+            source = "Google Workspace",
+            argumentsJSON = """{"query":"is:unread"}"""
+        )
+        val phoneCall = com.novogence.novobot.data.models.ToolCallRecord(
+            id = "tc-2",
+            toolName = "open_app",
+            displayName = "Open App",
+            source = "Phone-Use",
+            argumentsJSON = """{"package":"com.example"}"""
+        )
+        val helper = com.novogence.novobot.data.models.AutomationMcpHelper
+        val isPhone = { name: String -> name == "open_app" }
+        assertTrue(helper.isMcpToolCall(mcpCall, isPhone, listOf(workspaceServer, otherServer), emptyMap()))
+        assertEquals(false, helper.isMcpToolCall(phoneCall, isPhone, listOf(workspaceServer, otherServer), emptyMap()))
+        assertEquals("srv-ws", helper.resolveServerIdForToolCall(mcpCall, listOf(workspaceServer, otherServer), emptyMap()))
+        assertEquals("search_gmail_messages", helper.extractRawMcpToolName(qualifiedGmail))
+
+        val automation = SavedAutomation(
+            id = "auto-mcp",
+            name = "Unread Mail Check",
+            prompt = "Summarize unread emails",
+            steps = listOf(
+                SavedAutomationStep(
+                    toolName = qualifiedGmail,
+                    displayName = "search_gmail_messages",
+                    argumentsJSON = """{"query":"is:unread"}""",
+                    source = "Google Workspace",
+                    mcpServerID = "srv-ws"
+                )
+            ),
+            activeMCPServerIDs = listOf("srv-ws"),
+            mcpToolNames = listOf(qualifiedGmail),
+            hasSavedRunContext = true
+        )
+        assertEquals(1, automation.mcpStepCount)
+        assertEquals(0, automation.phoneStepCount)
+        assertEquals(false, automation.hasPhoneUseSteps)
+
+        // Even when ALL MCP servers are turned OFF in the current chat window (emptySet()),
+        // resolveEffectiveMcpContext activates srv-ws and un-disables the saved tool without mutating original configs.
+        val resolved = helper.resolveEffectiveMcpContext(
+            automation = automation,
+            configuredServers = listOf(workspaceServer, otherServer),
+            currentChatActiveServerIDs = emptySet()
+        )
+        assertEquals(setOf("srv-ws"), resolved.activeServerIDs)
+        val effectiveWs = resolved.effectiveServerConfigs.first { it.id == "srv-ws" }
+        assertEquals(true, effectiveWs.enabled)
+        assertEquals(false, "search_gmail_messages" in effectiveWs.disabledTools)
+        assertEquals(true, "delete_file" in effectiveWs.disabledTools)
+        // Original persisted config remains untouched!
+        assertEquals(false, workspaceServer.enabled)
+        assertEquals(true, "search_gmail_messages" in workspaceServer.disabledTools)
+
+        // JSON round-trip preserves new step & automation MCP fields
+        val json = kotlinx.serialization.json.Json { ignoreUnknownKeys = true; encodeDefaults = true }
+        val decoded = json.decodeFromString(SavedAutomation.serializer(), json.encodeToString(SavedAutomation.serializer(), automation))
+        assertEquals(listOf(qualifiedGmail), decoded.mcpToolNames)
+        assertEquals("srv-ws", decoded.steps[0].mcpServerID)
+        assertEquals("Google Workspace", decoded.steps[0].source)
+        assertTrue(decoded.steps[0].isMcpTool)
+    }
 }
 

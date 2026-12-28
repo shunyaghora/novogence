@@ -455,10 +455,11 @@ fun ChatScreen(
     }
 
     saveAutomationMessage?.let { msg ->
-        val stepCount = msg.toolCalls.count { viewModel.isPhoneUseToolName(it.toolName) }
+        val (phoneStepCount, mcpStepCount) = viewModel.savableStepCounts(msg)
         SaveAutomationDialog(
             suggestedName = viewModel.suggestedAutomationName(msg),
-            stepCount = stepCount,
+            stepCount = phoneStepCount + mcpStepCount,
+            mcpStepCount = mcpStepCount,
             canGenerateTitle = state.selectedModelID.isNotBlank(),
             onGenerateTitle = { viewModel.generateAITitleForAutomation(msg) },
             onSave = { name -> viewModel.saveAutomationFromMessage(name, msg) },

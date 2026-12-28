@@ -766,6 +766,7 @@ fun AttachmentPreviewDialog(
 fun SaveAutomationDialog(
     suggestedName: String,
     stepCount: Int,
+    mcpStepCount: Int = 0,
     canGenerateTitle: Boolean,
     onGenerateTitle: suspend () -> String,
     onSave: (String) -> Unit,
@@ -774,6 +775,17 @@ fun SaveAutomationDialog(
     var name by remember(suggestedName) { mutableStateOf(suggestedName) }
     var isGeneratingTitle by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
+    val phoneStepCount = (stepCount - mcpStepCount).coerceAtLeast(0)
+    val summaryText = when {
+        phoneStepCount > 0 && mcpStepCount > 0 ->
+            "Save these $stepCount steps ($phoneStepCount phone-use, $mcpStepCount MCP) and their MCP tools locally to replay anytime."
+        mcpStepCount > 0 ->
+            "Save these $mcpStepCount MCP step${if (mcpStepCount == 1) "" else "s"} and tools locally to replay anytime, even if MCP is turned off in chat."
+        phoneStepCount > 0 ->
+            "Save these $phoneStepCount phone-use step${if (phoneStepCount == 1) "" else "s"} locally to replay them directly anytime."
+        else ->
+            "Save this prompt and its active tools/skills locally to rerun anytime."
+    }
 
     BottomAlertDialog(
         onDismissRequest = onDismiss,
@@ -782,7 +794,7 @@ fun SaveAutomationDialog(
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(
-                    text = "Save these $stepCount phone-use step${if (stepCount == 1) "" else "s"} locally to replay them directly anytime.",
+                    text = summaryText,
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -910,8 +922,14 @@ fun AutomationsBottomSheet(
                                 text = buildString {
                                     if (auto.steps.isNotEmpty()) {
                                         append("${auto.steps.size} step${if (auto.steps.size == 1) "" else "s"}")
+                                        if (auto.mcpStepCount > 0) {
+                                            append(" (${auto.mcpStepCount} MCP)")
+                                        }
                                     } else {
                                         append("Prompt automation")
+                                    }
+                                    if (auto.mcpStepCount == 0 && auto.activeMCPServerIDs.isNotEmpty()) {
+                                        append(" · ${auto.activeMCPServerIDs.size} MCP")
                                     }
                                     if (schedLabel != null) append(" · $schedLabel")
                                 },
