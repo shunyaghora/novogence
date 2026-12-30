@@ -1932,6 +1932,226 @@ class NovoBotUnitTests {
         assertTrue(decoded.steps[0].isA2aTool)
         assertEquals(false, decoded.steps[0].isMcpTool)
     }
+
+    @Test
+    fun a2aDataPartOperatorApprovalExtractionAndRoundTrip() = kotlinx.coroutines.runBlocking {
+        val clientClass = com.novogence.novobot.services.a2a.A2AClient
+        val jsonCodec = kotlinx.serialization.json.Json { ignoreUnknownKeys = true }
+
+        // 1. Standard A2A DataPart approval request is detected and structured fields are extracted
+        val approvalTask = clientClass.parseA2AResultElement(
+            jsonCodec.parseToJsonElement(
+                """
+                {
+                  "id": "task-apr-1",
+                  "contextId": "ctx-apr-1",
+                  "status": {
+                    "state": "input-required",
+                    "message": {
+                      "kind": "message",
+                      "role": "agent",
+                      "parts": [
+                        { "kind": "text", "text": "Approval required to delete 5 staging rows." },
+                        {
+                          "kind": "data",
+                          "data": {
+                            "type": "approval_request",
+                            "approval_id": "apr-77",
+                            "action": "delete_rows",
+                            "details": { "table": "staging", "count": 5 }
+                          }
+                        }
+                      ]
+                    }
+                  }
+                }
+                """.trimIndent()
+            )
+        )
+        val extracted = clientClass.extractApprovalRequest(approvalTask, "Ops Agent")
+        assertNotNull(extracted)
+        assertEquals("apr-77", extracted!!.approvalId)
+        assertEquals("delete_rows", extracted.action)
+        assertEquals("task-apr-1", extracted.taskId)
+        assertEquals("ctx-apr-1", extracted.contextId)
+        assertTrue(extracted.promptText.contains("delete 5 staging rows"))
+        assertTrue(extracted.detailsJson.contains("\"table\": \"staging\""))
+
+        val approveData = clientClass.buildApprovalResponseData(approved = true, request = extracted)
+        assertEquals("approval_response", approveData["type"]?.jsonPrimitive?.content)
+        assertEquals("true", approveData["approved"]?.jsonPrimitive?.content)
+        assertEquals("approve", approveData["decision"]?.jsonPrimitive?.content)
+        assertEquals("apr-77", approveData["approval_id"]?.jsonPrimitive?.content)
+        assertEquals("delete_rows", approveData["action"]?.jsonPrimitive?.content)
+
+        val denyData = clientClass.buildApprovalResponseData(approved = false, request = extracted)
+        assertEquals("false", denyData["approved"]?.jsonPrimitive?.content)
+        assertEquals("deny", denyData["decision"]?.jsonPrimitive?.content)
+
+        // 2. Non-approval open-ended input-required question is NOT hijacked as an approval modal
+        val openQuestion = clientClass.parseA2AResultElement(
+            jsonCodec.parseToJsonElement(
+                """
+                {
+                  "id": "task-q-1",
+                  "contextId": "ctx-q-1",
+                  "status": {
+                    "state": "input-required",
+                    "message": {
+                      "role": "agent",
+                      "parts": [ { "kind": "text", "text": "Which airport would you like to fly from?" } ]
+                    }
+                  }
+                }
+                """.trimIndent()
+            )
+        )
+        assertNull(clientClass.extractApprovalRequest(openQuestion, "Travel Agent"))
+
+        // 3. End-to-end HTTP JSON-RPC round-trip over local ServerSocket for both Approve and Deny
+        val receivedRequests = java.util.Collections.synchronizedList(mutableListOf<String>())
+        val serverSocket = java.net.ServerSocket(0, 10, java.net.InetAddress.getByName("127.0.0.1"))
+        val port = serverSocket.localPort
+        val serverThread = Thread {
+            while (!serverSocket.isClosed) {
+                val sock = try { serverSocket.accept() } catch (_: Exception) { break }
+                try {
+                    sock.use { s ->
+                        val input = s.getInputStream()
+                        val headerBuf = StringBuilder()
+                        while (!headerBuf.endsWith("\r\n\r\n")) {
+                            val b = input.read()
+                            if (b == -1) break
+                            headerBuf.append(b.toChar())
+                        }
+                        val headerLines = headerBuf.toString().split("\r\n")
+                        val requestLine = headerLines.firstOrNull().orEmpty()
+                        val contentLength = headerLines
+                            .firstOrNull { it.startsWith("Content-Length:", ignoreCase = true) }
+                            ?.substringAfter(":")?.trim()?.toIntOrNull() ?: 0
+                        val reqBody = if (contentLength > 0) {
+                            val buf = ByteArray(contentLength)
+                            var offset = 0
+                            while (offset < contentLength) {
+                                val r = input.read(buf, offset, contentLength - offset)
+                                if (r <= 0) break
+                                offset += r
+                            }
+                            String(buf, 0, offset, Charsets.UTF_8)
+                        } else ""
+
+                        val respJson = if (requestLine.contains("agent-card.json") || requestLine.contains("agent.json")) {
+                            """{"name":"Ops Agent","url":"http://127.0.0.1:$port/rpc","protocolVersion":"0.3.0","skills":[]}"""
+                        } else {
+                            receivedRequests.add(reqBody)
+                            val rpcObj = jsonCodec.parseToJsonElement(reqBody).jsonObject
+                            val parts = rpcObj["params"]?.jsonObject?.get("message")?.jsonObject?.get("parts") as? JsonArray
+                            val dataPart = parts?.firstOrNull { it.jsonObject["data"] != null }?.jsonObject?.get("data")?.jsonObject
+                            if (dataPart == null) {
+                                """
+                                {
+                                  "jsonrpc": "2.0",
+                                  "id": 1,
+                                  "result": {
+                                    "id": "task-live-1",
+                                    "contextId": "ctx-live-1",
+                                    "status": {
+                                      "state": "input-required",
+                                      "message": {
+                                        "kind": "message",
+                                        "role": "agent",
+                                        "parts": [
+                                          { "kind": "text", "text": "Approve deployment to prod?" },
+                                          { "kind": "data", "data": { "type": "approval_request", "approval_id": "apr-live", "action": "deploy_prod", "details": { "env": "prod" } } }
+                                        ]
+                                      }
+                                    }
+                                  }
+                                }
+                                """.trimIndent()
+                            } else {
+                                val approved = dataPart["approved"]?.jsonPrimitive?.content == "true"
+                                val state = if (approved) "completed" else "rejected"
+                                val msgText = if (approved) "Deployed to prod successfully." else "Deployment cancelled by operator."
+                                """
+                                {
+                                  "jsonrpc": "2.0",
+                                  "id": 2,
+                                  "result": {
+                                    "id": "task-live-1",
+                                    "contextId": "ctx-live-1",
+                                    "status": {
+                                      "state": "$state",
+                                      "message": {
+                                        "kind": "message",
+                                        "role": "agent",
+                                        "parts": [ { "kind": "text", "text": "$msgText" } ]
+                                      }
+                                    }
+                                  }
+                                }
+                                """.trimIndent()
+                            }
+                        }
+                        val bodyBytes = respJson.toByteArray(Charsets.UTF_8)
+                        val httpResp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${bodyBytes.size}\r\nConnection: close\r\n\r\n"
+                        val out = s.getOutputStream()
+                        out.write(httpResp.toByteArray(Charsets.US_ASCII))
+                        out.write(bodyBytes)
+                        out.flush()
+                    }
+                } catch (_: Exception) {
+                }
+            }
+        }.apply { isDaemon = true; start() }
+        try {
+
+            val cfg = com.novogence.novobot.data.models.A2AAgentConfig(
+                id = "ops-1",
+                name = "Ops Agent",
+                url = "http://127.0.0.1:$port",
+                bearerToken = "test-tok"
+            )
+            val a2aClient = com.novogence.novobot.services.a2a.A2AClient(cfg)
+
+            // Approve flow
+            var seenReq: com.novogence.novobot.services.a2a.A2AApprovalRequest? = null
+            val approvedResult = a2aClient.invoke(
+                message = "Deploy latest build",
+                onRequestApproval = { req ->
+                    seenReq = req
+                    true
+                }
+            )
+            assertNotNull(seenReq)
+            assertEquals("apr-live", seenReq!!.approvalId)
+            assertEquals("deploy_prod", seenReq!!.action)
+            assertEquals(false, approvedResult.isError)
+            assertTrue(approvedResult.output.contains("Deployed to prod successfully."))
+            assertEquals(2, receivedRequests.size)
+            assertTrue(receivedRequests[1].contains("\"taskId\":\"task-live-1\""))
+            assertTrue(receivedRequests[1].contains("\"contextId\":\"ctx-live-1\""))
+            assertTrue(receivedRequests[1].contains("\"approved\":true"))
+            assertTrue(receivedRequests[1].contains("\"decision\":\"approve\""))
+            assertTrue(receivedRequests[1].contains("\"approval_id\":\"apr-live\""))
+
+            // Deny flow
+            receivedRequests.clear()
+            val deniedResult = a2aClient.invoke(
+                message = "Deploy latest build",
+                onRequestApproval = { false }
+            )
+            assertEquals(true, deniedResult.isError) // rejected state
+            assertTrue(deniedResult.output.contains("Deployment cancelled by operator."))
+            assertEquals(2, receivedRequests.size)
+            assertTrue(receivedRequests[1].contains("\"approved\":false"))
+            assertTrue(receivedRequests[1].contains("\"decision\":\"deny\""))
+        } finally {
+            runCatching { serverSocket.close() }
+            serverThread.interrupt()
+        }
+    }
 }
+
 
 

@@ -15,6 +15,7 @@ import com.novogence.novobot.data.models.ToolCallStatus
 import com.novogence.novobot.phoneuse.agent.PhoneUsePrompt
 import com.novogence.novobot.phoneuse.agent.PhoneUseToolExecutor
 import com.novogence.novobot.phoneuse.service.NovoBotAccessibilityService
+import com.novogence.novobot.services.a2a.A2AApprovalRequest
 import com.novogence.novobot.services.a2a.A2AManager
 import com.novogence.novobot.services.mcp.MCPManager
 import kotlinx.coroutines.currentCoroutineContext
@@ -638,6 +639,28 @@ class ChatOrchestrator(
                                     overlay.updateStatus(status)
                                 }
                             }
+                        },
+                        onA2AApproval = { a2aReq ->
+                            record = record.copy(status = ToolCallStatus.pendingApproval)
+                            assistantMessage = assistantMessage.copy(
+                                toolCalls = assistantMessage.toolCalls.map { if (it.id == callID) record else it }
+                            )
+                            onEvent(OrchestratorEvent.UpdateAssistantMessage(assistantMessage))
+                            val approved = onRequestApproval(
+                                ToolApprovalRequest(
+                                    toolCallID = "${callID}_a2a_${a2aReq.approvalId ?: System.currentTimeMillis()}",
+                                    toolDisplayName = a2aReq.action ?: a2aReq.agentName,
+                                    serverName = "A2A: ${a2aReq.agentName}",
+                                    argumentsJSON = a2aReq.detailsJson,
+                                    riskSummary = a2aReq.riskSummary
+                                )
+                            )
+                            record = record.copy(status = ToolCallStatus.running)
+                            assistantMessage = assistantMessage.copy(
+                                toolCalls = assistantMessage.toolCalls.map { if (it.id == callID) record else it }
+                            )
+                            onEvent(OrchestratorEvent.UpdateAssistantMessage(assistantMessage))
+                            approved
                         }
                     )
                     val toolOutput = execRes.output
@@ -849,13 +872,15 @@ class ChatOrchestrator(
         activeMCPServerIDs: Set<String>,
         a2aConfigs: List<A2AAgentConfig>,
         inferredUserGoogleEmail: String?,
-        onOverlayStatus: (String) -> Unit
+        onOverlayStatus: (String) -> Unit,
+        onA2AApproval: (suspend (A2AApprovalRequest) -> Boolean)? = null
     ): ToolExecResult {
         if (name.startsWith("a2a_") || a2aManager.resolveAgentConfig(name, a2aConfigs) != null) {
             val res = a2aManager.invokeTool(
                 toolName = name,
                 argumentsJSON = argumentsJSON,
-                configs = a2aConfigs
+                configs = a2aConfigs,
+                onRequestApproval = onA2AApproval
             )
             return ToolExecResult(res.output, res.isError, null)
         }

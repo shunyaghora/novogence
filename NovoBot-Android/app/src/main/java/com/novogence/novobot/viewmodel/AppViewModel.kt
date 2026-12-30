@@ -1077,6 +1077,57 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         pending.deferred.complete(approved)
     }
 
+    private suspend fun requestUserApproval(request: ToolApprovalRequest): Boolean {
+        val deferred = CompletableDeferred<Boolean>()
+        val overlay = NovoBotAccessibilityService.instance?.overlay
+        val useOverlay = overlay != null && NovoBotAccessibilityService.instance?.isConnectionLive() == true
+        _uiState.update {
+            it.copy(
+                pendingApproval = PendingApprovalPrompt(
+                    request = request,
+                    deferred = deferred,
+                    showingInOverlay = useOverlay
+                )
+            )
+        }
+        if (useOverlay) {
+            val title = when {
+                request.serverName == "Phone-Use" -> "Confirm Sensitive Phone Action?"
+                request.serverName.startsWith("A2A") -> "Approve External Agent Action?"
+                else -> "Approve Tool Execution?"
+            }
+            overlay.showApprovalModal(
+                title = title,
+                subtitle = "${request.serverName} -> ${request.toolDisplayName}",
+                riskSummary = request.riskSummary,
+                argumentsJSON = request.argumentsJSON,
+                onResult = { approved ->
+                    _uiState.update { cur ->
+                        if (cur.pendingApproval?.request?.toolCallID == request.toolCallID) {
+                            cur.copy(pendingApproval = null)
+                        } else cur
+                    }
+                    deferred.complete(approved)
+                },
+                onDisplayFailed = {
+                    _uiState.update { cur ->
+                        val pending = cur.pendingApproval
+                        if (pending?.request?.toolCallID == request.toolCallID) {
+                            cur.copy(pendingApproval = pending.copy(showingInOverlay = false))
+                        } else cur
+                    }
+                }
+            )
+        }
+        return try {
+            deferred.await()
+        } finally {
+            if (useOverlay) {
+                overlay?.hideApprovalModal()
+            }
+        }
+    }
+
     private fun startAssistantGeneration(
         provider: APIProviderConfig,
         modelID: String,
@@ -1169,56 +1220,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                             )
                         }
                     },
-                    onRequestApproval = { request ->
-                        val deferred = CompletableDeferred<Boolean>()
-                        val overlay = NovoBotAccessibilityService.instance?.overlay
-                        val useOverlay = overlay != null && NovoBotAccessibilityService.instance?.isConnectionLive() == true
-                        _uiState.update {
-                            it.copy(
-                                pendingApproval = PendingApprovalPrompt(
-                                    request = request,
-                                    deferred = deferred,
-                                    showingInOverlay = useOverlay
-                                )
-                            )
-                        }
-                        if (useOverlay) {
-                            val title = if (request.serverName == "Phone-Use") {
-                                "Confirm Sensitive Phone Action?"
-                            } else {
-                                "Approve Tool Execution?"
-                            }
-                            overlay.showApprovalModal(
-                                title = title,
-                                subtitle = "${request.serverName} -> ${request.toolDisplayName}",
-                                riskSummary = request.riskSummary,
-                                argumentsJSON = request.argumentsJSON,
-                                onResult = { approved ->
-                                    _uiState.update { cur ->
-                                        if (cur.pendingApproval?.request?.toolCallID == request.toolCallID) {
-                                            cur.copy(pendingApproval = null)
-                                        } else cur
-                                    }
-                                    deferred.complete(approved)
-                                },
-                                onDisplayFailed = {
-                                    _uiState.update { cur ->
-                                        val pending = cur.pendingApproval
-                                        if (pending?.request?.toolCallID == request.toolCallID) {
-                                            cur.copy(pendingApproval = pending.copy(showingInOverlay = false))
-                                        } else cur
-                                    }
-                                }
-                            )
-                        }
-                        try {
-                            deferred.await()
-                        } finally {
-                            if (useOverlay) {
-                                overlay?.hideApprovalModal()
-                            }
-                        }
-                    },
+                    onRequestApproval = { request -> requestUserApproval(request) },
                     onStopRequestedFromOverlay = {
                         stopGeneration()
                     }
@@ -1459,7 +1461,25 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     toolName = agent.qualifiedToolName,
                     argumentsJSON = argsJSON,
                     configs = listOf(effectiveAgent),
-                    preferredAgentID = agent.id
+                    preferredAgentID = agent.id,
+                    onRequestApproval = { a2aReq ->
+                        record = record.copy(status = ToolCallStatus.pendingApproval)
+                        assistantMsg = assistantMsg.copy(toolCalls = listOf(record))
+                        updateAssistantMessageInState(assistantMsg)
+                        val approved = requestUserApproval(
+                            ToolApprovalRequest(
+                                toolCallID = "${callID}_a2a_${a2aReq.approvalId ?: System.currentTimeMillis()}",
+                                toolDisplayName = a2aReq.action ?: a2aReq.agentName,
+                                serverName = "A2A: ${a2aReq.agentName}",
+                                argumentsJSON = a2aReq.detailsJson,
+                                riskSummary = a2aReq.riskSummary
+                            )
+                        )
+                        record = record.copy(status = ToolCallStatus.running)
+                        assistantMsg = assistantMsg.copy(toolCalls = listOf(record))
+                        updateAssistantMessageInState(assistantMsg)
+                        approved
+                    }
                 )
                 record = record.copy(
                     output = res.output,
@@ -2263,7 +2283,29 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                                 toolName = step.toolName,
                                 argumentsJSON = step.argumentsJSON,
                                 configs = a2aContext.effectiveAgentConfigs,
-                                preferredAgentID = step.a2aAgentID ?: effectiveA2aAgent?.id
+                                preferredAgentID = step.a2aAgentID ?: effectiveA2aAgent?.id,
+                                onRequestApproval = { a2aReq ->
+                                    record = record.copy(status = ToolCallStatus.pendingApproval)
+                                    assistantMsg = assistantMsg.copy(
+                                        toolCalls = assistantMsg.toolCalls.map { if (it.id == callID) record else it }
+                                    )
+                                    updateAssistantMessageInState(assistantMsg)
+                                    val approved = requestUserApproval(
+                                        ToolApprovalRequest(
+                                            toolCallID = "${callID}_a2a_${a2aReq.approvalId ?: System.currentTimeMillis()}",
+                                            toolDisplayName = a2aReq.action ?: a2aReq.agentName,
+                                            serverName = "A2A: ${a2aReq.agentName}",
+                                            argumentsJSON = a2aReq.detailsJson,
+                                            riskSummary = a2aReq.riskSummary
+                                        )
+                                    )
+                                    record = record.copy(status = ToolCallStatus.running)
+                                    assistantMsg = assistantMsg.copy(
+                                        toolCalls = assistantMsg.toolCalls.map { if (it.id == callID) record else it }
+                                    )
+                                    updateAssistantMessageInState(assistantMsg)
+                                    approved
+                                }
                             )
                             a2aRes.output to a2aRes.isError
                         }
@@ -2380,52 +2422,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                             )
                             updateAssistantMessageInState(assistantMsg)
                         },
-                        onRequestApproval = { request ->
-                            val deferred = CompletableDeferred<Boolean>()
-                            val useOverlay = overlay != null && NovoBotAccessibilityService.instance?.isConnectionLive() == true
-                            _uiState.update {
-                                it.copy(
-                                    pendingApproval = PendingApprovalPrompt(
-                                        request = request,
-                                        deferred = deferred,
-                                        showingInOverlay = useOverlay
-                                    )
-                                )
-                            }
-                            if (useOverlay) {
-                                overlay.showApprovalModal(
-                                    title = if (request.serverName == "Phone-Use") {
-                                        "Confirm Sensitive Phone Action?"
-                                    } else {
-                                        "Approve Tool Execution?"
-                                    },
-                                    subtitle = "${request.serverName} -> ${request.toolDisplayName}",
-                                    riskSummary = request.riskSummary,
-                                    argumentsJSON = request.argumentsJSON,
-                                    onResult = { approved ->
-                                        _uiState.update { cur ->
-                                            if (cur.pendingApproval?.request?.toolCallID == request.toolCallID) {
-                                                cur.copy(pendingApproval = null)
-                                            } else cur
-                                        }
-                                        deferred.complete(approved)
-                                    },
-                                    onDisplayFailed = {
-                                        _uiState.update { cur ->
-                                            val pending = cur.pendingApproval
-                                            if (pending?.request?.toolCallID == request.toolCallID) {
-                                                cur.copy(pendingApproval = pending.copy(showingInOverlay = false))
-                                            } else cur
-                                        }
-                                    }
-                                )
-                            }
-                            try {
-                                deferred.await()
-                            } finally {
-                                if (useOverlay) overlay.hideApprovalModal()
-                            }
-                        },
+                        onRequestApproval = { request -> requestUserApproval(request) },
                         onStopRequestedFromOverlay = { stopGeneration() }
                     )
                     aiTurnSucceeded = !finalMsg.content.contains("Reached the maximum step limit")

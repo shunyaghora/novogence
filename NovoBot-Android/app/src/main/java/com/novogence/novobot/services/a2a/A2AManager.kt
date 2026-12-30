@@ -236,7 +236,8 @@ class A2AManager {
         toolName: String,
         argumentsJSON: String,
         configs: List<A2AAgentConfig>,
-        preferredAgentID: String? = null
+        preferredAgentID: String? = null,
+        onRequestApproval: (suspend (A2AApprovalRequest) -> Boolean)? = null
     ): A2AInvocationResult {
         val targetConfig = resolveAgentConfig(toolName, configs, preferredAgentID)
             ?: return A2AInvocationResult(
@@ -278,7 +279,8 @@ class A2AManager {
             skill = skill,
             contextId = contextId,
             taskId = taskId,
-            data = data
+            data = data,
+            onRequestApproval = onRequestApproval
         )
     }
 
@@ -290,7 +292,7 @@ class A2AManager {
                 for (tool in tools) {
                     appendLine("- Tool `${tool.qualifiedName}` (${tool.agentName}): ${tool.description}")
                 }
-                append("Delegate specialized tasks to these external agents using their `a2a_*` tool when appropriate. If an agent responds with `input-required`, pass its returned `task_id` and `context_id` in your follow-up call.")
+                append("Delegate specialized tasks to these external agents using their `a2a_*` tool when appropriate. Operator approvals requested by external agents are presented directly to the user; if an agent still responds with `input-required` for additional non-approval input, ask the user and pass its returned `task_id` and `context_id` in your follow-up call.")
             }
         }
     }

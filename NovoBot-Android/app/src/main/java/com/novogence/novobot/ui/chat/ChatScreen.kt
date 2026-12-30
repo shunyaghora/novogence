@@ -869,10 +869,10 @@ private fun ApprovalModalDialog(
         },
         title = {
             Text(
-                text = if (approval.request.serverName == "Phone-Use") {
-                    "Confirm Sensitive Phone Action?"
-                } else {
-                    "Approve Tool Execution?"
+                text = when {
+                    approval.request.serverName == "Phone-Use" -> "Confirm Sensitive Phone Action?"
+                    approval.request.serverName.startsWith("A2A") -> "Approve External Agent Action?"
+                    else -> "Approve Tool Execution?"
                 },
                 style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold)
             )

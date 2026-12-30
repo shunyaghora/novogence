@@ -28,6 +28,18 @@ import java.net.URI
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicInteger
 
+data class A2AApprovalRequest(
+    val agentName: String,
+    val taskId: String?,
+    val contextId: String?,
+    val approvalId: String?,
+    val action: String?,
+    val promptText: String,
+    val riskSummary: String?,
+    val detailsJson: String,
+    val rawDataPart: JsonObject? = null
+)
+
 data class A2AInvocationResult(
     val output: String,
     val isError: Boolean,
@@ -123,13 +135,17 @@ class A2AClient(val config: A2AAgentConfig) {
 
     /**
      * Sends a message/task to the remote A2A agent and waits (or polls) for completion.
+     * When [onRequestApproval] is provided and the agent pauses in `input-required` requesting
+     * operator approval, NovoBot seeks user confirmation and sends the decision back to the same
+     * task/context via a standard A2A `DataPart` (`approved`, `decision`, `approval_id`, `action`).
      */
     suspend fun invoke(
         message: String,
         skill: String? = null,
         contextId: String? = null,
         taskId: String? = null,
-        data: JsonObject? = null
+        data: JsonObject? = null,
+        onRequestApproval: (suspend (A2AApprovalRequest) -> Boolean)? = null
     ): A2AInvocationResult = withContext(Dispatchers.IO) {
         val cleanMsg = message.trim()
         if (cleanMsg.isEmpty() && data == null) {
@@ -170,11 +186,7 @@ class A2AClient(val config: A2AAgentConfig) {
         if (response.rpcErrorCode == -32601 || response.rpcErrorCode == -32009) {
             val fallbacks = when (initialDialect) {
                 Dialect.V1 -> listOf(Dialect.V03, Dialect.V02_LEGACY)
-                Dialect.V03 -> if (response.rpcErrorCode == -32009) {
-                    listOf(Dialect.V1, Dialect.V02_LEGACY)
-                } else {
-                    listOf(Dialect.V1, Dialect.V02_LEGACY)
-                }
+                Dialect.V03 -> listOf(Dialect.V1, Dialect.V02_LEGACY)
                 Dialect.V02_LEGACY -> listOf(Dialect.V03, Dialect.V1)
             }
             for (alt in fallbacks) {
@@ -207,23 +219,81 @@ class A2AClient(val config: A2AAgentConfig) {
             isError = true
         )
 
-        // Poll if the server returned an async non-terminal task state (submitted / working).
-        if (parsed.taskId != null && isNonTerminalState(parsed.state)) {
+        val activeDialect = response.dialect
+        parsed = pollUntilSettled(endpoint, activeDialect, parsed)
+
+        // Operator approval loop: handle one or more sequential `input-required` approval requests.
+        if (onRequestApproval != null) {
+            var approvalRound = 0
+            while (approvalRound < MAX_APPROVAL_ROUNDS) {
+                val approvalReq = extractApprovalRequest(parsed, config.name) ?: break
+                approvalRound += 1
+                appendLog(
+                    "Operator approval required (round=$approvalRound, task=${approvalReq.taskId ?: "none"}, " +
+                        "action=${approvalReq.action ?: "external_action"})"
+                )
+                val approved = onRequestApproval(approvalReq)
+                appendLog("Operator decision: ${if (approved) "approved" else "denied"}")
+
+                val decisionData = buildApprovalResponseData(approved = approved, request = approvalReq)
+                val followUp = sendMessageWithDialect(
+                    endpoint = endpoint,
+                    dialect = activeDialect,
+                    message = if (approved) "approved" else "denied",
+                    skill = null,
+                    contextId = approvalReq.contextId ?: contextId,
+                    taskId = approvalReq.taskId ?: taskId,
+                    data = decisionData
+                )
+                if (followUp.errorMessage != null) {
+                    val decisionWord = if (approved) "approval" else "denial"
+                    return@withContext A2AInvocationResult(
+                        output = "A2A agent '${config.name}' failed to process operator $decisionWord: ${followUp.errorMessage}",
+                        isError = true,
+                        taskId = approvalReq.taskId,
+                        contextId = approvalReq.contextId,
+                        state = "failed"
+                    )
+                }
+                val nextParsed = followUp.parsed ?: return@withContext A2AInvocationResult(
+                    output = if (approved) {
+                        "Operator approved the action on '${config.name}', and the agent returned an empty response."
+                    } else {
+                        "Operator denied the action on '${config.name}'."
+                    },
+                    isError = false,
+                    taskId = approvalReq.taskId,
+                    contextId = approvalReq.contextId,
+                    state = if (approved) "completed" else "rejected"
+                )
+                parsed = pollUntilSettled(endpoint, activeDialect, nextParsed)
+            }
+        }
+
+        formatInvocationResult(parsed, config.name)
+    }
+
+    private suspend fun pollUntilSettled(
+        endpoint: String,
+        dialect: Dialect,
+        initial: ParsedA2AResponse
+    ): ParsedA2AResponse {
+        var current = initial
+        if (current.taskId != null && isNonTerminalState(current.state)) {
             val pollDeadline = System.currentTimeMillis() + POLL_TIMEOUT_MS
             var pollDelayMs = 800L
-            while (System.currentTimeMillis() < pollDeadline && isNonTerminalState(parsed.state)) {
+            while (System.currentTimeMillis() < pollDeadline && isNonTerminalState(current.state)) {
                 delay(pollDelayMs)
                 pollDelayMs = (pollDelayMs * 1.4).toLong().coerceAtMost(4_000L)
-                val polled = pollTask(endpoint, response.dialect, parsed.taskId!!)
+                val polled = pollTask(endpoint, dialect, current.taskId!!)
                 if (polled != null) {
-                    parsed = polled
+                    current = polled
                 } else {
                     break
                 }
             }
         }
-
-        formatInvocationResult(parsed, config.name)
+        return current
     }
 
     private enum class Dialect { V03, V1, V02_LEGACY }
@@ -382,6 +452,7 @@ class A2AClient(val config: A2AAgentConfig) {
         // Merge streamed artifacts/messages into a synthetic final envelope if multiple SSE frames arrived.
         if (events.size == 1) return events.first()
         val combinedTexts = linkedSetOf<String>()
+        val combinedDataParts = mutableListOf<JsonObject>()
         var lastTaskId: String? = null
         var lastContextId: String? = null
         var lastState: String? = null
@@ -392,7 +463,11 @@ class A2AClient(val config: A2AAgentConfig) {
             if (p.taskId != null) lastTaskId = p.taskId
             if (p.contextId != null) lastContextId = p.contextId
             if (p.state != null) lastState = p.state
-            combinedTexts.addAll(p.texts)
+            val dataStrings = p.dataParts.map { it.toString() }.toSet()
+            combinedTexts.addAll(p.texts.filterNot { it in dataStrings })
+            for (dp in p.dataParts) {
+                if (dp !in combinedDataParts) combinedDataParts.add(dp)
+            }
         }
         return buildJsonObject {
             put("jsonrpc", JsonPrimitive("2.0"))
@@ -410,6 +485,12 @@ class A2AClient(val config: A2AAgentConfig) {
                                     put("text", JsonPrimitive(t))
                                 })
                             }
+                            combinedDataParts.forEach { dp ->
+                                add(buildJsonObject {
+                                    put("kind", JsonPrimitive("data"))
+                                    put("data", dp)
+                                })
+                            }
                         })
                     })
                 })
@@ -419,9 +500,12 @@ class A2AClient(val config: A2AAgentConfig) {
 
     companion object {
         private const val POLL_TIMEOUT_MS = 90_000L
+        private const val MAX_APPROVAL_ROUNDS = 10
+        private val prettyPrintJson = Json { prettyPrint = true }
 
         internal data class ParsedA2AResponse(
             val texts: List<String> = emptyList(),
+            val dataParts: List<JsonObject> = emptyList(),
             val taskId: String? = null,
             val contextId: String? = null,
             val state: String? = null
@@ -676,58 +760,67 @@ class A2AClient(val config: A2AAgentConfig) {
             val normalizedState = normalizeState(rawState)
 
             val collected = linkedSetOf<String>()
+            val collectedData = mutableListOf<JsonObject>()
 
             // 1. Artifacts (highest-signal task outputs)
             val artifacts = target["artifacts"] as? JsonArray
             artifacts?.forEach { artEl ->
                 val artObj = artEl as? JsonObject ?: return@forEach
-                extractParts(artObj["parts"] as? JsonArray, collected)
+                extractParts(artObj["parts"] as? JsonArray, collected, collectedData)
             }
             // Single artifact update event
             (target["artifact"] as? JsonObject)?.let { artObj ->
-                extractParts(artObj["parts"] as? JsonArray, collected)
+                extractParts(artObj["parts"] as? JsonArray, collected, collectedData)
             }
 
             // 2. Status message (often carries the agent reply or input-required prompt)
             (statusObj?.get("message") as? JsonObject)?.let { msgObj ->
-                extractParts(msgObj["parts"] as? JsonArray, collected)
+                extractParts(msgObj["parts"] as? JsonArray, collected, collectedData)
             }
 
             // 3. Direct Message response (parts at top-level of target)
-            extractParts(target["parts"] as? JsonArray, collected)
+            extractParts(target["parts"] as? JsonArray, collected, collectedData)
 
             // 4. Fallback: agent-authored messages in task history
-            if (collected.isEmpty()) {
+            if (collected.isEmpty() && collectedData.isEmpty()) {
                 val history = target["history"] as? JsonArray
                 history?.forEach { hEl ->
                     val hObj = hEl as? JsonObject ?: return@forEach
                     val role = hObj["role"]?.jsonPrimitive?.contentOrNull.orEmpty()
                     if (role.contains("agent", ignoreCase = true) || role.contains("assistant", ignoreCase = true)) {
-                        extractParts(hObj["parts"] as? JsonArray, collected)
+                        extractParts(hObj["parts"] as? JsonArray, collected, collectedData)
                     }
                 }
             }
 
             return ParsedA2AResponse(
                 texts = collected.toList(),
+                dataParts = collectedData,
                 taskId = taskId,
                 contextId = contextId,
                 state = normalizedState
             )
         }
 
-        private fun extractParts(parts: JsonArray?, out: MutableSet<String>) {
+        private fun extractParts(
+            parts: JsonArray?,
+            outTexts: MutableSet<String>,
+            outData: MutableList<JsonObject>
+        ) {
             if (parts == null) return
             for (partEl in parts) {
                 val pObj = partEl as? JsonObject ?: continue
                 val text = pObj["text"]?.jsonPrimitive?.contentOrNull?.trim()
                 if (!text.isNullOrEmpty()) {
-                    out.add(text)
+                    outTexts.add(text)
                     continue
                 }
                 val dataEl = pObj["data"]
                 if (dataEl != null) {
-                    out.add(dataEl.toString())
+                    if (dataEl is JsonObject) {
+                        outData.add(dataEl)
+                    }
+                    outTexts.add(dataEl.toString())
                     continue
                 }
                 val fileObj = pObj["file"] as? JsonObject
@@ -741,9 +834,155 @@ class A2AClient(val config: A2AAgentConfig) {
                         if (!uri.isNullOrBlank()) append(" -> $uri")
                         append("]")
                     }
-                    out.add(summary)
+                    outTexts.add(summary)
                 }
             }
+        }
+
+        /**
+         * Inspects a parsed A2A response in `input-required` state and extracts an operator
+         * approval request if the agent returned a standard A2A `DataPart` approval payload
+         * (or an explicit approval/confirmation text prompt).
+         * Returns null for non-approval open-ended `input-required` questions so normal Q&A
+         * continues in chat.
+         */
+        internal fun extractApprovalRequest(
+            parsed: ParsedA2AResponse,
+            agentName: String
+        ): A2AApprovalRequest? {
+            if (parsed.state != "input-required") return null
+
+            val dataStrings = parsed.dataParts.map { it.toString() }.toSet()
+            val humanTexts = parsed.texts.filterNot { it in dataStrings }
+            val combinedHumanText = humanTexts.joinToString("\n").trim()
+
+            // Look for a standard A2A DataPart describing an approval request.
+            val approvalData = parsed.dataParts.firstOrNull { isApprovalDataPart(it) }
+            val textLooksLikeApproval = looksLikeApprovalPrompt(combinedHumanText)
+
+            if (approvalData == null && !textLooksLikeApproval) {
+                return null
+            }
+
+            val approvalId = approvalData?.firstString(
+                "approval_id", "approvalId", "confirmation_id", "confirmationId",
+                "request_id", "requestId", "call_id", "callId", "id"
+            )
+            val action = approvalData?.firstString(
+                "action", "tool", "tool_name", "toolName", "operation", "command", "title", "name"
+            )
+            val dataPrompt = approvalData?.firstString(
+                "prompt", "message", "description", "summary"
+            )
+            val riskOrReason = approvalData?.firstString(
+                "risk_summary", "riskSummary", "risk", "reason"
+            )
+
+            val promptText = combinedHumanText.ifBlank {
+                dataPrompt ?: action?.let { "Approve action '$it' on external agent '$agentName'?" }
+                ?: "External agent '$agentName' requires operator approval to proceed."
+            }
+
+            val riskSummary = buildString {
+                append(promptText)
+                if (!riskOrReason.isNullOrBlank() && !promptText.contains(riskOrReason, ignoreCase = true)) {
+                    append("\n")
+                    append(riskOrReason)
+                }
+            }.trim()
+
+            val detailsElement: JsonElement = approvalData?.let { obj ->
+                obj["details"]
+                    ?: obj["arguments"]
+                    ?: obj["params"]
+                    ?: obj["parameters"]
+                    ?: obj["payload"]
+                    ?: obj
+            } ?: buildJsonObject {
+                if (!parsed.taskId.isNullOrBlank()) put("task_id", JsonPrimitive(parsed.taskId))
+                if (!parsed.contextId.isNullOrBlank()) put("context_id", JsonPrimitive(parsed.contextId))
+                put("prompt", JsonPrimitive(promptText))
+            }
+
+            val detailsJson = runCatching {
+                prettyPrintJson.encodeToString(JsonElement.serializer(), detailsElement)
+            }.getOrElse { detailsElement.toString() }
+
+            return A2AApprovalRequest(
+                agentName = agentName,
+                taskId = parsed.taskId,
+                contextId = parsed.contextId,
+                approvalId = approvalId,
+                action = action,
+                promptText = promptText,
+                riskSummary = riskSummary,
+                detailsJson = detailsJson,
+                rawDataPart = approvalData
+            )
+        }
+
+        /**
+         * Builds the standard A2A `DataPart` JSON payload sent back to the external agent
+         * with the operator's Approve / Deny decision.
+         */
+        fun buildApprovalResponseData(
+            approved: Boolean,
+            request: A2AApprovalRequest
+        ): JsonObject = buildJsonObject {
+            put("type", JsonPrimitive("approval_response"))
+            put("approved", JsonPrimitive(approved))
+            put("decision", JsonPrimitive(if (approved) "approve" else "deny"))
+            request.approvalId?.takeIf { it.isNotBlank() }?.let {
+                put("approval_id", JsonPrimitive(it))
+            }
+            request.action?.takeIf { it.isNotBlank() }?.let {
+                put("action", JsonPrimitive(it))
+            }
+        }
+
+        private fun isApprovalDataPart(obj: JsonObject): Boolean {
+            val typeStr = obj.firstString("type", "kind", "event", "request_type", "requestType")
+                ?.lowercase()
+                .orEmpty()
+            if (typeStr.contains("approv") || typeStr.contains("confirm")) return true
+
+            val requiresFlag = obj["requires_approval"]?.jsonPrimitive?.booleanOrNull
+                ?: obj["requiresApproval"]?.jsonPrimitive?.booleanOrNull
+                ?: obj["approval_required"]?.jsonPrimitive?.booleanOrNull
+                ?: obj["approvalRequired"]?.jsonPrimitive?.booleanOrNull
+            if (requiresFlag == true) return true
+
+            if (obj.firstString("approval_id", "approvalId", "confirmation_id", "confirmationId") != null) {
+                return true
+            }
+
+            val hasAction = obj.firstString("action", "tool", "tool_name", "toolName", "operation", "command") != null
+            val hasDetails = obj["details"] != null || obj["arguments"] != null ||
+                obj["params"] != null || obj["parameters"] != null ||
+                obj.firstString("risk", "risk_summary", "reason", "prompt", "message") != null
+            return hasAction && hasDetails
+        }
+
+        private fun looksLikeApprovalPrompt(text: String): Boolean {
+            if (text.isBlank()) return false
+            val lower = text.lowercase()
+            return lower.contains("approval") ||
+                lower.contains("approve") ||
+                lower.contains("operator") ||
+                lower.contains("authorize") ||
+                lower.contains("permission to") ||
+                (lower.contains("confirm") && (
+                    lower.contains("proceed") || lower.contains("execute") ||
+                        lower.contains("action") || lower.contains("allow") || lower.contains("deny")
+                    ))
+        }
+
+        private fun JsonObject.firstString(vararg keys: String): String? {
+            for (k in keys) {
+                val value = this[k]?.jsonPrimitive?.contentOrNull?.trim()
+                if (!value.isNullOrEmpty()) return value
+            }
+            return null
         }
 
         private fun normalizeState(raw: String?): String? {
