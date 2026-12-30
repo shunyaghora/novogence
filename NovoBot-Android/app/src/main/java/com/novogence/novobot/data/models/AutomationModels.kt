@@ -10,17 +10,25 @@ data class SavedAutomationStep(
     val displayName: String,
     val argumentsJSON: String,
     val source: String = "Phone-Use",
-    val mcpServerID: String? = null
+    val mcpServerID: String? = null,
+    val a2aAgentID: String? = null
 ) {
+    val isA2aTool: Boolean
+        get() = a2aAgentID != null ||
+            toolName.startsWith("a2a_") ||
+            source.startsWith("A2A", ignoreCase = true)
+
     val isMcpTool: Boolean
-        get() = mcpServerID != null ||
-            toolName.startsWith("mcp_") ||
-            (source.isNotBlank() &&
-                source != "Phone-Use" &&
-                source != "Automation" &&
-                source != "Local Files" &&
-                source != "DuckDuckGo" &&
-                source != "Tool")
+        get() = !isA2aTool && (
+            mcpServerID != null ||
+                toolName.startsWith("mcp_") ||
+                (source.isNotBlank() &&
+                    source != "Phone-Use" &&
+                    source != "Automation" &&
+                    source != "Local Files" &&
+                    source != "DuckDuckGo" &&
+                    source != "Tool")
+            )
 }
 
 @Serializable
@@ -38,6 +46,8 @@ data class SavedAutomation(
     val webSearchEnabled: Boolean = false,
     val activeMCPServerIDs: List<String> = emptyList(),
     val mcpToolNames: List<String> = emptyList(),
+    val activeA2AAgentIDs: List<String> = emptyList(),
+    val a2aToolNames: List<String> = emptyList(),
     val hasSavedRunContext: Boolean = false,
     val lastRunEpochMs: Long? = null,
     val lastRunStatus: String? = null,
@@ -57,13 +67,16 @@ data class SavedAutomation(
         }
 
     val phoneStepCount: Int
-        get() = steps.count { !it.isMcpTool }
+        get() = steps.count { !it.isMcpTool && !it.isA2aTool }
 
     val mcpStepCount: Int
         get() = steps.count { it.isMcpTool }
 
+    val a2aStepCount: Int
+        get() = steps.count { it.isA2aTool }
+
     val hasPhoneUseSteps: Boolean
-        get() = steps.any { !it.isMcpTool }
+        get() = steps.any { !it.isMcpTool && !it.isA2aTool }
 }
 
 /**
@@ -76,6 +89,16 @@ data class EffectiveAutomationMcpContext(
     val requiredToolQualifiedNames: Set<String>
 )
 
+/**
+ * Resolved temporary A2A configuration for running a SavedAutomation, independent of
+ * whether those A2A agents are currently enabled in the active chat window.
+ */
+data class EffectiveAutomationA2AContext(
+    val activeAgentIDs: Set<String>,
+    val effectiveAgentConfigs: List<A2AAgentConfig>,
+    val requiredToolQualifiedNames: Set<String>
+)
+
 object AutomationMcpHelper {
     private val nonMcpSources = setOf("Phone-Use", "Automation", "Local Files", "DuckDuckGo", "Tool")
 
@@ -84,6 +107,9 @@ object AutomationMcpHelper {
         mcpServers: List<MCPServerConfig>,
         mcpSnapshots: Map<String, MCPServerSnapshot>
     ): String? {
+        if (call.toolName.startsWith("a2a_") || call.source.startsWith("A2A", ignoreCase = true)) {
+            return null
+        }
         for ((serverId, snap) in mcpSnapshots) {
             if (snap.tools.any { it.qualifiedName == call.toolName }) {
                 return serverId
@@ -110,6 +136,7 @@ object AutomationMcpHelper {
         mcpSnapshots: Map<String, MCPServerSnapshot>
     ): Boolean {
         if (isPhoneUseTool(call.toolName)) return false
+        if (call.toolName.startsWith("a2a_") || call.source.startsWith("A2A", ignoreCase = true)) return false
         if (call.source in nonMcpSources) return false
         if (call.toolName.startsWith("mcp_")) return true
         return resolveServerIdForToolCall(call, mcpServers, mcpSnapshots) != null
@@ -193,6 +220,94 @@ object AutomationMcpHelper {
         return EffectiveAutomationMcpContext(
             activeServerIDs = activeIds,
             effectiveServerConfigs = effectiveConfigs,
+            requiredToolQualifiedNames = requiredQualifiedTools
+        )
+    }
+}
+
+object AutomationA2AHelper {
+    fun resolveAgentIdForToolCall(
+        call: ToolCallRecord,
+        a2aAgents: List<A2AAgentConfig>
+    ): String? {
+        a2aAgents.firstOrNull { it.qualifiedToolName.equals(call.toolName, ignoreCase = true) }?.let {
+            return it.id
+        }
+        val normalizedSource = call.source.removePrefix("A2A:").trim()
+        if (normalizedSource.isNotEmpty()) {
+            a2aAgents.firstOrNull { it.name.equals(normalizedSource, ignoreCase = true) }?.let {
+                return it.id
+            }
+        }
+        if (call.displayName.isNotBlank()) {
+            a2aAgents.firstOrNull { it.name.equals(call.displayName, ignoreCase = true) }?.let {
+                return it.id
+            }
+        }
+        return null
+    }
+
+    fun isA2aToolCall(
+        call: ToolCallRecord,
+        isPhoneUseTool: (String) -> Boolean,
+        a2aAgents: List<A2AAgentConfig>
+    ): Boolean {
+        if (isPhoneUseTool(call.toolName)) return false
+        if (call.toolName.startsWith("a2a_")) return true
+        if (call.source.startsWith("A2A", ignoreCase = true)) return true
+        return resolveAgentIdForToolCall(call, a2aAgents) != null
+    }
+
+    /**
+     * Resolves the A2A agents and temporary per-run agent configs needed by [automation],
+     * ensuring saved A2A agents remain usable even if turned off in the current chat window
+     * or disabled in Settings.
+     */
+    fun resolveEffectiveA2AContext(
+        automation: SavedAutomation,
+        configuredAgents: List<A2AAgentConfig>,
+        currentChatActiveAgentIDs: Set<String>
+    ): EffectiveAutomationA2AContext {
+        val requiredQualifiedTools = (
+            automation.a2aToolNames +
+                automation.steps.filter { it.isA2aTool }.map { it.toolName }
+            ).toSet()
+
+        val stepAgentIds = automation.steps.mapNotNull { it.a2aAgentID }.toSet()
+        val inferredAgentIds = configuredAgents
+            .filter { agent ->
+                requiredQualifiedTools.any { it.equals(agent.qualifiedToolName, ignoreCase = true) } ||
+                    automation.steps.any {
+                        it.isA2aTool &&
+                            (it.toolName.equals(agent.qualifiedToolName, ignoreCase = true) ||
+                                it.source.removePrefix("A2A:").trim().equals(agent.name, ignoreCase = true) ||
+                                it.displayName.equals(agent.name, ignoreCase = true))
+                    }
+            }
+            .map { it.id }
+            .toSet()
+
+        val configuredIdSet = configuredAgents.map { it.id }.toSet()
+        val baseIds = if (automation.hasSavedRunContext) {
+            automation.activeA2AAgentIDs.toSet()
+        } else {
+            currentChatActiveAgentIDs
+        }
+        val activeIds = (baseIds + stepAgentIds + inferredAgentIds).intersect(configuredIdSet)
+
+        // Build per-run effective configs without mutating AppConfig:
+        // temporarily enable required agents for this run only.
+        val effectiveConfigs = configuredAgents.map { agent ->
+            if (agent.id !in activeIds) {
+                agent
+            } else {
+                agent.copy(enabled = true)
+            }
+        }
+
+        return EffectiveAutomationA2AContext(
+            activeAgentIDs = activeIds,
+            effectiveAgentConfigs = effectiveConfigs,
             requiredToolQualifiedNames = requiredQualifiedTools
         )
     }

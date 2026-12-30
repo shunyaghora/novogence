@@ -128,6 +128,7 @@ fun ChatScreen(
     var showToolsSheet by remember { mutableStateOf(false) }
     var showSkillsSheet by remember { mutableStateOf(false) }
     var showAutomationsSheet by remember { mutableStateOf(false) }
+    var showA2ASheet by remember { mutableStateOf(false) }
     var saveAutomationMessage by remember { mutableStateOf<ChatMessage?>(null) }
     var renamingAutomation by remember { mutableStateOf<SavedAutomation?>(null) }
     var renameAutomationDraft by remember { mutableStateOf("") }
@@ -281,6 +282,7 @@ fun ChatScreen(
                         },
                         onOpenSkillsSheet = { showSkillsSheet = true },
                         onOpenAutomationsSheet = { showAutomationsSheet = true },
+                        onOpenA2ASheet = { showA2ASheet = true },
                         onVoiceInputClick = {
                             runWithMicPermission { viewModel.startSingleVoiceInput() }
                         },
@@ -454,12 +456,21 @@ fun ChatScreen(
         )
     }
 
+    if (showA2ASheet) {
+        A2AAgentsQuickBottomSheet(
+            viewModel = viewModel,
+            state = state,
+            onDismiss = { showA2ASheet = false }
+        )
+    }
+
     saveAutomationMessage?.let { msg ->
-        val (phoneStepCount, mcpStepCount) = viewModel.savableStepCounts(msg)
+        val counts = viewModel.savableStepCounts(msg)
         SaveAutomationDialog(
             suggestedName = viewModel.suggestedAutomationName(msg),
-            stepCount = phoneStepCount + mcpStepCount,
-            mcpStepCount = mcpStepCount,
+            stepCount = counts.total,
+            mcpStepCount = counts.mcpCount,
+            a2aStepCount = counts.a2aCount,
             canGenerateTitle = state.selectedModelID.isNotBlank(),
             onGenerateTitle = { viewModel.generateAITitleForAutomation(msg) },
             onSave = { name -> viewModel.saveAutomationFromMessage(name, msg) },
@@ -721,6 +732,11 @@ private fun WelcomeAutomationRow(
                 }
                 if (automation.activeMCPServerIDs.isNotEmpty()) {
                     append(" · ${automation.activeMCPServerIDs.size} MCP")
+                }
+                if (automation.activeA2AAgentIDs.isNotEmpty()) {
+                    append(" · ${automation.activeA2AAgentIDs.size} A2A")
+                } else if (automation.a2aStepCount > 0) {
+                    append(" · ${automation.a2aStepCount} A2A")
                 }
                 if (schedLabel != null) {
                     append(" · $schedLabel")

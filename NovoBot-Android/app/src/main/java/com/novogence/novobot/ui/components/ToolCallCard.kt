@@ -30,6 +30,7 @@ import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Extension
 import androidx.compose.material.icons.filled.FolderOpen
+import androidx.compose.material.icons.filled.Hub
 import androidx.compose.material.icons.filled.PanTool
 import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.Smartphone
@@ -116,16 +117,18 @@ fun ToolCallCard(
             }
 
             Icon(
-                imageVector = when (record.source) {
-                    "DuckDuckGo" -> Icons.Default.Public
-                    "Local Files" -> Icons.Default.FolderOpen
-                    "Phone-Use", "Automation" -> Icons.Default.Smartphone
+                imageVector = when {
+                    record.source == "DuckDuckGo" -> Icons.Default.Public
+                    record.source == "Local Files" -> Icons.Default.FolderOpen
+                    record.source == "Phone-Use" || record.source == "Automation" -> Icons.Default.Smartphone
+                    record.source.startsWith("A2A") -> Icons.Default.Hub
                     else -> Icons.Default.Extension
                 },
                 contentDescription = null,
-                tint = when (record.source) {
-                    "DuckDuckGo", "Phone-Use", "Local Files" -> MaterialTheme.colorScheme.primary
-                    "Automation" -> Color(0xFFD97706)
+                tint = when {
+                    record.source == "DuckDuckGo" || record.source == "Phone-Use" || record.source == "Local Files" -> MaterialTheme.colorScheme.primary
+                    record.source == "Automation" -> Color(0xFFD97706)
+                    record.source.startsWith("A2A") -> Color(0xFF0284C7)
                     else -> MaterialTheme.colorScheme.tertiary
                 },
                 modifier = Modifier.size(15.dp)

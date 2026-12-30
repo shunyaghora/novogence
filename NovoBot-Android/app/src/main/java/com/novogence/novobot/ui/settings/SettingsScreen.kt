@@ -76,6 +76,7 @@ fun SettingsScreen(
                 SettingsTab.AUTOMATIONS -> AutomationsSettingsTab(viewModel = viewModel, state = state)
                 SettingsTab.SKILLS -> SkillsSettingsTab(viewModel = viewModel, state = state)
                 SettingsTab.MCP -> MCPSettingsTab(viewModel = viewModel, state = state)
+                SettingsTab.A2A -> A2ASettingsTab(viewModel = viewModel, state = state)
                 SettingsTab.TOOLS -> ToolsAndParsingSettingsTab(viewModel = viewModel, state = state)
                 SettingsTab.ABOUT -> AboutSettingsTab()
             }

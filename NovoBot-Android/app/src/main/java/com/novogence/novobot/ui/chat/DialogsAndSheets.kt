@@ -26,6 +26,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Bolt
@@ -33,6 +34,7 @@ import androidx.compose.material.icons.filled.Bookmark
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.Hub
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Public
@@ -76,12 +78,14 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.novogence.novobot.data.models.A2AAgentConfig
 import com.novogence.novobot.data.models.AttachmentKind
 import com.novogence.novobot.data.models.ChatAttachment
 import com.novogence.novobot.data.models.ChatMessage
 import com.novogence.novobot.data.models.ReasoningLevel
 import com.novogence.novobot.data.models.SavedAutomation
 import com.novogence.novobot.ui.components.BottomAlertDialog
+import com.novogence.novobot.ui.settings.a2aStatusColor
 import com.novogence.novobot.viewmodel.AppUiState
 import com.novogence.novobot.viewmodel.AppViewModel
 import com.novogence.novobot.viewmodel.SettingsTab
@@ -538,7 +542,285 @@ fun ToolsQuickBottomSheet(
                 }
             }
 
+            HorizontalDivider()
+
+            // A2A Agents Section (placed immediately after MCP Servers)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    text = "A2A Agents",
+                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                    modifier = Modifier.weight(1f)
+                )
+                TextButton(
+                    onClick = {
+                        onDismiss()
+                        viewModel.openSettings(SettingsTab.A2A)
+                    }
+                ) {
+                    Text("Configure")
+                }
+            }
+            val enabledA2AAgents = state.config.a2aAgents.filter { it.enabled && it.url.isNotBlank() }
+            if (enabledA2AAgents.isEmpty()) {
+                Text(
+                    text = "No enabled A2A agents. Add one in Settings → A2A.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            } else {
+                for (agent in enabledA2AAgents) {
+                    val snap = state.a2aSnapshots[agent.id]
+                    val isOn = agent.id in state.activeA2AAgentIDs
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(8.dp)
+                                .clip(CircleShape)
+                                .background(a2aStatusColor(snap?.state, agent.enabled))
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(agent.name, style = MaterialTheme.typography.bodyMedium)
+                            Text(
+                                snap?.state?.label ?: agent.url,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Switch(
+                            checked = isOn,
+                            onCheckedChange = { viewModel.toggleA2AAgentForChat(agent.id, it) }
+                        )
+                    }
+                }
+            }
+
             Spacer(modifier = Modifier.height(16.dp))
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun A2AAgentsQuickBottomSheet(
+    viewModel: AppViewModel,
+    state: AppUiState,
+    onDismiss: () -> Unit
+) {
+    val enabledAgents = state.config.a2aAgents.filter { it.enabled && it.url.isNotBlank() }
+    var delegatingAgent by remember { mutableStateOf<A2AAgentConfig?>(null) }
+    var delegationPrompt by remember(delegatingAgent?.id) {
+        mutableStateOf(state.composerText.trim())
+    }
+    var selectedSkill by remember(delegatingAgent?.id) { mutableStateOf<String?>(null) }
+
+    ModalBottomSheet(onDismissRequest = onDismiss) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 18.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Icon(Icons.Default.Hub, contentDescription = null, tint = Color(0xFF0284C7))
+                Text(
+                    text = "A2A External Agents",
+                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                    modifier = Modifier.weight(1f)
+                )
+                TextButton(
+                    onClick = {
+                        onDismiss()
+                        viewModel.openSettings(SettingsTab.A2A)
+                    }
+                ) {
+                    Text("Configure")
+                }
+            }
+
+            Text(
+                text = "Toggle agents ON so NovoBot can delegate automatically in chat, or tap Delegate to invoke an external A2A agent directly.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+
+            if (enabledAgents.isEmpty()) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f))
+                        .padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Text(
+                        text = "No A2A agents configured yet. Add external A2A protocol agents with URL, optional Bearer token, and custom headers.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Button(
+                        onClick = {
+                            onDismiss()
+                            viewModel.openSettings(SettingsTab.A2A)
+                        }
+                    ) {
+                        Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Add A2A Agent")
+                    }
+                }
+            } else {
+                for (agent in enabledAgents) {
+                    val snap = state.a2aSnapshots[agent.id]
+                    val isOn = agent.id in state.activeA2AAgentIDs
+                    val isDelegatingHere = delegatingAgent?.id == agent.id
+                    val card = snap?.card
+                    val enabledSkills = card?.skills.orEmpty().filter { it.id !in agent.disabledSkills }
+
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(
+                                if (isOn) Color(0xFF0284C7).copy(alpha = 0.08f)
+                                else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f)
+                            )
+                            .border(
+                                width = 1.dp,
+                                color = if (isOn) Color(0xFF0284C7).copy(alpha = 0.35f) else Color.Transparent,
+                                shape = RoundedCornerShape(12.dp)
+                            )
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(9.dp)
+                                    .clip(CircleShape)
+                                    .background(a2aStatusColor(snap?.state, agent.enabled))
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = agent.name.ifBlank { "A2A Agent" },
+                                    style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = card?.description?.takeIf { it.isNotBlank() }
+                                        ?: snap?.state?.label
+                                        ?: agent.url,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            Switch(
+                                checked = isOn,
+                                onCheckedChange = { viewModel.toggleA2AAgentForChat(agent.id, it) }
+                            )
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = snap?.state?.label ?: "Ready",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.weight(1f),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            OutlinedButton(
+                                onClick = {
+                                    delegatingAgent = if (isDelegatingHere) null else agent
+                                }
+                            ) {
+                                Icon(Icons.AutoMirrored.Filled.Send, contentDescription = null, modifier = Modifier.size(14.dp))
+                                Spacer(modifier = Modifier.width(5.dp))
+                                Text(if (isDelegatingHere) "Close" else "Delegate")
+                            }
+                        }
+
+                        if (isDelegatingHere) {
+                            HorizontalDivider()
+                            if (enabledSkills.isNotEmpty()) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    FilterChip(
+                                        selected = selectedSkill == null,
+                                        onClick = { selectedSkill = null },
+                                        label = { Text("Auto skill") }
+                                    )
+                                    for (skill in enabledSkills) {
+                                        val skillId = skill.id.ifBlank { skill.name }
+                                        FilterChip(
+                                            selected = selectedSkill == skillId,
+                                            onClick = { selectedSkill = skillId },
+                                            label = { Text(skill.name.ifBlank { skill.id }) }
+                                        )
+                                    }
+                                }
+                            }
+                            OutlinedTextField(
+                                value = delegationPrompt,
+                                onValueChange = { delegationPrompt = it },
+                                label = { Text("Task / message for ${agent.name}") },
+                                placeholder = { Text("Describe what to delegate...") },
+                                minLines = 2,
+                                maxLines = 5,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            Button(
+                                onClick = {
+                                    val promptToSend = delegationPrompt.trim()
+                                    if (promptToSend.isNotEmpty()) {
+                                        if (state.composerText.trim() == promptToSend) {
+                                            viewModel.updateComposerText("")
+                                        }
+                                        onDismiss()
+                                        viewModel.invokeA2AAgentDirectly(
+                                            agent = agent,
+                                            prompt = promptToSend,
+                                            skill = selectedSkill
+                                        )
+                                    }
+                                },
+                                enabled = delegationPrompt.trim().isNotEmpty() && !state.isGenerating,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Icon(Icons.AutoMirrored.Filled.Send, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Invoke ${agent.name}")
+                            }
+                        }
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(14.dp))
         }
     }
 }
@@ -767,6 +1049,7 @@ fun SaveAutomationDialog(
     suggestedName: String,
     stepCount: Int,
     mcpStepCount: Int = 0,
+    a2aStepCount: Int = 0,
     canGenerateTitle: Boolean,
     onGenerateTitle: suspend () -> String,
     onSave: (String) -> Unit,
@@ -775,16 +1058,27 @@ fun SaveAutomationDialog(
     var name by remember(suggestedName) { mutableStateOf(suggestedName) }
     var isGeneratingTitle by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
-    val phoneStepCount = (stepCount - mcpStepCount).coerceAtLeast(0)
+    val phoneStepCount = (stepCount - mcpStepCount - a2aStepCount).coerceAtLeast(0)
     val summaryText = when {
-        phoneStepCount > 0 && mcpStepCount > 0 ->
-            "Save these $stepCount steps ($phoneStepCount phone-use, $mcpStepCount MCP) and their MCP tools locally to replay anytime."
-        mcpStepCount > 0 ->
-            "Save these $mcpStepCount MCP step${if (mcpStepCount == 1) "" else "s"} and tools locally to replay anytime, even if MCP is turned off in chat."
-        phoneStepCount > 0 ->
-            "Save these $phoneStepCount phone-use step${if (phoneStepCount == 1) "" else "s"} locally to replay them directly anytime."
+        stepCount > 0 -> {
+            val parts = buildList {
+                if (phoneStepCount > 0) add("$phoneStepCount phone-use")
+                if (mcpStepCount > 0) add("$mcpStepCount MCP")
+                if (a2aStepCount > 0) add("$a2aStepCount A2A")
+            }
+            val breakdown = if (parts.isNotEmpty()) " (${parts.joinToString(", ")})" else ""
+            val extras = buildList {
+                if (mcpStepCount > 0) add("MCP tools")
+                if (a2aStepCount > 0) add("A2A agents")
+            }
+            if (extras.isNotEmpty()) {
+                "Save these $stepCount step${if (stepCount == 1) "" else "s"}$breakdown and their ${extras.joinToString(" & ")} locally to replay anytime, even if turned off in chat."
+            } else {
+                "Save these $phoneStepCount phone-use step${if (phoneStepCount == 1) "" else "s"} locally to replay them directly anytime."
+            }
+        }
         else ->
-            "Save this prompt and its active tools/skills locally to rerun anytime."
+            "Save this prompt and its active tools, A2A agents, and skills locally to rerun anytime."
     }
 
     BottomAlertDialog(
@@ -922,14 +1216,21 @@ fun AutomationsBottomSheet(
                                 text = buildString {
                                     if (auto.steps.isNotEmpty()) {
                                         append("${auto.steps.size} step${if (auto.steps.size == 1) "" else "s"}")
-                                        if (auto.mcpStepCount > 0) {
-                                            append(" (${auto.mcpStepCount} MCP)")
+                                        val breakdown = buildList {
+                                            if (auto.mcpStepCount > 0) add("${auto.mcpStepCount} MCP")
+                                            if (auto.a2aStepCount > 0) add("${auto.a2aStepCount} A2A")
+                                        }
+                                        if (breakdown.isNotEmpty()) {
+                                            append(" (${breakdown.joinToString(", ")})")
                                         }
                                     } else {
                                         append("Prompt automation")
                                     }
                                     if (auto.mcpStepCount == 0 && auto.activeMCPServerIDs.isNotEmpty()) {
                                         append(" · ${auto.activeMCPServerIDs.size} MCP")
+                                    }
+                                    if (auto.a2aStepCount == 0 && auto.activeA2AAgentIDs.isNotEmpty()) {
+                                        append(" · ${auto.activeA2AAgentIDs.size} A2A")
                                     }
                                     if (schedLabel != null) append(" · $schedLabel")
                                 },

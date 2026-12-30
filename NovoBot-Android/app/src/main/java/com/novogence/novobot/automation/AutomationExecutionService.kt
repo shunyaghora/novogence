@@ -14,9 +14,11 @@ import android.os.IBinder
 import android.os.PowerManager
 import android.util.Log
 import androidx.core.app.ServiceCompat
+import com.novogence.novobot.data.models.AutomationA2AHelper
 import com.novogence.novobot.data.models.AutomationMcpHelper
 import com.novogence.novobot.data.models.ChatMessage
 import com.novogence.novobot.data.models.Conversation
+import com.novogence.novobot.data.models.EffectiveAutomationA2AContext
 import com.novogence.novobot.data.models.EffectiveAutomationMcpContext
 import com.novogence.novobot.data.models.MessageRole
 import com.novogence.novobot.data.models.SavedAutomation
@@ -37,6 +39,7 @@ import com.novogence.novobot.services.LocalFileService
 import com.novogence.novobot.services.OpenAIClient
 import com.novogence.novobot.services.OrchestratorEvent
 import com.novogence.novobot.services.SkillManager
+import com.novogence.novobot.services.a2a.A2AManager
 import com.novogence.novobot.services.mcp.MCPManager
 import com.novogence.novobot.viewmodel.AppViewModel
 import kotlinx.coroutines.CancellationException
@@ -152,6 +155,7 @@ class AutomationExecutionService : Service() {
         val database = DatabaseManager(appContext)
         val openAIClient = OpenAIClient()
         val mcpManager = MCPManager()
+        val a2aManager = A2AManager()
         val phoneUseExecutor = PhoneUseToolExecutor(appContext)
 
         currentTaskCancelled = false
@@ -213,6 +217,21 @@ class AutomationExecutionService : Service() {
                 }
             }
 
+            val defaultEnabledA2aIDs = config.a2aAgents.filter { it.enabled }.map { it.id }.toSet()
+            val a2aContext = AutomationA2AHelper.resolveEffectiveA2AContext(
+                automation = automation,
+                configuredAgents = config.a2aAgents,
+                currentChatActiveAgentIDs = defaultEnabledA2aIDs
+            )
+
+            val agentsToConnect = a2aContext.effectiveAgentConfigs.filter { it.id in a2aContext.activeAgentIDs }
+            if (agentsToConnect.isNotEmpty()) {
+                promoteToForeground("Running: ${automation.name}", "Discovering A2A agents...")
+                withTimeoutOrNull(20_000L) {
+                    runCatching { a2aManager.syncAgents(agentsToConnect) }
+                }
+            }
+
             val localFileService = LocalFileService(
                 context = appContext,
                 sourceDirProvider = { config.defaultSourceDir },
@@ -223,12 +242,13 @@ class AutomationExecutionService : Service() {
             val orchestrator = ChatOrchestrator(
                 openAIClient = openAIClient,
                 mcpManager = mcpManager,
+                a2aManager = a2aManager,
                 phoneUseExecutor = phoneUseExecutor,
                 localFileService = localFileService
             )
 
             // Guard against attempting phone-use UI replay while the screen is locked or Accessibility is disabled.
-            // Pure MCP step automations can run cleanly in the background even while the screen is locked.
+            // Pure MCP / A2A step automations can run cleanly in the background even while the screen is locked.
             if (automation.hasPhoneUseSteps) {
                 val keyguard = appContext.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
                 val screenLocked = keyguard?.isKeyguardLocked == true
@@ -266,6 +286,7 @@ class AutomationExecutionService : Service() {
                     skillsFooter = skillsFooter,
                     resolvedWebSearch = resolvedWebSearch,
                     mcpContext = mcpContext,
+                    a2aContext = a2aContext,
                     orchestrator = orchestrator
                 )
             } else {
@@ -279,7 +300,9 @@ class AutomationExecutionService : Service() {
                     skillsFooter = skillsFooter,
                     resolvedWebSearch = resolvedWebSearch,
                     mcpContext = mcpContext,
+                    a2aContext = a2aContext,
                     mcpManager = mcpManager,
+                    a2aManager = a2aManager,
                     phoneUseExecutor = phoneUseExecutor,
                     orchestrator = orchestrator
                 )
@@ -316,6 +339,7 @@ class AutomationExecutionService : Service() {
             )
         } finally {
             runCatching { mcpManager.disconnectAll() }
+            runCatching { a2aManager.disconnectAll() }
             runCatching {
                 if (wakeLock?.isHeld == true) wakeLock.release()
             }
@@ -338,6 +362,7 @@ class AutomationExecutionService : Service() {
         skillsFooter: String,
         resolvedWebSearch: Boolean,
         mcpContext: EffectiveAutomationMcpContext,
+        a2aContext: EffectiveAutomationA2AContext,
         orchestrator: ChatOrchestrator
     ): RunOutcome {
         val prompt = automation.prompt.trim()
@@ -374,6 +399,8 @@ class AutomationExecutionService : Service() {
             webSearchEnabled = resolvedWebSearch,
             mcpServerConfigs = mcpContext.effectiveServerConfigs,
             activeMCPServerIDs = mcpContext.activeServerIDs,
+            a2aAgentConfigs = a2aContext.effectiveAgentConfigs,
+            activeA2AAgentIDs = a2aContext.activeAgentIDs,
             activeSkills = resolvedSkills,
             defaultSourceDir = config.defaultSourceDir,
             defaultDestinationDir = config.defaultDestinationDir,
@@ -444,7 +471,9 @@ class AutomationExecutionService : Service() {
         skillsFooter: String,
         resolvedWebSearch: Boolean,
         mcpContext: EffectiveAutomationMcpContext,
+        a2aContext: EffectiveAutomationA2AContext,
         mcpManager: MCPManager,
+        a2aManager: A2AManager,
         phoneUseExecutor: PhoneUseToolExecutor,
         orchestrator: ChatOrchestrator
     ): RunOutcome {
@@ -473,7 +502,15 @@ class AutomationExecutionService : Service() {
                     break
                 }
                 val callID = "sched_${automation.id.take(6)}_$idx"
+                val isA2aStep = step.isA2aTool
                 val isMcpStep = step.isMcpTool
+                val effectiveA2aAgent = if (isA2aStep) {
+                    a2aManager.resolveAgentConfig(
+                        toolName = step.toolName,
+                        configs = a2aContext.effectiveAgentConfigs,
+                        preferredAgentID = step.a2aAgentID
+                    )
+                } else null
                 val effectiveServerCfg = if (isMcpStep) {
                     val prefixMatch = mcpContext.effectiveServerConfigs.firstOrNull { srv ->
                         step.toolName.startsWith("mcp_${srv.sanitizedKey}__")
@@ -485,17 +522,19 @@ class AutomationExecutionService : Service() {
                     }
                 } else null
 
-                val riskReason = if (isMcpStep) {
-                    if (effectiveServerCfg?.requireApproval == true) {
+                val riskReason = when {
+                    isA2aStep -> if (effectiveA2aAgent?.requireApproval == true) {
+                        "A2A agent \"${effectiveA2aAgent.name}\" requires approval before delegation."
+                    } else null
+                    isMcpStep -> if (effectiveServerCfg?.requireApproval == true) {
                         "MCP server \"${effectiveServerCfg.name}\" requires approval before running ${step.displayName}."
                     } else null
-                } else {
-                    phoneUseExecutor.checkRisk(step.toolName, step.argumentsJSON)
+                    else -> phoneUseExecutor.checkRisk(step.toolName, step.argumentsJSON)
                 }
-                val stepSource = if (isMcpStep) {
-                    effectiveServerCfg?.name ?: step.source.ifBlank { "MCP" }
-                } else {
-                    "Automation"
+                val stepSource = when {
+                    isA2aStep -> "A2A"
+                    isMcpStep -> effectiveServerCfg?.name ?: step.source.ifBlank { "MCP" }
+                    else -> "Automation"
                 }
 
                 var record = ToolCallRecord(
@@ -509,7 +548,11 @@ class AutomationExecutionService : Service() {
 
                 if (riskReason != null) {
                     val approved = requestApprovalFromOverlayIfAvailable(
-                        title = if (isMcpStep) "Approve MCP Automation Step?" else "Confirm Sensitive Automation Step?",
+                        title = when {
+                            isA2aStep -> "Approve A2A Agent Delegation?"
+                            isMcpStep -> "Approve MCP Automation Step?"
+                            else -> "Confirm Sensitive Automation Step?"
+                        },
                         subtitle = "${automation.name} -> ${step.displayName}",
                         riskSummary = riskReason,
                         argumentsJSON = step.argumentsJSON
@@ -531,22 +574,34 @@ class AutomationExecutionService : Service() {
                 val statusLabel = "Step ${idx + 1}/${automation.steps.size}: ${step.displayName}"
                 promoteToForeground("Running: ${automation.name}", statusLabel)
                 overlay?.updateStatus(statusLabel)
-                val (stepOutput, stepIsError) = if (isMcpStep) {
-                    val mcpRes = mcpManager.executeToolWithFallback(
-                        qualifiedName = step.toolName,
-                        fallbackToolName = step.displayName,
-                        serverID = step.mcpServerID ?: effectiveServerCfg?.id,
-                        argumentsJSON = step.argumentsJSON
-                    )
-                    mcpRes.output to mcpRes.isError
-                } else {
-                    val res = phoneUseExecutor.execute(
-                        name = step.toolName,
-                        argumentsJSON = step.argumentsJSON,
-                        includeVisionScreenshots = false,
-                        onStatusUpdate = { s -> overlay?.updateStatus("Step ${idx + 1}/${automation.steps.size}: $s") }
-                    )
-                    res.output to res.isError
+                val (stepOutput, stepIsError) = when {
+                    isA2aStep -> {
+                        val a2aRes = a2aManager.invokeTool(
+                            toolName = step.toolName,
+                            argumentsJSON = step.argumentsJSON,
+                            configs = a2aContext.effectiveAgentConfigs,
+                            preferredAgentID = step.a2aAgentID ?: effectiveA2aAgent?.id
+                        )
+                        a2aRes.output to a2aRes.isError
+                    }
+                    isMcpStep -> {
+                        val mcpRes = mcpManager.executeToolWithFallback(
+                            qualifiedName = step.toolName,
+                            fallbackToolName = step.displayName,
+                            serverID = step.mcpServerID ?: effectiveServerCfg?.id,
+                            argumentsJSON = step.argumentsJSON
+                        )
+                        mcpRes.output to mcpRes.isError
+                    }
+                    else -> {
+                        val res = phoneUseExecutor.execute(
+                            name = step.toolName,
+                            argumentsJSON = step.argumentsJSON,
+                            includeVisionScreenshots = false,
+                            onStatusUpdate = { s -> overlay?.updateStatus("Step ${idx + 1}/${automation.steps.size}: $s") }
+                        )
+                        res.output to res.isError
+                    }
                 }
                 record = record.copy(
                     output = stepOutput,
@@ -603,6 +658,8 @@ class AutomationExecutionService : Service() {
                     webSearchEnabled = resolvedWebSearch,
                     mcpServerConfigs = mcpContext.effectiveServerConfigs,
                     activeMCPServerIDs = mcpContext.activeServerIDs,
+                    a2aAgentConfigs = a2aContext.effectiveAgentConfigs,
+                    activeA2AAgentIDs = a2aContext.activeAgentIDs,
                     activeSkills = resolvedSkills,
                     defaultSourceDir = config.defaultSourceDir,
                     defaultDestinationDir = config.defaultDestinationDir,

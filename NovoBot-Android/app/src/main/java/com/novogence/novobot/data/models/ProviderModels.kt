@@ -100,6 +100,7 @@ data class AppConfig(
     val defaultModelID: String? = null,
     val generation: GenerationSettings = GenerationSettings(),
     val mcpServers: List<MCPServerConfig> = emptyList(),
+    val a2aAgents: List<A2AAgentConfig> = emptyList(),
     val phoneUseEnabledByDefault: Boolean = true,
     val phoneUseVisionScreenshots: Boolean = true,
     val manualFocusDialogEnabled: Boolean = false,

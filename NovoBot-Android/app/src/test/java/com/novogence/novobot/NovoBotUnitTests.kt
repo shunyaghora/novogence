@@ -1701,5 +1701,237 @@ class NovoBotUnitTests {
         assertEquals("Google Workspace", decoded.steps[0].source)
         assertTrue(decoded.steps[0].isMcpTool)
     }
+
+    @Test
+    fun a2aAgentConfigHeadersBearerTokenAndJsonRoundTrip() {
+        val cfg = com.novogence.novobot.data.models.A2AAgentConfig(
+            id = "agent-1",
+            name = "Research Assistant!",
+            enabled = true,
+            url = "https://agents.example.com/research",
+            bearerToken = "Bearer my-secret-token-123",
+            headers = listOf(
+                com.novogence.novobot.data.models.KeyValuePair(key = "X-Tenant-Id", value = "acme"),
+                com.novogence.novobot.data.models.KeyValuePair(key = "authorization", value = "Basic old")
+            ),
+            allowSelfSignedTLS = true,
+            requireApproval = true
+        )
+        assertEquals("a2a_research_assistant", cfg.qualifiedToolName)
+        assertEquals("my-secret-token-123", cfg.normalizedBearerToken)
+
+        val headers = cfg.buildRequestHeaders()
+        assertEquals("acme", headers["X-Tenant-Id"])
+        assertEquals("Bearer my-secret-token-123", headers["Authorization"])
+        // Should not duplicate case-variant Authorization header
+        assertEquals(1, headers.keys.count { it.equals("Authorization", ignoreCase = true) })
+
+        val exported = com.novogence.novobot.data.models.A2AAgentConfig.exportToStandardJSON(listOf(cfg))
+        assertTrue(exported.contains("a2aAgents"))
+        assertTrue(exported.contains("Research Assistant!"))
+        assertTrue(exported.contains("my-secret-token-123"))
+
+        val imported = com.novogence.novobot.data.models.A2AAgentConfig.importFromStandardJSON(exported)
+        assertEquals(1, imported.size)
+        assertEquals("Research Assistant!", imported[0].name)
+        assertEquals("https://agents.example.com/research", imported[0].url)
+        assertEquals("my-secret-token-123", imported[0].normalizedBearerToken)
+        assertEquals(true, imported[0].allowSelfSignedTLS)
+        assertEquals(true, imported[0].requireApproval)
+        assertTrue(imported[0].headers.any { it.key == "X-Tenant-Id" && it.value == "acme" })
+
+        // AppConfig backward compatibility: legacy JSON without a2aAgents defaults to emptyList()
+        val json = kotlinx.serialization.json.Json { ignoreUnknownKeys = true; encodeDefaults = true }
+        val legacyCfg = json.decodeFromString(com.novogence.novobot.data.models.AppConfig.serializer(), "{}")
+        assertEquals(emptyList<com.novogence.novobot.data.models.A2AAgentConfig>(), legacyCfg.a2aAgents)
+    }
+
+    @Test
+    fun a2aClientDiscoveryRpcResolutionCardAndResultParsing() {
+        val client = com.novogence.novobot.services.a2a.A2AClient
+
+        // Discovery URLs
+        val baseDiscovery = client.buildCardDiscoveryUrls("https://agents.example.com/v1/")
+        assertEquals("https://agents.example.com/v1/.well-known/agent-card.json", baseDiscovery[0])
+        assertEquals("https://agents.example.com/v1/.well-known/agent.json", baseDiscovery[1])
+        assertTrue(baseDiscovery.contains("https://agents.example.com/.well-known/agent-card.json"))
+
+        val directCard = client.buildCardDiscoveryUrls("https://agents.example.com/.well-known/agent-card.json")
+        assertEquals(listOf("https://agents.example.com/.well-known/agent-card.json"), directCard)
+
+        // RPC URL resolution prevents container localhost hijack on remote LAN/cloud hosts
+        assertEquals(
+            "http://192.168.1.40:9000/a2a/rpc",
+            client.resolveRpcUrl("http://192.168.1.40:9000", "http://127.0.0.1:8080/a2a/rpc")
+        )
+        assertEquals(
+            "https://agents.example.com/rpc",
+            client.resolveRpcUrl("https://agents.example.com/.well-known/agent-card.json", "/rpc")
+        )
+
+        // Parse A2A v0.3 Agent Card
+        val v03CardJson = """
+            {
+              "name": "Travel Planner",
+              "description": "Plans itineraries and flights",
+              "url": "https://travel.example.com/a2a",
+              "version": "1.2.0",
+              "protocolVersion": "0.3.0",
+              "capabilities": { "streaming": true },
+              "skills": [
+                { "id": "plan_trip", "name": "Plan Trip", "description": "Creates a day-by-day itinerary" }
+              ]
+            }
+        """.trimIndent()
+        val v03Card = client.parseAgentCardJson(v03CardJson)
+        assertNotNull(v03Card)
+        assertEquals("Travel Planner", v03Card!!.name)
+        assertEquals(false, v03Card.isProtocolV1)
+        assertEquals(true, v03Card.supportsStreaming)
+        assertEquals(1, v03Card.skills.size)
+        assertEquals("plan_trip", v03Card.skills[0].id)
+
+        // Parse A2A v1.0 Agent Card with supportedInterfaces
+        val v10CardJson = """
+            {
+              "name": "Code Auditor",
+              "description": "Audits repositories",
+              "supportedInterfaces": [
+                { "url": "https://audit.example.com/rpc", "protocolBinding": "JSONRPC", "protocolVersion": "1.0" }
+              ],
+              "skills": [
+                { "id": "sec_scan", "name": "Security Scan" }
+              ]
+            }
+        """.trimIndent()
+        val v10Card = client.parseAgentCardJson(v10CardJson)
+        assertNotNull(v10Card)
+        assertEquals(true, v10Card!!.isProtocolV1)
+        assertEquals("https://audit.example.com/rpc", v10Card.url)
+
+        // Parse Task with artifacts (v0.3) and v1.0 wrapped input-required task
+        val jsonCodec = kotlinx.serialization.json.Json { ignoreUnknownKeys = true }
+        val taskRes = client.parseA2AResultElement(
+            jsonCodec.parseToJsonElement(
+                """
+                {
+                  "id": "task-42",
+                  "contextId": "ctx-9",
+                  "status": { "state": "completed" },
+                  "artifacts": [
+                    { "parts": [ { "kind": "text", "text": "Flight booked for Friday." } ] }
+                  ]
+                }
+                """.trimIndent()
+            )
+        )
+        assertEquals("task-42", taskRes.taskId)
+        assertEquals("ctx-9", taskRes.contextId)
+        assertEquals("completed", taskRes.state)
+        assertEquals(listOf("Flight booked for Friday."), taskRes.texts)
+
+        val wrappedInputReq = client.parseA2AResultElement(
+            jsonCodec.parseToJsonElement(
+                """
+                {
+                  "task": {
+                    "id": "task-99",
+                    "contextId": "ctx-99",
+                    "status": {
+                      "state": "TASK_STATE_INPUT_REQUIRED",
+                      "message": { "role": "ROLE_AGENT", "parts": [ { "text": "Which airport?" } ] }
+                    }
+                  }
+                }
+                """.trimIndent()
+            )
+        )
+        assertEquals("input-required", wrappedInputReq.state)
+        val formatted = client.formatInvocationResult(wrappedInputReq, "Travel Planner")
+        assertEquals(false, formatted.isError)
+        assertTrue(formatted.output.contains("Which airport?"))
+        assertTrue(formatted.output.contains("task_id=task-99"))
+    }
+
+    @Test
+    fun savedAutomationA2AStepsAndEffectiveRunContextOverrideChatOffState() {
+        val researchAgent = com.novogence.novobot.data.models.A2AAgentConfig(
+            id = "a2a-research",
+            name = "Research Agent",
+            enabled = false, // Disabled in settings
+            url = "https://research.example.com",
+            bearerToken = "tok-abc"
+        )
+        val codingAgent = com.novogence.novobot.data.models.A2AAgentConfig(
+            id = "a2a-coding",
+            name = "Coding Agent",
+            enabled = true,
+            url = "https://code.example.com"
+        )
+
+        val a2aCall = com.novogence.novobot.data.models.ToolCallRecord(
+            id = "tc-a2a-1",
+            toolName = researchAgent.qualifiedToolName,
+            displayName = researchAgent.name,
+            source = "A2A",
+            argumentsJSON = """{"message":"Find latest Android A2A updates"}"""
+        )
+        val phoneCall = com.novogence.novobot.data.models.ToolCallRecord(
+            id = "tc-phone-1",
+            toolName = "open_app",
+            displayName = "Open App",
+            source = "Phone-Use",
+            argumentsJSON = """{"package":"com.example"}"""
+        )
+        val helper = com.novogence.novobot.data.models.AutomationA2AHelper
+        val isPhone = { name: String -> name == "open_app" }
+        assertTrue(helper.isA2aToolCall(a2aCall, isPhone, listOf(researchAgent, codingAgent)))
+        assertEquals(false, helper.isA2aToolCall(phoneCall, isPhone, listOf(researchAgent, codingAgent)))
+        assertEquals("a2a-research", helper.resolveAgentIdForToolCall(a2aCall, listOf(researchAgent, codingAgent)))
+
+        val automation = SavedAutomation(
+            id = "auto-a2a",
+            name = "Daily Research Brief",
+            prompt = "Ask Research Agent for today's updates",
+            steps = listOf(
+                SavedAutomationStep(
+                    toolName = researchAgent.qualifiedToolName,
+                    displayName = researchAgent.name,
+                    argumentsJSON = """{"message":"Find latest Android A2A updates"}""",
+                    source = "A2A",
+                    a2aAgentID = "a2a-research"
+                )
+            ),
+            activeA2AAgentIDs = listOf("a2a-research"),
+            a2aToolNames = listOf(researchAgent.qualifiedToolName),
+            hasSavedRunContext = true
+        )
+        assertEquals(1, automation.a2aStepCount)
+        assertEquals(0, automation.mcpStepCount)
+        assertEquals(0, automation.phoneStepCount)
+        assertEquals(false, automation.hasPhoneUseSteps)
+
+        // Even when ALL A2A agents are turned OFF in the current chat window (emptySet()),
+        // resolveEffectiveA2AContext activates a2a-research without mutating original persisted config.
+        val resolved = helper.resolveEffectiveA2AContext(
+            automation = automation,
+            configuredAgents = listOf(researchAgent, codingAgent),
+            currentChatActiveAgentIDs = emptySet()
+        )
+        assertEquals(setOf("a2a-research"), resolved.activeAgentIDs)
+        val effectiveResearch = resolved.effectiveAgentConfigs.first { it.id == "a2a-research" }
+        assertEquals(true, effectiveResearch.enabled)
+        assertEquals(false, researchAgent.enabled) // Original config untouched!
+
+        // JSON round-trip preserves A2A step & automation fields
+        val json = kotlinx.serialization.json.Json { ignoreUnknownKeys = true; encodeDefaults = true }
+        val decoded = json.decodeFromString(SavedAutomation.serializer(), json.encodeToString(SavedAutomation.serializer(), automation))
+        assertEquals(listOf("a2a-research"), decoded.activeA2AAgentIDs)
+        assertEquals(listOf("a2a_research_agent"), decoded.a2aToolNames)
+        assertEquals("a2a-research", decoded.steps[0].a2aAgentID)
+        assertTrue(decoded.steps[0].isA2aTool)
+        assertEquals(false, decoded.steps[0].isMcpTool)
+    }
 }
+
 

@@ -1,5 +1,6 @@
 package com.novogence.novobot.services
 
+import com.novogence.novobot.data.models.A2AAgentConfig
 import com.novogence.novobot.data.models.APIProviderConfig
 import com.novogence.novobot.data.models.AppConfig
 import com.novogence.novobot.data.models.ChatMessage
@@ -14,6 +15,7 @@ import com.novogence.novobot.data.models.ToolCallStatus
 import com.novogence.novobot.phoneuse.agent.PhoneUsePrompt
 import com.novogence.novobot.phoneuse.agent.PhoneUseToolExecutor
 import com.novogence.novobot.phoneuse.service.NovoBotAccessibilityService
+import com.novogence.novobot.services.a2a.A2AManager
 import com.novogence.novobot.services.mcp.MCPManager
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.isActive
@@ -53,6 +55,8 @@ data class ChatRunConfiguration(
     val webSearchEnabled: Boolean = false,
     val mcpServerConfigs: List<MCPServerConfig>,
     val activeMCPServerIDs: Set<String>,
+    val a2aAgentConfigs: List<A2AAgentConfig> = emptyList(),
+    val activeA2AAgentIDs: Set<String> = emptySet(),
     val activeSkills: List<SkillDefinition> = emptyList(),
     val defaultSourceDir: String = AppConfig.DEFAULT_SOURCE_DIR,
     val defaultDestinationDir: String = AppConfig.DEFAULT_DESTINATION_DIR,
@@ -76,6 +80,7 @@ internal data class PartialToolCall(
 class ChatOrchestrator(
     private val openAIClient: OpenAIClient = OpenAIClient(),
     private val mcpManager: MCPManager = MCPManager(),
+    private val a2aManager: A2AManager = A2AManager(),
     private val phoneUseExecutor: PhoneUseToolExecutor? = null,
     private val searchService: DuckDuckGoSearchService = DuckDuckGoSearchService(),
     private val localFileService: LocalFileService? = null
@@ -141,9 +146,17 @@ class ChatOrchestrator(
                 )
             )
         }
+        val a2aTools = a2aManager.enabledToolDefinitions(
+            configs = config.a2aAgentConfigs,
+            selectedAgentIDs = config.activeA2AAgentIDs
+        )
+        for (a2aTool in a2aTools) {
+            tools.add(a2aTool.schema)
+        }
 
         val dateTimeContext = formatCurrentDateTimeContext()
         val skillsContext = SkillManager.formatSkillsForSystemPrompt(config.activeSkills)
+        val a2aContext = A2AManager.formatA2ASystemContext(a2aTools)
         val localFilesContext = if (localFileService != null) {
             LocalFileUtils.buildRoutingInstructions(
                 defaultSourceDir = localFileService.resolveSourceDir(),
@@ -155,7 +168,7 @@ class ChatOrchestrator(
             null
         }
         val phoneContext = if (phoneUseActive) PhoneUsePrompt.INSTRUCTIONS else null
-        val combinedExtra = listOfNotNull(dateTimeContext, skillsContext, localFilesContext, phoneContext)
+        val combinedExtra = listOfNotNull(dateTimeContext, skillsContext, a2aContext, localFilesContext, phoneContext)
             .joinToString("\n\n").ifBlank { null }
 
         val apiMessages = OpenAIClient.buildAPIMessages(
@@ -545,7 +558,13 @@ class ChatOrchestrator(
                     if (phoneUseExecutor?.isPhoneUseTool(toolName) == true) {
                         ranPhoneToolThisRun = true
                     }
-                    val meta = describeTool(toolName, argsJSON, config.mcpServerConfigs, config.activeMCPServerIDs)
+                    val meta = describeTool(
+                        name = toolName,
+                        argsJSON = argsJSON,
+                        mcpConfigs = config.mcpServerConfigs,
+                        activeMCPServerIDs = config.activeMCPServerIDs,
+                        a2aConfigs = config.a2aAgentConfigs
+                    )
                     var record = ToolCallRecord(
                         id = callID,
                         toolName = toolName,
@@ -608,6 +627,7 @@ class ChatOrchestrator(
                         withVision = useVision,
                         mcpConfigs = config.mcpServerConfigs,
                         activeMCPServerIDs = config.activeMCPServerIDs,
+                        a2aConfigs = config.a2aAgentConfigs,
                         inferredUserGoogleEmail = lastKnownUserGoogleEmail,
                         onOverlayStatus = { status ->
                             if (overlay != null) {
@@ -754,7 +774,8 @@ class ChatOrchestrator(
         name: String,
         argsJSON: String,
         mcpConfigs: List<MCPServerConfig>,
-        activeMCPServerIDs: Set<String>
+        activeMCPServerIDs: Set<String>,
+        a2aConfigs: List<A2AAgentConfig>
     ): ToolMeta {
         if (name == DuckDuckGoSearchService.SEARCH_TOOL_NAME) {
             return ToolMeta("Web Search", "DuckDuckGo", false)
@@ -803,6 +824,15 @@ class ChatOrchestrator(
                 riskSummary = riskReason
             )
         }
+        val a2aAgent = a2aManager.resolveAgentConfig(name, a2aConfigs)
+        if (a2aAgent != null) {
+            return ToolMeta(
+                displayName = a2aAgent.name,
+                source = "A2A",
+                requiresApproval = a2aAgent.requireApproval,
+                riskSummary = if (a2aAgent.requireApproval) "Delegates task to external A2A agent \"${a2aAgent.name}\"" else null
+            )
+        }
         val mcpTool = mcpManager.resolveTool(name)
         if (mcpTool != null) {
             val needsApproval = mcpConfigs.firstOrNull { it.id == mcpTool.serverID }?.requireApproval ?: false
@@ -817,9 +847,18 @@ class ChatOrchestrator(
         withVision: Boolean,
         mcpConfigs: List<MCPServerConfig>,
         activeMCPServerIDs: Set<String>,
+        a2aConfigs: List<A2AAgentConfig>,
         inferredUserGoogleEmail: String?,
         onOverlayStatus: (String) -> Unit
     ): ToolExecResult {
+        if (name.startsWith("a2a_") || a2aManager.resolveAgentConfig(name, a2aConfigs) != null) {
+            val res = a2aManager.invokeTool(
+                toolName = name,
+                argumentsJSON = argumentsJSON,
+                configs = a2aConfigs
+            )
+            return ToolExecResult(res.output, res.isError, null)
+        }
         if (name == DuckDuckGoSearchService.SEARCH_TOOL_NAME || name == DuckDuckGoSearchService.FETCH_TOOL_NAME) {
             val parsed = try {
                 json.parseToJsonElement(argumentsJSON) as? JsonObject

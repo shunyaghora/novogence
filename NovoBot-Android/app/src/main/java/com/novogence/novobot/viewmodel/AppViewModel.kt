@@ -10,8 +10,11 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.novogence.novobot.automation.AutomationRunCoordinator
 import com.novogence.novobot.automation.AutomationScheduler
+import com.novogence.novobot.data.models.A2AAgentConfig
+import com.novogence.novobot.data.models.A2AAgentSnapshot
 import com.novogence.novobot.data.models.APIProviderConfig
 import com.novogence.novobot.data.models.AppConfig
+import com.novogence.novobot.data.models.AutomationA2AHelper
 import com.novogence.novobot.data.models.AutomationMcpHelper
 import com.novogence.novobot.data.models.ChatAttachment
 import com.novogence.novobot.data.models.ChatMessage
@@ -44,6 +47,7 @@ import com.novogence.novobot.services.OpenAIClient
 import com.novogence.novobot.services.OrchestratorEvent
 import com.novogence.novobot.services.SkillManager
 import com.novogence.novobot.services.ToolApprovalRequest
+import com.novogence.novobot.services.a2a.A2AManager
 import com.novogence.novobot.services.mcp.MCPManager
 import com.novogence.novobot.services.parsers.AttachmentProcessingOptions
 import com.novogence.novobot.services.parsers.AttachmentProcessor
@@ -68,6 +72,7 @@ enum class SettingsTab(val label: String) {
     AUTOMATIONS("Automations"),
     SKILLS("Skills"),
     MCP("MCP"),
+    A2A("A2A"),
     TOOLS("Tools & Parsing"),
     ABOUT("About")
 }
@@ -85,6 +90,14 @@ data class PendingApprovalPrompt(
     val deferred: CompletableDeferred<Boolean>,
     val showingInOverlay: Boolean = false
 )
+
+data class SavableStepCounts(
+    val phoneUseCount: Int = 0,
+    val mcpCount: Int = 0,
+    val a2aCount: Int = 0
+) {
+    val total: Int get() = phoneUseCount + mcpCount + a2aCount
+}
 
 data class AppUiState(
     val config: AppConfig = AppConfig().normalized(),
@@ -109,6 +122,8 @@ data class AppUiState(
     val isSpeakingTTS: Boolean = false,
     val activeMCPServerIDs: Set<String> = emptySet(),
     val mcpSnapshots: Map<String, MCPServerSnapshot> = emptyMap(),
+    val activeA2AAgentIDs: Set<String> = emptySet(),
+    val a2aSnapshots: Map<String, A2AAgentSnapshot> = emptyMap(),
     val availableSkills: List<SkillDefinition> = emptyList(),
     val activeSkillIDs: Set<String> = emptySet(),
     val savedAutomations: List<SavedAutomation> = emptyList(),
@@ -150,6 +165,9 @@ data class AppUiState(
             return count
         }
 
+    val activeA2AAgentCount: Int
+        get() = config.a2aAgents.count { it.enabled && it.url.isNotBlank() && it.id in activeA2AAgentIDs }
+
     val activeSkills: List<SkillDefinition>
         get() = availableSkills.filter { it.id in activeSkillIDs }
 
@@ -164,6 +182,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     private val automationStore = AutomationStore(appContext)
     private val openAIClient = OpenAIClient()
     val mcpManager = MCPManager()
+    val a2aManager = A2AManager()
     private val phoneUseExecutor = PhoneUseToolExecutor(appContext)
     private val localFileService = LocalFileService(
         context = appContext,
@@ -176,6 +195,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     private val orchestrator = ChatOrchestrator(
         openAIClient = openAIClient,
         mcpManager = mcpManager,
+        a2aManager = a2aManager,
         phoneUseExecutor = phoneUseExecutor,
         localFileService = localFileService
     )
@@ -193,17 +213,20 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     private var toastJob: Job? = null
     private var modelRefreshJob: Job? = null
     private var mcpSyncJob: Job? = null
+    private var a2aSyncJob: Job? = null
     private val bootstrapCompleted = CompletableDeferred<Unit>()
     private val pendingScheduledAutomationIds = ArrayDeque<String>()
     private var activeScheduledAutomationId: String? = null
     private var pendingChatToolRestore: ChatToolSettingsSnapshot? = null
     private val temporarilyConnectedDisabledMcpIds = mutableSetOf<String>()
+    private val temporarilyConnectedDisabledA2aIds = mutableSetOf<String>()
 
     private data class ChatToolSettingsSnapshot(
         val activeSkillIDs: Set<String>,
         val webSearchEnabled: Boolean,
         val phoneUseEnabled: Boolean,
-        val activeMCPServerIDs: Set<String>
+        val activeMCPServerIDs: Set<String>,
+        val activeA2AAgentIDs: Set<String>
     )
 
     init {
@@ -272,6 +295,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             val defaultProviderID = loaded.defaultProviderID ?: loaded.providers.firstOrNull()?.id
             val defaultModelID = loaded.defaultModelID.orEmpty()
             val enabledMCP = loaded.mcpServers.filter { it.enabled }.map { it.id }.toSet()
+            val enabledA2A = loaded.a2aAgents.filter { it.enabled }.map { it.id }.toSet()
 
             _uiState.update {
                 it.copy(
@@ -281,7 +305,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     selectedModelID = defaultModelID,
                     webSearchEnabled = loaded.webSearchEnabledByDefault,
                     phoneUseEnabled = loaded.phoneUseEnabledByDefault,
-                    activeMCPServerIDs = enabledMCP
+                    activeMCPServerIDs = enabledMCP,
+                    activeA2AAgentIDs = enabledA2A
                 )
             }
 
@@ -297,6 +322,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             if (loaded.mcpServers.isNotEmpty()) {
                 mcpSyncJob = viewModelScope.launch { syncMCPServers() }
             }
+            if (loaded.a2aAgents.isNotEmpty()) {
+                a2aSyncJob = viewModelScope.launch { syncA2AAgents() }
+            }
         } finally {
             bootstrapCompleted.complete(Unit)
         }
@@ -309,6 +337,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         readAloud.shutdown()
         kotlinx.coroutines.runBlocking {
             runCatching { mcpManager.disconnectAll() }
+            runCatching { a2aManager.disconnectAll() }
         }
     }
 
@@ -823,7 +852,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     private fun sendMessageInternal(
         responseFooter: String?,
         mcpServerConfigsOverride: List<MCPServerConfig>? = null,
-        ensureMcpServerIDs: Set<String> = emptySet()
+        ensureMcpServerIDs: Set<String> = emptySet(),
+        a2aAgentConfigsOverride: List<A2AAgentConfig>? = null,
+        ensureA2aAgentIDs: Set<String> = emptySet()
     ) {
         val state = _uiState.value
         val text = state.composerText.trim()
@@ -880,7 +911,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             extraSkill = turnExtraSkill,
             responseFooter = responseFooter,
             mcpServerConfigsOverride = mcpServerConfigsOverride,
-            ensureMcpServerIDs = ensureMcpServerIDs
+            ensureMcpServerIDs = ensureMcpServerIDs,
+            a2aAgentConfigsOverride = a2aAgentConfigsOverride,
+            ensureA2aAgentIDs = ensureA2aAgentIDs
         )
     }
 
@@ -929,7 +962,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             activeSkillIDs = cur.activeSkillIDs,
             webSearchEnabled = cur.webSearchEnabled,
             phoneUseEnabled = cur.phoneUseEnabled,
-            activeMCPServerIDs = cur.activeMCPServerIDs
+            activeMCPServerIDs = cur.activeMCPServerIDs,
+            activeA2AAgentIDs = cur.activeA2AAgentIDs
         )
     }
 
@@ -941,23 +975,38 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 activeSkillIDs = snapshot.activeSkillIDs,
                 webSearchEnabled = snapshot.webSearchEnabled,
                 phoneUseEnabled = snapshot.phoneUseEnabled,
-                activeMCPServerIDs = snapshot.activeMCPServerIDs
+                activeMCPServerIDs = snapshot.activeMCPServerIDs,
+                activeA2AAgentIDs = snapshot.activeA2AAgentIDs
             )
         }
     }
 
     private suspend fun cleanupTemporarilyConnectedMcpServers() {
-        val toDisconnect = temporarilyConnectedDisabledMcpIds.toList()
-        if (toDisconnect.isEmpty()) return
-        temporarilyConnectedDisabledMcpIds.clear()
-        for (id in toDisconnect) {
-            runCatching { mcpManager.disconnectServer(id) }
+        val toDisconnectMcp = temporarilyConnectedDisabledMcpIds.toList()
+        if (toDisconnectMcp.isNotEmpty()) {
+            temporarilyConnectedDisabledMcpIds.clear()
+            for (id in toDisconnectMcp) {
+                runCatching { mcpManager.disconnectServer(id) }
+            }
+            val snapshots = runCatching {
+                mcpManager.allSnapshots(_uiState.value.config.mcpServers.map { it.id })
+            }.getOrNull()
+            if (snapshots != null) {
+                _uiState.update { it.copy(mcpSnapshots = snapshots) }
+            }
         }
-        val snapshots = runCatching {
-            mcpManager.allSnapshots(_uiState.value.config.mcpServers.map { it.id })
-        }.getOrNull()
-        if (snapshots != null) {
-            _uiState.update { it.copy(mcpSnapshots = snapshots) }
+        val toDisconnectA2a = temporarilyConnectedDisabledA2aIds.toList()
+        if (toDisconnectA2a.isNotEmpty()) {
+            temporarilyConnectedDisabledA2aIds.clear()
+            for (id in toDisconnectA2a) {
+                runCatching { a2aManager.disconnectAgent(id) }
+            }
+            val snapshots = runCatching {
+                a2aManager.allSnapshots(_uiState.value.config.a2aAgents.map { it.id })
+            }.getOrNull()
+            if (snapshots != null) {
+                _uiState.update { it.copy(a2aSnapshots = snapshots) }
+            }
         }
     }
 
@@ -991,6 +1040,36 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private suspend fun ensureA2aAgentsConnectedForRun(
+        agentIDs: Set<String>,
+        effectiveAgentConfigs: List<A2AAgentConfig>
+    ) {
+        if (agentIDs.isEmpty()) return
+        val persistedById = _uiState.value.config.a2aAgents.associateBy { it.id }
+        val effectiveById = effectiveAgentConfigs.associateBy { it.id }
+        val updatedSnapshots = _uiState.value.a2aSnapshots.toMutableMap()
+        var changed = false
+
+        for (id in agentIDs) {
+            val effectiveCfg = effectiveById[id] ?: continue
+            if (a2aManager.isAgentConnected(id)) continue
+            val wasDisabledInSettings = persistedById[id]?.enabled == false
+            val snap = withTimeoutOrNull(15_000L) {
+                runCatching { a2aManager.connectAgent(effectiveCfg) }.getOrNull()
+            }
+            if (snap != null) {
+                updatedSnapshots[id] = snap
+                changed = true
+                if (wasDisabledInSettings) {
+                    temporarilyConnectedDisabledA2aIds.add(id)
+                }
+            }
+        }
+        if (changed) {
+            _uiState.update { it.copy(a2aSnapshots = updatedSnapshots) }
+        }
+    }
+
     fun resolveToolApproval(approved: Boolean) {
         NovoBotAccessibilityService.instance?.overlay?.hideApprovalModal()
         val pending = _uiState.value.pendingApproval ?: return
@@ -1004,7 +1083,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         extraSkill: SkillDefinition? = null,
         responseFooter: String? = null,
         mcpServerConfigsOverride: List<MCPServerConfig>? = null,
-        ensureMcpServerIDs: Set<String> = emptySet()
+        ensureMcpServerIDs: Set<String> = emptySet(),
+        a2aAgentConfigsOverride: List<A2AAgentConfig>? = null,
+        ensureA2aAgentIDs: Set<String> = emptySet()
     ) {
         val state = _uiState.value
         val history = state.currentConversation.messages
@@ -1013,6 +1094,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             skillsForTurn.add(extraSkill)
         }
         val effectiveMcpConfigs = mcpServerConfigsOverride ?: state.config.mcpServers
+        val effectiveA2aConfigs = a2aAgentConfigsOverride ?: state.config.a2aAgents
 
         val runConfig = ChatRunConfiguration(
             provider = provider,
@@ -1024,6 +1106,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             webSearchEnabled = state.webSearchEnabled,
             mcpServerConfigs = effectiveMcpConfigs,
             activeMCPServerIDs = state.activeMCPServerIDs,
+            a2aAgentConfigs = effectiveA2aConfigs,
+            activeA2AAgentIDs = state.activeA2AAgentIDs,
             activeSkills = skillsForTurn,
             defaultSourceDir = state.config.defaultSourceDir,
             defaultDestinationDir = state.config.defaultDestinationDir,
@@ -1049,6 +1133,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             try {
                 if (ensureMcpServerIDs.isNotEmpty()) {
                     ensureMcpServersConnectedForRun(ensureMcpServerIDs, effectiveMcpConfigs)
+                }
+                if (ensureA2aAgentIDs.isNotEmpty()) {
+                    ensureA2aAgentsConnectedForRun(ensureA2aAgentIDs, effectiveA2aConfigs)
                 }
                 val finalMsg = orchestrator.runAssistantTurn(
                     history = history,
@@ -1264,6 +1351,161 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    // MARK: - A2A (Agent2Agent) Management
+
+    suspend fun syncA2AAgents() {
+        val agents = _uiState.value.config.a2aAgents
+        val snapshots = a2aManager.syncAgents(agents)
+        val enabledIDs = agents.filter { it.enabled }.map { it.id }.toSet()
+        _uiState.update { state ->
+            val kept = state.activeA2AAgentIDs.intersect(enabledIDs)
+            state.copy(
+                a2aSnapshots = snapshots,
+                activeA2AAgentIDs = kept + enabledIDs
+            )
+        }
+    }
+
+    fun launchSyncA2AAgents() {
+        viewModelScope.launch { syncA2AAgents() }
+    }
+
+    fun reconnectA2AAgent(agent: A2AAgentConfig) {
+        viewModelScope.launch {
+            val snap = a2aManager.connectAgent(agent)
+            _uiState.update { state ->
+                state.copy(
+                    a2aSnapshots = state.a2aSnapshots + (agent.id to snap),
+                    activeA2AAgentIDs = if (agent.enabled) state.activeA2AAgentIDs + agent.id else state.activeA2AAgentIDs
+                )
+            }
+        }
+    }
+
+    fun removeA2AAgent(id: String) {
+        updateConfig { cfg -> cfg.copy(a2aAgents = cfg.a2aAgents.filterNot { it.id == id }) }
+        _uiState.update { state ->
+            state.copy(
+                activeA2AAgentIDs = state.activeA2AAgentIDs - id,
+                a2aSnapshots = state.a2aSnapshots - id
+            )
+        }
+        viewModelScope.launch { a2aManager.disconnectAgent(id) }
+    }
+
+    fun toggleA2AAgentForChat(agentID: String, enabled: Boolean) {
+        _uiState.update { state ->
+            val next = if (enabled) state.activeA2AAgentIDs + agentID else state.activeA2AAgentIDs - agentID
+            state.copy(activeA2AAgentIDs = next)
+        }
+    }
+
+    /**
+     * Directly invokes/delegates a prompt from the chat window to a specific external A2A agent
+     * without requiring the local LLM to decide on tool calling first.
+     */
+    fun invokeA2AAgentDirectly(agent: A2AAgentConfig, prompt: String, skill: String? = null) {
+        val cleaned = prompt.trim()
+        if (cleaned.isEmpty()) return
+        if (_uiState.value.isGenerating) {
+            showToast("Another task is currently running")
+            return
+        }
+
+        val argsJSON = kotlinx.serialization.json.buildJsonObject {
+            put("message", kotlinx.serialization.json.JsonPrimitive(cleaned))
+            if (!skill.isNullOrBlank()) {
+                put("skill", kotlinx.serialization.json.JsonPrimitive(skill))
+            }
+        }.toString()
+        val callID = "a2a_direct_${System.currentTimeMillis()}"
+        val userMsg = ChatMessage(
+            role = MessageRole.user,
+            content = cleaned
+        )
+        var record = ToolCallRecord(
+            id = callID,
+            toolName = agent.qualifiedToolName,
+            displayName = agent.name,
+            source = "A2A",
+            argumentsJSON = argsJSON,
+            status = ToolCallStatus.running
+        )
+        var assistantMsg = ChatMessage(
+            role = MessageRole.assistant,
+            content = "",
+            toolCalls = listOf(record),
+            isStreaming = true
+        )
+
+        _uiState.update { cur ->
+            cur.copy(
+                showingSettings = false,
+                isGenerating = true,
+                errorBanner = null,
+                currentConversation = cur.currentConversation.copy(
+                    messages = cur.currentConversation.messages + userMsg + assistantMsg,
+                    updatedAtEpochMs = System.currentTimeMillis()
+                )
+            )
+        }
+
+        generationJob = viewModelScope.launch {
+            var wasCancelled = false
+            try {
+                val start = System.currentTimeMillis()
+                val effectiveAgent = agent.copy(enabled = true)
+                val res = a2aManager.invokeTool(
+                    toolName = agent.qualifiedToolName,
+                    argumentsJSON = argsJSON,
+                    configs = listOf(effectiveAgent),
+                    preferredAgentID = agent.id
+                )
+                record = record.copy(
+                    output = res.output,
+                    isError = res.isError,
+                    status = if (res.isError) ToolCallStatus.failed else ToolCallStatus.completed,
+                    durationMs = (System.currentTimeMillis() - start).toInt()
+                )
+                assistantMsg = assistantMsg.copy(
+                    content = if (res.isError) "_${res.output}_" else res.output,
+                    toolCalls = listOf(record),
+                    isStreaming = false
+                )
+                updateAssistantMessageInState(assistantMsg)
+                if (!res.isError) {
+                    playCompletionDing()
+                }
+            } catch (e: CancellationException) {
+                wasCancelled = true
+                throw e
+            } catch (e: Exception) {
+                val errMsg = ApiErrorFormatter.formatThrowable(e)
+                record = record.copy(
+                    output = errMsg,
+                    isError = true,
+                    status = ToolCallStatus.failed
+                )
+                assistantMsg = assistantMsg.copy(
+                    content = "_Error invoking A2A agent ${agent.name}: ${errMsg}_",
+                    toolCalls = listOf(record),
+                    isStreaming = false
+                )
+                updateAssistantMessageInState(assistantMsg)
+            } finally {
+                _uiState.update { cur ->
+                    cur.copy(
+                        isGenerating = false,
+                        returnToChatEventCount = if (!wasCancelled) cur.returnToChatEventCount + 1 else cur.returnToChatEventCount
+                    )
+                }
+                generationJob = null
+                persistCurrentIfSaved()
+                drainNextPendingScheduledAutomation()
+            }
+        }
+    }
+
     // MARK: - Skills (.md) Management
 
     fun reloadSkills() {
@@ -1403,13 +1645,21 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     fun isPhoneUseToolName(toolName: String): Boolean = phoneUseExecutor.isPhoneUseTool(toolName)
 
-    fun savableStepCounts(message: ChatMessage): Pair<Int, Int> {
+    fun savableStepCounts(message: ChatMessage): SavableStepCounts {
         val state = _uiState.value
         var phoneCount = 0
         var mcpCount = 0
+        var a2aCount = 0
         for (call in message.toolCalls) {
             if (phoneUseExecutor.isPhoneUseTool(call.toolName)) {
                 phoneCount += 1
+            } else if (AutomationA2AHelper.isA2aToolCall(
+                    call = call,
+                    isPhoneUseTool = { phoneUseExecutor.isPhoneUseTool(it) },
+                    a2aAgents = state.config.a2aAgents
+                )
+            ) {
+                a2aCount += 1
             } else if (AutomationMcpHelper.isMcpToolCall(
                     call = call,
                     isPhoneUseTool = { phoneUseExecutor.isPhoneUseTool(it) },
@@ -1420,7 +1670,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 mcpCount += 1
             }
         }
-        return phoneCount to mcpCount
+        return SavableStepCounts(phoneUseCount = phoneCount, mcpCount = mcpCount, a2aCount = a2aCount)
     }
 
     private fun originalPromptForMessage(message: ChatMessage): String {
@@ -1452,6 +1702,11 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         val stepsSummary = message.toolCalls
             .filter { call ->
                 phoneUseExecutor.isPhoneUseTool(call.toolName) ||
+                    AutomationA2AHelper.isA2aToolCall(
+                        call = call,
+                        isPhoneUseTool = { phoneUseExecutor.isPhoneUseTool(it) },
+                        a2aAgents = state.config.a2aAgents
+                    ) ||
                     AutomationMcpHelper.isMcpToolCall(
                         call = call,
                         isPhoneUseTool = { phoneUseExecutor.isPhoneUseTool(it) },
@@ -1462,6 +1717,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             .joinToString("; ") { call ->
                 if (phoneUseExecutor.isPhoneUseTool(call.toolName)) {
                     call.displayName.ifBlank { phoneUseExecutor.displayNameFor(call.toolName) }
+                } else if (call.toolName.startsWith("a2a_") || call.source.startsWith("A2A", ignoreCase = true)) {
+                    "A2A:${call.displayName.ifBlank { call.toolName }}"
                 } else {
                     call.displayName.ifBlank { AutomationMcpHelper.extractRawMcpToolName(call.toolName) }
                 }
@@ -1495,6 +1752,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         val savedSteps = mutableListOf<SavedAutomationStep>()
         val usedMcpServerIDs = linkedSetOf<String>()
         val usedMcpToolNames = linkedSetOf<String>()
+        val usedA2aAgentIDs = linkedSetOf<String>()
+        val usedA2aToolNames = linkedSetOf<String>()
 
         for (call in message.toolCalls) {
             if (phoneUseExecutor.isPhoneUseTool(call.toolName)) {
@@ -1504,7 +1763,32 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                         displayName = call.displayName.ifBlank { phoneUseExecutor.displayNameFor(call.toolName) },
                         argumentsJSON = call.replayArgumentsJSON ?: call.argumentsJSON,
                         source = "Phone-Use",
-                        mcpServerID = null
+                        mcpServerID = null,
+                        a2aAgentID = null
+                    )
+                )
+            } else if (AutomationA2AHelper.isA2aToolCall(
+                    call = call,
+                    isPhoneUseTool = { phoneUseExecutor.isPhoneUseTool(it) },
+                    a2aAgents = curState.config.a2aAgents
+                )
+            ) {
+                val resolvedAgentId = AutomationA2AHelper.resolveAgentIdForToolCall(
+                    call = call,
+                    a2aAgents = curState.config.a2aAgents
+                )
+                if (resolvedAgentId != null) {
+                    usedA2aAgentIDs.add(resolvedAgentId)
+                }
+                usedA2aToolNames.add(call.toolName)
+                savedSteps.add(
+                    SavedAutomationStep(
+                        toolName = call.toolName,
+                        displayName = call.displayName.ifBlank { call.toolName },
+                        argumentsJSON = call.replayArgumentsJSON ?: call.argumentsJSON,
+                        source = "A2A",
+                        mcpServerID = null,
+                        a2aAgentID = resolvedAgentId
                     )
                 )
             } else if (AutomationMcpHelper.isMcpToolCall(
@@ -1531,7 +1815,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                         },
                         argumentsJSON = call.replayArgumentsJSON ?: call.argumentsJSON,
                         source = call.source.ifBlank { "MCP" },
-                        mcpServerID = resolvedServerId
+                        mcpServerID = resolvedServerId,
+                        a2aAgentID = null
                     )
                 )
             }
@@ -1543,6 +1828,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         val combinedMcpServerIDs = (usedMcpServerIDs + curState.activeMCPServerIDs).distinct()
+        val combinedA2aAgentIDs = (usedA2aAgentIDs + curState.activeA2AAgentIDs).distinct()
         val item = SavedAutomation(
             name = cleaned,
             prompt = fullPrompt,
@@ -1551,16 +1837,21 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             webSearchEnabled = curState.webSearchEnabled,
             activeMCPServerIDs = combinedMcpServerIDs,
             mcpToolNames = usedMcpToolNames.toList(),
+            activeA2AAgentIDs = combinedA2aAgentIDs,
+            a2aToolNames = usedA2aToolNames.toList(),
             hasSavedRunContext = true
         )
         viewModelScope.launch {
             val toastLabel = if (savedSteps.isNotEmpty()) {
-                val mcpCount = savedSteps.count { it.isMcpTool }
-                if (mcpCount > 0) {
-                    "Saved automation \"$cleaned\" (${savedSteps.size} steps, $mcpCount MCP)"
-                } else {
-                    "Saved automation \"$cleaned\" (${savedSteps.size} steps)"
+                val tags = buildList {
+                    val mcpCount = savedSteps.count { it.isMcpTool }
+                    val a2aCount = savedSteps.count { it.isA2aTool }
+                    if (mcpCount > 0) add("$mcpCount MCP")
+                    if (a2aCount > 0) add("$a2aCount A2A")
                 }
+                val suffix = if (tags.isNotEmpty()) " (${savedSteps.size} steps, ${tags.joinToString(", ")})"
+                else " (${savedSteps.size} steps)"
+                "Saved automation \"$cleaned\"$suffix"
             } else {
                 "Saved automation \"$cleaned\""
             }
@@ -1678,7 +1969,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
 
-            // Ensure required MCP servers are connected on cold start.
+            // Ensure required MCP servers and A2A agents are connected on cold start.
             val mcpContext = AutomationMcpHelper.resolveEffectiveMcpContext(
                 automation = existing,
                 configuredServers = _uiState.value.config.mcpServers,
@@ -1688,6 +1979,16 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 mcpContext.activeServerIDs.any { !mcpManager.isServerConnected(it) }
             ) {
                 withTimeoutOrNull(15_000L) { mcpSyncJob?.join() }
+            }
+            val a2aContext = AutomationA2AHelper.resolveEffectiveA2AContext(
+                automation = existing,
+                configuredAgents = _uiState.value.config.a2aAgents,
+                currentChatActiveAgentIDs = _uiState.value.activeA2AAgentIDs
+            )
+            if (a2aContext.activeAgentIDs.isNotEmpty() &&
+                a2aContext.activeAgentIDs.any { !a2aManager.isAgentConnected(it) }
+            ) {
+                withTimeoutOrNull(15_000L) { a2aSyncJob?.join() }
             }
 
             runSavedAutomation(existing, fromSchedule = true)
@@ -1727,6 +2028,11 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             configuredServers = initialState.config.mcpServers,
             currentChatActiveServerIDs = initialState.activeMCPServerIDs
         )
+        val a2aContext = AutomationA2AHelper.resolveEffectiveA2AContext(
+            automation = automation,
+            configuredAgents = initialState.config.a2aAgents,
+            currentChatActiveAgentIDs = initialState.activeA2AAgentIDs
+        )
         val savedSkillIDSet = automation.skillIDs.toSet()
         val resolvedSkillIDs = if (automation.hasSavedRunContext) {
             initialState.availableSkills.map { it.id }.filter { it in savedSkillIDSet }.toSet()
@@ -1749,6 +2055,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                         activeSkillIDs = resolvedSkillIDs,
                         webSearchEnabled = resolvedWebSearch,
                         activeMCPServerIDs = mcpContext.activeServerIDs,
+                        activeA2AAgentIDs = a2aContext.activeAgentIDs,
                         showingSettings = false
                     )
                 }
@@ -1756,7 +2063,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 sendMessageInternal(
                     responseFooter = "_${formatSkillsUsedLine(resolvedSkills)}_",
                     mcpServerConfigsOverride = mcpContext.effectiveServerConfigs,
-                    ensureMcpServerIDs = mcpContext.activeServerIDs
+                    ensureMcpServerIDs = mcpContext.activeServerIDs,
+                    a2aAgentConfigsOverride = a2aContext.effectiveAgentConfigs,
+                    ensureA2aAgentIDs = a2aContext.activeAgentIDs
                 )
                 if (!_uiState.value.isGenerating) {
                     restoreChatToolSettingsSynchronously()
@@ -1794,6 +2103,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 activeSkillIDs = resolvedSkillIDs,
                 webSearchEnabled = resolvedWebSearch,
                 activeMCPServerIDs = mcpContext.activeServerIDs,
+                activeA2AAgentIDs = a2aContext.activeAgentIDs,
                 currentConversation = cur.currentConversation.copy(
                     messages = cur.currentConversation.messages + userMsg + assistantMsg,
                     updatedAtEpochMs = System.currentTimeMillis()
@@ -1822,10 +2132,21 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 if (mcpContext.activeServerIDs.isNotEmpty()) {
                     ensureMcpServersConnectedForRun(mcpContext.activeServerIDs, mcpContext.effectiveServerConfigs)
                 }
+                if (a2aContext.activeAgentIDs.isNotEmpty()) {
+                    ensureA2aAgentsConnectedForRun(a2aContext.activeAgentIDs, a2aContext.effectiveAgentConfigs)
+                }
 
                 for ((idx, step) in automation.steps.withIndex()) {
                     val callID = "auto_${automation.id.take(6)}_$idx"
+                    val isA2aStep = step.isA2aTool
                     val isMcpStep = step.isMcpTool
+                    val effectiveA2aAgent = if (isA2aStep) {
+                        a2aManager.resolveAgentConfig(
+                            toolName = step.toolName,
+                            configs = a2aContext.effectiveAgentConfigs,
+                            preferredAgentID = step.a2aAgentID
+                        )
+                    } else null
                     val effectiveServerCfg = if (isMcpStep) {
                         val prefixMatch = mcpContext.effectiveServerConfigs.firstOrNull { srv ->
                             step.toolName.startsWith("mcp_${srv.sanitizedKey}__")
@@ -1837,17 +2158,19 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                         }
                     } else null
 
-                    val riskReason = if (isMcpStep) {
-                        if (effectiveServerCfg?.requireApproval == true) {
+                    val riskReason = when {
+                        isA2aStep -> if (effectiveA2aAgent?.requireApproval == true) {
+                            "A2A agent \"${effectiveA2aAgent.name}\" requires approval before delegation."
+                        } else null
+                        isMcpStep -> if (effectiveServerCfg?.requireApproval == true) {
                             "MCP server \"${effectiveServerCfg.name}\" requires approval before running ${step.displayName}."
                         } else null
-                    } else {
-                        phoneUseExecutor.checkRisk(step.toolName, step.argumentsJSON)
+                        else -> phoneUseExecutor.checkRisk(step.toolName, step.argumentsJSON)
                     }
-                    val stepSource = if (isMcpStep) {
-                        effectiveServerCfg?.name ?: step.source.ifBlank { "MCP" }
-                    } else {
-                        "Automation"
+                    val stepSource = when {
+                        isA2aStep -> "A2A"
+                        isMcpStep -> effectiveServerCfg?.name ?: step.source.ifBlank { "MCP" }
+                        else -> "Automation"
                     }
 
                     var record = ToolCallRecord(
@@ -1881,7 +2204,11 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                         }
                         if (useOverlay) {
                             overlay.showApprovalModal(
-                                title = if (isMcpStep) "Approve MCP Automation Step?" else "Confirm Sensitive Automation Step?",
+                                title = when {
+                                    isA2aStep -> "Approve A2A Agent Delegation?"
+                                    isMcpStep -> "Approve MCP Automation Step?"
+                                    else -> "Confirm Sensitive Automation Step?"
+                                },
                                 subtitle = "${automation.name} -> ${step.displayName}",
                                 riskSummary = riskReason,
                                 argumentsJSON = step.argumentsJSON,
@@ -1930,22 +2257,34 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
                     val start = System.currentTimeMillis()
                     overlay?.updateStatus("Step ${idx + 1}/${automation.steps.size}: ${step.displayName}")
-                    val (stepOutput, stepIsError) = if (isMcpStep) {
-                        val mcpRes = mcpManager.executeToolWithFallback(
-                            qualifiedName = step.toolName,
-                            fallbackToolName = step.displayName,
-                            serverID = step.mcpServerID ?: effectiveServerCfg?.id,
-                            argumentsJSON = step.argumentsJSON
-                        )
-                        mcpRes.output to mcpRes.isError
-                    } else {
-                        val res = phoneUseExecutor.execute(
-                            name = step.toolName,
-                            argumentsJSON = step.argumentsJSON,
-                            includeVisionScreenshots = false,
-                            onStatusUpdate = { s -> overlay?.updateStatus("Step ${idx + 1}/${automation.steps.size}: $s") }
-                        )
-                        res.output to res.isError
+                    val (stepOutput, stepIsError) = when {
+                        isA2aStep -> {
+                            val a2aRes = a2aManager.invokeTool(
+                                toolName = step.toolName,
+                                argumentsJSON = step.argumentsJSON,
+                                configs = a2aContext.effectiveAgentConfigs,
+                                preferredAgentID = step.a2aAgentID ?: effectiveA2aAgent?.id
+                            )
+                            a2aRes.output to a2aRes.isError
+                        }
+                        isMcpStep -> {
+                            val mcpRes = mcpManager.executeToolWithFallback(
+                                qualifiedName = step.toolName,
+                                fallbackToolName = step.displayName,
+                                serverID = step.mcpServerID ?: effectiveServerCfg?.id,
+                                argumentsJSON = step.argumentsJSON
+                            )
+                            mcpRes.output to mcpRes.isError
+                        }
+                        else -> {
+                            val res = phoneUseExecutor.execute(
+                                name = step.toolName,
+                                argumentsJSON = step.argumentsJSON,
+                                includeVisionScreenshots = false,
+                                onStatusUpdate = { s -> overlay?.updateStatus("Step ${idx + 1}/${automation.steps.size}: $s") }
+                            )
+                            res.output to res.isError
+                        }
                     }
                     record = record.copy(
                         output = stepOutput,
@@ -2015,6 +2354,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                         webSearchEnabled = resolvedWebSearch,
                         mcpServerConfigs = mcpContext.effectiveServerConfigs,
                         activeMCPServerIDs = mcpContext.activeServerIDs,
+                        a2aAgentConfigs = a2aContext.effectiveAgentConfigs,
+                        activeA2AAgentIDs = a2aContext.activeAgentIDs,
                         activeSkills = resolvedSkills,
                         defaultSourceDir = curState.config.defaultSourceDir,
                         defaultDestinationDir = curState.config.defaultDestinationDir,

@@ -29,6 +29,7 @@ import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Extension
 import androidx.compose.material.icons.filled.GraphicEq
+import androidx.compose.material.icons.filled.Hub
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.Psychology
@@ -72,6 +73,7 @@ fun ComposerBar(
     onPickPhotos: () -> Unit,
     onOpenSkillsSheet: () -> Unit,
     onOpenAutomationsSheet: () -> Unit = {},
+    onOpenA2ASheet: () -> Unit = {},
     onVoiceInputClick: () -> Unit,
     onHandsFreeClick: () -> Unit,
     onPreviewAttachment: (ChatAttachment) -> Unit,
@@ -367,6 +369,16 @@ fun ComposerBar(
                         active = mcpCount > 0,
                         activeColor = MaterialTheme.colorScheme.tertiary,
                         onClick = { viewModel.openSettings(SettingsTab.MCP) }
+                    )
+
+                    // A2A Agents Pill (placed immediately after MCP)
+                    val a2aCount = state.activeA2AAgentCount
+                    ComposerPill(
+                        icon = Icons.Default.Hub,
+                        label = if (a2aCount > 0) "A2A ($a2aCount)" else "A2A",
+                        active = a2aCount > 0,
+                        activeColor = Color(0xFF0284C7),
+                        onClick = onOpenA2ASheet
                     )
 
                     // Temporary Session Reasoning Level Selector

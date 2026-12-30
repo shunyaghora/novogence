@@ -270,14 +270,21 @@ fun AutomationsSettingsTab(
                                 text = buildString {
                                     if (auto.steps.isNotEmpty()) {
                                         append("${auto.steps.size} step${if (auto.steps.size == 1) "" else "s"}")
-                                        if (auto.mcpStepCount > 0) {
-                                            append(" (${auto.mcpStepCount} MCP)")
+                                        val breakdown = buildList {
+                                            if (auto.mcpStepCount > 0) add("${auto.mcpStepCount} MCP")
+                                            if (auto.a2aStepCount > 0) add("${auto.a2aStepCount} A2A")
+                                        }
+                                        if (breakdown.isNotEmpty()) {
+                                            append(" (${breakdown.joinToString(", ")})")
                                         }
                                     } else {
                                         append("Prompt automation")
                                     }
                                     if (auto.mcpStepCount == 0 && auto.activeMCPServerIDs.isNotEmpty()) {
                                         append(" · ${auto.activeMCPServerIDs.size} MCP")
+                                    }
+                                    if (auto.a2aStepCount == 0 && auto.activeA2AAgentIDs.isNotEmpty()) {
+                                        append(" · ${auto.activeA2AAgentIDs.size} A2A")
                                     }
                                     if (schedLabel != null) append(" · $schedLabel")
                                 },
