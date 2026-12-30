@@ -258,6 +258,27 @@ class NovoBotUnitTests {
         val exported = MCPServerConfig.exportToStandardJSON(servers)
         assertTrue(exported.contains("remote-tools"))
 
+        val withBearer = MCPServerConfig(
+            name = "auth-mcp",
+            url = "https://mcp.example.com",
+            bearerToken = "Bearer mcp-secret-123",
+            headers = listOf(
+                com.novogence.novobot.data.models.KeyValuePair(key = "X-Org", value = "novogence"),
+                com.novogence.novobot.data.models.KeyValuePair(key = "authorization", value = "Basic stale")
+            )
+        )
+        assertEquals("mcp-secret-123", withBearer.normalizedBearerToken)
+        val effectiveHeaders = withBearer.buildRequestHeaders()
+        assertEquals("novogence", effectiveHeaders["X-Org"])
+        assertEquals("Bearer mcp-secret-123", effectiveHeaders["Authorization"])
+        assertEquals(1, effectiveHeaders.keys.count { it.equals("Authorization", ignoreCase = true) })
+
+        val bearerExported = MCPServerConfig.exportToStandardJSON(listOf(withBearer))
+        assertTrue(bearerExported.contains("mcp-secret-123"))
+        val bearerImported = MCPServerConfig.importFromStandardJSON(bearerExported)
+        assertEquals(1, bearerImported.size)
+        assertEquals("mcp-secret-123", bearerImported[0].normalizedBearerToken)
+
         val sse = "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":42,\"result\":{\"tools\":[]}}\n"
         val rpc = HTTPMCPTransport.extractRPCMessageFromSSE(sse, 42L)
         assertNotNull(rpc)

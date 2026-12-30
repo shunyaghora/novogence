@@ -1509,9 +1509,8 @@ class LocalFileService(
             try {
                 val reqBuilder = Request.Builder().url(url).get()
                 if (sameOrigin) {
-                    for (h in serverConfig!!.headers) {
-                        val k = h.key.trim()
-                        if (k.isNotEmpty()) reqBuilder.header(k, h.value)
+                    for ((k, v) in serverConfig!!.buildRequestHeaders()) {
+                        reqBuilder.header(k, v)
                     }
                 }
                 client.newCall(reqBuilder.build()).execute().use { response ->

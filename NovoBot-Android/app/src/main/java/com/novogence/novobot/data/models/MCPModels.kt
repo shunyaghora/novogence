@@ -37,6 +37,7 @@ data class MCPServerConfig(
     val env: List<KeyValuePair> = emptyList(),
     val workingDirectory: String = "",
     val url: String = "",
+    val bearerToken: String = "",
     val headers: List<KeyValuePair> = emptyList(),
     val requireApproval: Boolean = false,
     val disabledTools: Set<String> = emptySet()
@@ -49,6 +50,42 @@ data class MCPServerConfig(
             val cleaned = mapped.split('_').filter { it.isNotEmpty() }.joinToString("_")
             return if (cleaned.isEmpty()) id.take(8).lowercase() else cleaned.take(24)
         }
+
+    /**
+     * Normalized bearer token with any accidental leading "Bearer " prefix stripped.
+     */
+    val normalizedBearerToken: String
+        get() {
+            val trimmed = bearerToken.trim()
+            return if (trimmed.startsWith("Bearer ", ignoreCase = true)) {
+                trimmed.substring(7).trim()
+            } else {
+                trimmed
+            }
+        }
+
+    /**
+     * Builds effective HTTP headers combining optional custom headers and the optional Bearer token.
+     * When a Bearer token is provided, it sets Authorization without duplicating case-variant keys.
+     */
+    fun buildRequestHeaders(): Map<String, String> {
+        val result = linkedMapOf<String, String>()
+        for (pair in headers) {
+            val k = pair.key.trim()
+            if (k.isNotEmpty()) {
+                result[k] = pair.value
+            }
+        }
+        val token = normalizedBearerToken
+        if (token.isNotEmpty()) {
+            val existingAuthKey = result.keys.firstOrNull { it.equals("Authorization", ignoreCase = true) }
+            if (existingAuthKey != null) {
+                result.remove(existingAuthKey)
+            }
+            result["Authorization"] = "Bearer $token"
+        }
+        return result
+    }
 
     companion object {
         private val prettyJson = Json {
@@ -71,6 +108,9 @@ data class MCPServerConfig(
                 val url = obj["url"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
                 val command = obj["command"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
                 if (url.isNotEmpty()) {
+                    val token = obj["bearerToken"]?.jsonPrimitive?.contentOrNull
+                        ?: obj["token"]?.jsonPrimitive?.contentOrNull
+                        ?: ""
                     val headers = (obj["headers"] as? JsonObject)?.entries?.sortedBy { it.key }?.mapNotNull { (k, v) ->
                         v.jsonPrimitive.contentOrNull?.let { KeyValuePair(key = k, value = it) }
                     } ?: emptyList()
@@ -80,6 +120,7 @@ data class MCPServerConfig(
                             enabled = true,
                             transport = MCPTransportType.http,
                             url = url,
+                            bearerToken = token,
                             headers = headers
                         )
                     )
@@ -131,6 +172,9 @@ data class MCPServerConfig(
 
                                 MCPTransportType.http -> {
                                     put("url", JsonPrimitive(server.url))
+                                    if (server.normalizedBearerToken.isNotEmpty()) {
+                                        put("bearerToken", JsonPrimitive(server.normalizedBearerToken))
+                                    }
                                     val validHeaders = server.headers.filter { it.key.isNotBlank() }
                                     if (validHeaders.isNotEmpty()) {
                                         put("headers", buildJsonObject {

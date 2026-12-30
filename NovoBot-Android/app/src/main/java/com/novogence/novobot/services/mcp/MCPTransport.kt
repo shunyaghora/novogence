@@ -104,9 +104,8 @@ class HTTPMCPTransport(private val config: MCPServerConfig) : MCPTransport {
         if (!currentSid.isNullOrEmpty()) {
             reqBuilder.header("Mcp-Session-Id", currentSid)
         }
-        for (h in config.headers) {
-            val k = h.key.trim()
-            if (k.isNotEmpty()) reqBuilder.header(k, h.value)
+        for ((k, v) in config.buildRequestHeaders()) {
+            reqBuilder.header(k, v)
         }
 
         val client = HttpClientFactory.create(timeoutSeconds = timeoutSeconds, allowSelfSignedTLS = true)
@@ -170,9 +169,8 @@ class HTTPMCPTransport(private val config: MCPServerConfig) : MCPTransport {
             if (!currentSid.isNullOrEmpty()) {
                 reqBuilder.header("Mcp-Session-Id", currentSid)
             }
-            for (h in config.headers) {
-                val k = h.key.trim()
-                if (k.isNotEmpty()) reqBuilder.header(k, h.value)
+            for ((k, v) in config.buildRequestHeaders()) {
+                reqBuilder.header(k, v)
             }
             val client = HttpClientFactory.create(timeoutSeconds = 15.0, allowSelfSignedTLS = true)
             runCatching {
