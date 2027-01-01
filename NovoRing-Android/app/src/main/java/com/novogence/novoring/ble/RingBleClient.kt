@@ -265,16 +265,16 @@ class RingBleClient(
     }
 
     fun startAccelStream() {
-        val cmd = activeDriver?.startAccelStreamCommand() ?: return
-        enqueueWrite(cmd)
+        val driver = activeDriver ?: return
+        driver.startAccelStreamCommand()?.let { enqueueWrite(it) }
         _state.update { it.copy(isStreaming = true) }
         if (config.enablePollFallback) startPolling()
     }
 
     fun stopAccelStream() {
         stopPolling()
-        val cmd = activeDriver?.stopAccelStreamCommand() ?: return
-        enqueueWrite(cmd)
+        val driver = activeDriver ?: return
+        driver.stopAccelStreamCommand()?.let { enqueueWrite(it) }
         _state.update { it.copy(isStreaming = false) }
     }
 

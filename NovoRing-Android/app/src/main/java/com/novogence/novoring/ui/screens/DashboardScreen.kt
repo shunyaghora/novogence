@@ -40,6 +40,7 @@ import androidx.compose.ui.unit.dp
 import com.novogence.novoring.ble.RingBleClient
 import com.novogence.novoring.ble.RingConnectionState
 import com.novogence.novoring.gesture.RingGesture
+import com.novogence.novoring.gesture.TrainedGestureDetection
 import com.novogence.novoring.service.RingController
 import com.novogence.novoring.ui.components.AccelWaveformChart
 import com.novogence.novoring.ui.theme.NovoAmber
@@ -47,6 +48,7 @@ import com.novogence.novoring.ui.theme.NovoGreen
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlin.math.roundToInt
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -54,6 +56,7 @@ fun DashboardScreen(
     bleState: RingBleClient.BleUiState,
     appSettings: RingController.AppSettingsState,
     telemetry: RingController.TelemetryState,
+    lastTrainedDetection: TrainedGestureDetection? = null,
     accessibilityEnabled: Boolean,
     onOpenRingTab: () -> Unit,
     onOpenAccessibilitySettings: () -> Unit,
@@ -310,22 +313,39 @@ fun DashboardScreen(
                     Icon(Icons.Default.TouchApp, contentDescription = null, tint = MaterialTheme.colorScheme.secondary)
                     Text("Last Gesture", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
                 }
-                val last = telemetry.lastGesture
-                if (last == null) {
+                val lastBuiltIn = telemetry.lastGesture
+                val showTrained = lastTrainedDetection != null &&
+                    (lastBuiltIn == null || lastTrainedDetection.timestampMs >= lastBuiltIn.timestampMs)
+                if (!showTrained && lastBuiltIn == null) {
                     Text(
                         text = "No gesture detected yet",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
-                } else {
-                    val timeStr = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date(last.timestampMs))
-                    val unitStr = if (last.gesture == RingGesture.TWIST_CW || last.gesture == RingGesture.TWIST_CCW) {
-                        "%.0f°".format(last.peakG)
+                } else if (showTrained && lastTrainedDetection != null) {
+                    val timeStr = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date(lastTrainedDetection.timestampMs))
+                    val pct = (lastTrainedDetection.confidence * 100f).roundToInt()
+                    Text(
+                        text = "${lastTrainedDetection.gesture.name}  ·  $pct%  ·  $timeStr (${lastTrainedDetection.source.label})",
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.Medium,
+                    )
+                    telemetry.lastActionSummary?.let {
+                        Text(
+                            text = "Action: $it",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                } else if (lastBuiltIn != null) {
+                    val timeStr = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date(lastBuiltIn.timestampMs))
+                    val unitStr = if (lastBuiltIn.gesture == RingGesture.TWIST_CW || lastBuiltIn.gesture == RingGesture.TWIST_CCW) {
+                        "%.0f°".format(lastBuiltIn.peakG)
                     } else {
-                        "%.2fg".format(last.peakG)
+                        "%.2fg".format(lastBuiltIn.peakG)
                     }
                     Text(
-                        text = "${last.gesture.displayName}  ·  $unitStr  ·  $timeStr (${last.source.label})",
+                        text = "${lastBuiltIn.gesture.displayName}  ·  $unitStr  ·  $timeStr (${lastBuiltIn.source.label})",
                         style = MaterialTheme.typography.bodyMedium,
                         fontWeight = FontWeight.Medium,
                     )

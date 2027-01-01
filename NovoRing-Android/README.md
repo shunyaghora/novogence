@@ -28,6 +28,21 @@ Smart-ring Bluetooth Low Energy (BLE) accelerometer receiver and finger-gesture 
 | Shake | Go Home |
 | Ring Shutter Event (`0x07`) | Camera Shutter |
 
+## Gesture Training
+
+1. Navigate to the **Gestures** tab.
+2. Tap **Start Raw Data Mode** to begin receiving accelerometer data (from your connected BLE ring, or Phone IMU when no ring is paired).
+3. Record a Gesture:
+   - Tap **Start Recording**.
+   - Perform your gesture (e.g., point up, tilt left, twist clockwise).
+   - Tap **Stop Recording** (aim for 20–30+ samples).
+   - Name and save your gesture.
+4. Add Actions (optional):
+   - Tap a saved gesture to expand details.
+   - Select **Add Action** to configure triggers.
+   - Actions trigger when the gesture is detected with **80%+ confidence**.
+   - Toggle actions on/off using the **Action Triggers** switch.
+
 ## Build & Test
 
 ```bash

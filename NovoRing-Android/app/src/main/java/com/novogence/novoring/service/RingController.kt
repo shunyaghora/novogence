@@ -17,13 +17,18 @@ import com.novogence.novoring.ble.RingFamily
 import com.novogence.novoring.ble.RingSignalEvent
 import com.novogence.novoring.ble.SignalSource
 import com.novogence.novoring.data.SettingsRepository
+import com.novogence.novoring.gesture.AccelPoint3D
 import com.novogence.novoring.gesture.GestureConfig
 import com.novogence.novoring.gesture.GestureDetectorEngine
 import com.novogence.novoring.gesture.GestureEvent
+import com.novogence.novoring.gesture.GestureTrainingState
 import com.novogence.novoring.gesture.ProcessedSample
 import com.novogence.novoring.gesture.RingGesture
 import com.novogence.novoring.gesture.SensitivityPreset
 import com.novogence.novoring.gesture.SignalProcessor
+import com.novogence.novoring.gesture.TrainedGesture
+import com.novogence.novoring.gesture.TrainedGestureDetection
+import com.novogence.novoring.gesture.TrainedGestureRecognizer
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -35,13 +40,16 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import java.util.UUID
 import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.roundToInt
 
 /**
  * Central application-scoped coordinator uniting:
  * - BLE smart ring transport ([RingBleClient])
  * - Optional phone accelerometer simulator ([PhoneAccelerometerSource])
  * - Gravity removal, axis remapping & gesture recognition ([SignalProcessor], [GestureDetectorEngine])
+ * - Custom gesture training & 80%+ confidence matching ([TrainedGestureRecognizer])
  * - Phone action execution ([PhoneActionExecutor])
  * - Live UI telemetry & calibration state
  */
@@ -54,6 +62,8 @@ class RingController(private val appContext: Context) {
         val bleConfig: RingBleConfig,
         val gestureConfig: GestureConfig,
         val mappings: Map<RingGesture, ActionBinding>,
+        val trainedGestures: List<TrainedGesture>,
+        val trainedActionTriggersEnabled: Boolean,
         val hapticsEnabled: Boolean,
         val foregroundServiceEnabled: Boolean,
         val armed: Boolean,
@@ -79,6 +89,8 @@ class RingController(private val appContext: Context) {
             bleConfig = settings.loadBleConfig(),
             gestureConfig = settings.loadGestureConfig(),
             mappings = settings.loadMappings(),
+            trainedGestures = settings.loadTrainedGestures(),
+            trainedActionTriggersEnabled = settings.loadTrainedActionTriggersEnabled(),
             hapticsEnabled = settings.loadHapticsEnabled(),
             foregroundServiceEnabled = settings.loadForegroundServiceEnabled(),
             armed = settings.loadArmed(),
@@ -89,9 +101,16 @@ class RingController(private val appContext: Context) {
     private val _telemetry = MutableStateFlow(TelemetryState())
     val telemetry: StateFlow<TelemetryState> = _telemetry.asStateFlow()
 
+    private val _trainingState = MutableStateFlow(GestureTrainingState())
+    val trainingState: StateFlow<GestureTrainingState> = _trainingState.asStateFlow()
+
     val bleClient = RingBleClient(appContext, _appSettings.value.bleConfig)
     private val signalProcessor = SignalProcessor(_appSettings.value.gestureConfig)
     private val gestureEngine = GestureDetectorEngine(_appSettings.value.gestureConfig)
+    private val trainedRecognizer = TrainedGestureRecognizer(
+        initialGestures = _appSettings.value.trainedGestures,
+        triggerCooldownMs = maxOf(_appSettings.value.gestureConfig.cooldownMs * 2L, 900L),
+    )
     private val actionExecutor = PhoneActionExecutor(
         context = appContext,
         onTogglePause = { toggleArmed() },
@@ -102,10 +121,12 @@ class RingController(private val appContext: Context) {
 
     private val waveformBuffer = ArrayDeque<ProcessedSample>()
     private val calibrationSamples = mutableListOf<AccelSample>()
+    private val recordingBuffer = mutableListOf<AccelPoint3D>()
     private val logIdGen = AtomicLong(0L)
     private var tickJob: Job? = null
     private var eventCollectorJob: Job? = null
     private var lastWaveformEmitMs = 0L
+    private var lastTrainingEmitMs = 0L
 
     init {
         _telemetry.update { it.copy(simulatorAvailable = phoneSource.isAvailable) }
@@ -130,8 +151,10 @@ class RingController(private val appContext: Context) {
         tickJob = scope.launch {
             while (isActive) {
                 delay(40L)
-                val flushed = gestureEngine.tick(System.currentTimeMillis())
-                if (flushed != null) handleGestureEvent(flushed)
+                if (!_trainingState.value.isRecording) {
+                    val flushed = gestureEngine.tick(System.currentTimeMillis())
+                    if (flushed != null) handleGestureEvent(flushed)
+                }
             }
         }
         // Keep last connected device persisted cleanly when BLE transitions to CONNECTED.
@@ -180,8 +203,54 @@ class RingController(private val appContext: Context) {
             processed.linearMagnitudeG,
         )
 
-        val detected = gestureEngine.process(processed)
         val now = sample.timestampMs
+        val isRecording = _trainingState.value.isRecording
+
+        if (isRecording) {
+            val point = AccelPoint3D(processed.mappedXG, processed.mappedYG, processed.mappedZG)
+            if (recordingBuffer.size < MAX_RECORDING_SAMPLES) {
+                recordingBuffer.add(point)
+            }
+            if (now - lastTrainingEmitMs >= TRAINING_UI_THROTTLE_MS) {
+                lastTrainingEmitMs = now
+                _trainingState.update {
+                    it.copy(recordingSamples = recordingBuffer.toList())
+                }
+            }
+            if (now - lastWaveformEmitMs >= WAVEFORM_UI_THROTTLE_MS) {
+                lastWaveformEmitMs = now
+                _telemetry.update {
+                    it.copy(
+                        waveform = waveformBuffer.toList(),
+                        latestSample = processed,
+                        sampleRateHz = processed.sampleRateHz,
+                        recentPeakG = peakWindow,
+                    )
+                }
+            }
+            return
+        }
+
+        val trainedEval = trainedRecognizer.process(processed)
+        if (trainedEval != null) {
+            val shouldEmitTraining = trainedEval.triggered != null ||
+                (now - lastTrainingEmitMs >= TRAINING_UI_THROTTLE_MS)
+            if (shouldEmitTraining) {
+                lastTrainingEmitMs = now
+                _trainingState.update { current ->
+                    current.copy(
+                        liveScores = trainedEval.scores,
+                        topMatch = trainedEval.topMatch,
+                        lastTriggered = trainedEval.triggered ?: current.lastTriggered,
+                    )
+                }
+            }
+            trainedEval.triggered?.let { detection ->
+                handleTrainedGestureDetection(detection)
+            }
+        }
+
+        val detected = gestureEngine.process(processed)
         if (now - lastWaveformEmitMs >= WAVEFORM_UI_THROTTLE_MS || detected != null) {
             lastWaveformEmitMs = now
             _telemetry.update {
@@ -196,6 +265,56 @@ class RingController(private val appContext: Context) {
 
         if (detected != null) {
             handleGestureEvent(detected)
+        }
+    }
+
+    private fun handleTrainedGestureDetection(detection: TrainedGestureDetection) {
+        val currentSettings = _appSettings.value
+        val pct = (detection.confidence * 100f).roundToInt()
+        val actions = detection.gesture.actions.filter { it.type != ActionType.NONE }
+
+        if (actions.isEmpty()) {
+            appendTrainedActionLog(
+                detection = detection,
+                actionLabel = "No actions",
+                success = true,
+                detail = "Detected at $pct% (no actions configured)",
+            )
+            return
+        }
+
+        if (!currentSettings.trainedActionTriggersEnabled) {
+            appendTrainedActionLog(
+                detection = detection,
+                actionLabel = actions.joinToString(", ") { it.label() },
+                success = false,
+                detail = "Action Triggers off ($pct%)",
+            )
+            return
+        }
+
+        val hasPauseToggle = actions.any { it.type == ActionType.TOGGLE_GESTURE_PAUSE }
+        if (!currentSettings.armed && !hasPauseToggle) {
+            appendTrainedActionLog(
+                detection = detection,
+                actionLabel = actions.joinToString(", ") { it.label() },
+                success = false,
+                detail = "Paused on Dashboard ($pct%)",
+            )
+            return
+        }
+
+        scope.launch {
+            actions.forEachIndexed { index, binding ->
+                if (index > 0) delay(MULTI_ACTION_DELAY_MS)
+                val result = actionExecutor.execute(binding, currentSettings.hapticsEnabled)
+                appendTrainedActionLog(
+                    detection = detection,
+                    actionLabel = binding.label(),
+                    success = result.success,
+                    detail = "${result.message} ($pct%)",
+                )
+            }
         }
     }
 
@@ -231,7 +350,9 @@ class RingController(private val appContext: Context) {
             id = logIdGen.incrementAndGet(),
             timestampMs = gestureEvent.timestampMs,
             gesture = gestureEvent.gesture,
+            gestureName = gestureEvent.gesture.displayName,
             peakG = gestureEvent.peakG,
+            confidence = gestureEvent.confidence,
             actionLabel = actionLabel,
             success = success,
             detail = detail,
@@ -239,6 +360,31 @@ class RingController(private val appContext: Context) {
         _telemetry.update { current ->
             current.copy(
                 lastActionSummary = "$actionLabel · $detail",
+                actionLog = (listOf(entry) + current.actionLog).take(MAX_ACTION_LOG),
+            )
+        }
+    }
+
+    private fun appendTrainedActionLog(
+        detection: TrainedGestureDetection,
+        actionLabel: String,
+        success: Boolean,
+        detail: String,
+    ) {
+        val entry = ActionLogEntry(
+            id = logIdGen.incrementAndGet(),
+            timestampMs = detection.timestampMs,
+            gesture = null,
+            gestureName = detection.gesture.name,
+            peakG = 0f,
+            confidence = detection.confidence,
+            actionLabel = actionLabel,
+            success = success,
+            detail = detail,
+        )
+        _telemetry.update { current ->
+            current.copy(
+                lastActionSummary = "${detection.gesture.name}: $actionLabel · $detail",
                 actionLog = (listOf(entry) + current.actionLog).take(MAX_ACTION_LOG),
             )
         }
@@ -270,13 +416,225 @@ class RingController(private val appContext: Context) {
         if (enable) {
             signalProcessor.reset()
             gestureEngine.reset()
+            trainedRecognizer.reset()
             waveformBuffer.clear()
             val ok = phoneSource.start()
             _telemetry.update { it.copy(simulatorRunning = ok) }
         } else {
+            if (_trainingState.value.isRecording && !bleClient.state.value.isStreaming) {
+                stopGestureRecording()
+            }
             phoneSource.stop()
+            trainedRecognizer.reset()
             _telemetry.update { it.copy(simulatorRunning = false, sampleRateHz = 0f) }
+            _trainingState.update { it.copy(liveScores = emptyMap(), topMatch = null) }
         }
+    }
+
+    // ---- Gesture Training & Raw Data Mode ----
+
+    fun startRawDataMode() {
+        val ble = bleClient.state.value
+        if (ble.connectionState == RingConnectionState.CONNECTED) {
+            if (!ble.isStreaming) {
+                bleClient.startAccelStream()
+            }
+            _trainingState.update {
+                it.copy(statusMessage = "Raw Data Mode active via ${ble.connectedName ?: "BLE Ring"}")
+            }
+        } else if (phoneSource.isAvailable) {
+            if (!_telemetry.value.simulatorRunning) {
+                setSimulatorRunning(true)
+            }
+            _trainingState.update {
+                it.copy(statusMessage = "Raw Data Mode active via Phone IMU (no BLE ring connected)")
+            }
+        } else {
+            _trainingState.update {
+                it.copy(statusMessage = "Connect a ring in the Ring tab to start Raw Data Mode")
+            }
+        }
+    }
+
+    fun stopRawDataMode() {
+        if (_trainingState.value.isRecording) {
+            stopGestureRecording()
+        }
+        val ble = bleClient.state.value
+        if (ble.connectionState == RingConnectionState.CONNECTED && ble.isStreaming) {
+            bleClient.stopAccelStream()
+        }
+        if (_telemetry.value.simulatorRunning) {
+            setSimulatorRunning(false)
+        }
+        trainedRecognizer.reset()
+        _trainingState.update {
+            it.copy(
+                liveScores = emptyMap(),
+                topMatch = null,
+                statusMessage = "Raw Data Mode stopped",
+            )
+        }
+    }
+
+    fun startGestureRecording() {
+        val ble = bleClient.state.value
+        val receiving = (ble.connectionState == RingConnectionState.CONNECTED && ble.isStreaming) ||
+            _telemetry.value.simulatorRunning
+        if (!receiving) {
+            _trainingState.update {
+                it.copy(statusMessage = "Start Raw Data Mode first to receive accelerometer data")
+            }
+            return
+        }
+        recordingBuffer.clear()
+        val now = System.currentTimeMillis()
+        lastTrainingEmitMs = 0L
+        _trainingState.update {
+            it.copy(
+                isRecording = true,
+                recordingSamples = emptyList(),
+                recordingStartMs = now,
+                pendingRecordedSamples = emptyList(),
+                pendingDurationMs = 0L,
+                pendingSampleRateHz = 0f,
+                statusMessage = "Recording… perform your gesture (aim for 20–30+ samples)",
+            )
+        }
+    }
+
+    fun stopGestureRecording() {
+        if (!_trainingState.value.isRecording) return
+        val captured = recordingBuffer.toList()
+        recordingBuffer.clear()
+        val durationMs = (System.currentTimeMillis() - _trainingState.value.recordingStartMs).coerceAtLeast(1L)
+        val estimatedHz = if (captured.size >= 2) {
+            (captured.size * 1000f) / durationMs.toFloat()
+        } else {
+            _telemetry.value.sampleRateHz
+        }
+        val message = when {
+            captured.size < TrainedGestureRecognizer.MIN_SAVE_SAMPLES ->
+                "Only ${captured.size} samples captured. Try recording again (aim for 20–30+ samples)."
+            captured.size < TrainedGestureRecognizer.RECOMMENDED_MIN_SAMPLES ->
+                "Captured ${captured.size} samples (20–30+ recommended). Name and save, or record again."
+            else ->
+                "Captured ${captured.size} samples. Name and save your gesture."
+        }
+        _trainingState.update {
+            it.copy(
+                isRecording = false,
+                recordingSamples = emptyList(),
+                pendingRecordedSamples = captured,
+                pendingDurationMs = durationMs,
+                pendingSampleRateHz = estimatedHz,
+                statusMessage = message,
+            )
+        }
+    }
+
+    fun discardPendingRecording() {
+        _trainingState.update {
+            it.copy(
+                pendingRecordedSamples = emptyList(),
+                pendingDurationMs = 0L,
+                pendingSampleRateHz = 0f,
+                statusMessage = null,
+            )
+        }
+    }
+
+    fun saveTrainedGesture(name: String): Boolean {
+        val trimmed = name.trim()
+        val pending = _trainingState.value.pendingRecordedSamples
+        if (trimmed.isEmpty() || pending.size < TrainedGestureRecognizer.MIN_SAVE_SAMPLES) {
+            return false
+        }
+        val storedSamples = TrainedGestureRecognizer.compactSamplesForStorage(pending)
+        val gesture = TrainedGesture(
+            id = UUID.randomUUID().toString(),
+            name = trimmed,
+            samples = storedSamples,
+            sampleRateHz = _trainingState.value.pendingSampleRateHz.takeIf { it > 0f } ?: 50f,
+            durationMs = _trainingState.value.pendingDurationMs,
+            createdAtMs = System.currentTimeMillis(),
+            actions = emptyList(),
+            enabled = true,
+        )
+        val next = listOf(gesture) + _appSettings.value.trainedGestures
+        persistTrainedGestures(next)
+        _trainingState.update {
+            it.copy(
+                pendingRecordedSamples = emptyList(),
+                pendingDurationMs = 0L,
+                pendingSampleRateHz = 0f,
+                statusMessage = "Saved \"$trimmed\" (${storedSamples.size} samples)",
+            )
+        }
+        return true
+    }
+
+    fun renameTrainedGesture(gestureId: String, newName: String) {
+        val trimmed = newName.trim()
+        if (trimmed.isEmpty()) return
+        val next = _appSettings.value.trainedGestures.map { gesture ->
+            if (gesture.id == gestureId) gesture.copy(name = trimmed) else gesture
+        }
+        persistTrainedGestures(next)
+    }
+
+    fun deleteTrainedGesture(gestureId: String) {
+        val next = _appSettings.value.trainedGestures.filterNot { it.id == gestureId }
+        persistTrainedGestures(next)
+        _trainingState.update { current ->
+            current.copy(
+                liveScores = current.liveScores - gestureId,
+                topMatch = current.topMatch?.takeUnless { it.gestureId == gestureId },
+                lastTriggered = current.lastTriggered?.takeUnless { it.gesture.id == gestureId },
+            )
+        }
+    }
+
+    fun setTrainedGestureEnabled(gestureId: String, enabled: Boolean) {
+        val next = _appSettings.value.trainedGestures.map { gesture ->
+            if (gesture.id == gestureId) gesture.copy(enabled = enabled) else gesture
+        }
+        persistTrainedGestures(next)
+    }
+
+    fun addActionToTrainedGesture(gestureId: String, binding: ActionBinding) {
+        if (binding.type == ActionType.NONE) return
+        val next = _appSettings.value.trainedGestures.map { gesture ->
+            if (gesture.id == gestureId) {
+                gesture.copy(actions = gesture.actions + binding)
+            } else {
+                gesture
+            }
+        }
+        persistTrainedGestures(next)
+    }
+
+    fun removeActionFromTrainedGesture(gestureId: String, actionIndex: Int) {
+        val next = _appSettings.value.trainedGestures.map { gesture ->
+            if (gesture.id == gestureId && actionIndex in gesture.actions.indices) {
+                val updated = gesture.actions.toMutableList().apply { removeAt(actionIndex) }
+                gesture.copy(actions = updated)
+            } else {
+                gesture
+            }
+        }
+        persistTrainedGestures(next)
+    }
+
+    fun setTrainedActionTriggersEnabled(enabled: Boolean) {
+        settings.saveTrainedActionTriggersEnabled(enabled)
+        _appSettings.update { it.copy(trainedActionTriggersEnabled = enabled) }
+    }
+
+    private fun persistTrainedGestures(gestures: List<TrainedGesture>) {
+        settings.saveTrainedGestures(gestures)
+        _appSettings.update { it.copy(trainedGestures = gestures) }
+        trainedRecognizer.setGestures(gestures)
     }
 
     fun triggerManualGesture(gesture: RingGesture) {
@@ -374,6 +732,7 @@ class RingController(private val appContext: Context) {
         _appSettings.update { it.copy(gestureConfig = config) }
         signalProcessor.updateConfig(config)
         gestureEngine.updateConfig(config)
+        trainedRecognizer.setCooldownMs(maxOf(config.cooldownMs * 2L, 900L))
     }
 
     fun applySensitivityPreset(preset: SensitivityPreset) {
@@ -432,8 +791,11 @@ class RingController(private val appContext: Context) {
 
     companion object {
         private const val MAX_WAVEFORM_POINTS = 100
+        private const val MAX_RECORDING_SAMPLES = 300
         private const val MAX_ACTION_LOG = 50
         private const val WAVEFORM_UI_THROTTLE_MS = 33L
+        private const val TRAINING_UI_THROTTLE_MS = 50L
+        private const val MULTI_ACTION_DELAY_MS = 160L
         private const val CALIBRATION_TARGET_SAMPLES = 40
     }
 }

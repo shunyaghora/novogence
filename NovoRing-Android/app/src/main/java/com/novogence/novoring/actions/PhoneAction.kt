@@ -84,8 +84,10 @@ data class ActionExecutionResult(
 data class ActionLogEntry(
     val id: Long,
     val timestampMs: Long,
-    val gesture: RingGesture,
-    val peakG: Float,
+    val gesture: RingGesture? = null,
+    val gestureName: String = gesture?.displayName ?: "Custom Gesture",
+    val peakG: Float = 0f,
+    val confidence: Float? = null,
     val actionLabel: String,
     val success: Boolean,
     val detail: String,

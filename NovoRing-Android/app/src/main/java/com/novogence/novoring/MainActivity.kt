@@ -72,6 +72,7 @@ private fun NovoRingApp(controller: com.novogence.novoring.service.RingControlle
     val bleState by controller.bleClient.state.collectAsState()
     val appSettings by controller.appSettings.collectAsState()
     val telemetry by controller.telemetry.collectAsState()
+    val trainingState by controller.trainingState.collectAsState()
     val accessibilityConnected by NovoRingAccessibilityService.connected.collectAsState()
 
     var currentTab by rememberSaveable { mutableStateOf(NovoRingTab.DASHBOARD) }
@@ -147,6 +148,7 @@ private fun NovoRingApp(controller: com.novogence.novoring.service.RingControlle
                     bleState = bleState,
                     appSettings = appSettings,
                     telemetry = telemetry,
+                    lastTrainedDetection = trainingState.lastTriggered,
                     accessibilityEnabled = accessibilityConnected,
                     onOpenRingTab = { currentTab = NovoRingTab.RING },
                     onOpenAccessibilitySettings = openAccessibility,
@@ -177,8 +179,25 @@ private fun NovoRingApp(controller: com.novogence.novoring.service.RingControlle
                 )
 
                 NovoRingTab.GESTURES -> GesturesScreen(
-                    mappings = appSettings.mappings,
+                    bleState = bleState,
+                    appSettings = appSettings,
+                    telemetry = telemetry,
+                    trainingState = trainingState,
                     accessibilityEnabled = accessibilityConnected,
+                    onOpenRingTab = { currentTab = NovoRingTab.RING },
+                    onStartRawDataMode = { controller.startRawDataMode() },
+                    onStopRawDataMode = { controller.stopRawDataMode() },
+                    onStartRecording = { controller.startGestureRecording() },
+                    onStopRecording = { controller.stopGestureRecording() },
+                    onDiscardRecording = { controller.discardPendingRecording() },
+                    onSaveTrainedGesture = { name -> controller.saveTrainedGesture(name) },
+                    onRenameTrainedGesture = { id, newName -> controller.renameTrainedGesture(id, newName) },
+                    onDeleteTrainedGesture = { id -> controller.deleteTrainedGesture(id) },
+                    onSetTrainedGestureEnabled = { id, enabled -> controller.setTrainedGestureEnabled(id, enabled) },
+                    onAddActionToTrainedGesture = { id, binding -> controller.addActionToTrainedGesture(id, binding) },
+                    onRemoveActionFromTrainedGesture = { id, index -> controller.removeActionFromTrainedGesture(id, index) },
+                    onToggleActionTriggers = { enabled -> controller.setTrainedActionTriggersEnabled(enabled) },
+                    onArmGlobal = { controller.setArmed(true) },
                     onUpdateMapping = { gesture, binding -> controller.updateMapping(gesture, binding) },
                     onResetDefaults = { controller.resetMappings() },
                     onTestAction = { controller.testAction(it) },

@@ -276,7 +276,7 @@ fun SettingsScreen(
                         ) {
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = "${fmt.format(Date(entry.timestampMs))} · ${entry.gesture.displayName} → ${entry.actionLabel}",
+                                    text = "${fmt.format(Date(entry.timestampMs))} · ${entry.gestureName} → ${entry.actionLabel}",
                                     style = MaterialTheme.typography.bodySmall,
                                     fontWeight = FontWeight.Medium,
                                 )
@@ -298,7 +298,7 @@ fun SettingsScreen(
             Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text("About & Attribution", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
                 Text(
-                    text = "NovoRing v1.0.0 by NOVOGENCE · Strictly local (no INTERNET permission, no cloud sync, no health tracking).",
+                    text = "NovoRing v${com.novogence.novoring.BuildConfig.VERSION_NAME} by NOVOGENCE · Strictly local (no INTERNET permission, no cloud sync, no health tracking).",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
