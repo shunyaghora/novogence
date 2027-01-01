@@ -1,17 +1,12 @@
 package com.novogence.novoring.data
 
 import android.content.Context
-import com.novogence.novoring.actions.ActionBinding
-import com.novogence.novoring.actions.DefaultMappings
-import com.novogence.novoring.ble.RingBleConfig
-import com.novogence.novoring.gesture.GestureConfig
-import com.novogence.novoring.gesture.RingGesture
 import com.novogence.novoring.gesture.TrainedGesture
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 
 /**
- * Local-only SharedPreferences store for NovoRing configuration.
+ * Minimal local-only SharedPreferences store for trained gestures, trigger switch, and last ring.
  */
 class SettingsRepository(context: Context) {
     private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -20,76 +15,60 @@ class SettingsRepository(context: Context) {
         encodeDefaults = true
     }
 
-    fun loadBleConfig(): RingBleConfig {
-        val raw = prefs.getString(KEY_BLE_CONFIG, null) ?: return RingBleConfig()
-        return runCatching { json.decodeFromString<RingBleConfig>(raw) }.getOrDefault(RingBleConfig())
-    }
-
-    fun saveBleConfig(config: RingBleConfig) {
-        prefs.edit().putString(KEY_BLE_CONFIG, json.encodeToString(config)).apply()
-    }
-
-    fun loadGestureConfig(): GestureConfig {
-        val raw = prefs.getString(KEY_GESTURE_CONFIG, null) ?: return GestureConfig()
-        return runCatching { json.decodeFromString<GestureConfig>(raw) }.getOrDefault(GestureConfig())
-    }
-
-    fun saveGestureConfig(config: GestureConfig) {
-        prefs.edit().putString(KEY_GESTURE_CONFIG, json.encodeToString(config)).apply()
-    }
-
-    fun loadMappings(): Map<RingGesture, ActionBinding> {
-        val defaults = DefaultMappings.defaults()
-        val raw = prefs.getString(KEY_MAPPINGS, null) ?: return defaults
-        val decoded = runCatching { json.decodeFromString<Map<RingGesture, ActionBinding>>(raw) }
-            .getOrNull() ?: return defaults
-        return defaults + decoded
-    }
-
-    fun saveMappings(mappings: Map<RingGesture, ActionBinding>) {
-        prefs.edit().putString(KEY_MAPPINGS, json.encodeToString(mappings)).apply()
-    }
-
     fun loadTrainedGestures(): List<TrainedGesture> {
-        val raw = prefs.getString(KEY_TRAINED_GESTURES, null) ?: return emptyList()
+        val raw = prefs.getString(KEY_TRAINED_GESTURES_V2, null) ?: return emptyList()
         return runCatching { json.decodeFromString<List<TrainedGesture>>(raw) }.getOrDefault(emptyList())
     }
 
     fun saveTrainedGestures(gestures: List<TrainedGesture>) {
-        prefs.edit().putString(KEY_TRAINED_GESTURES, json.encodeToString(gestures)).apply()
+        prefs.edit().putString(KEY_TRAINED_GESTURES_V2, json.encodeToString(gestures)).apply()
     }
 
-    fun loadTrainedActionTriggersEnabled(): Boolean =
-        prefs.getBoolean(KEY_TRAINED_ACTION_TRIGGERS, true)
+    fun loadTriggersEnabled(): Boolean = prefs.getBoolean(KEY_TRIGGERS_ENABLED, true)
 
-    fun saveTrainedActionTriggersEnabled(enabled: Boolean) {
-        prefs.edit().putBoolean(KEY_TRAINED_ACTION_TRIGGERS, enabled).apply()
+    fun saveTriggersEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_TRIGGERS_ENABLED, enabled).apply()
     }
 
-    fun loadHapticsEnabled(): Boolean = prefs.getBoolean(KEY_HAPTICS, true)
-    fun saveHapticsEnabled(enabled: Boolean) {
-        prefs.edit().putBoolean(KEY_HAPTICS, enabled).apply()
+    fun loadRecordingReps(): Int = prefs.getInt(KEY_RECORDING_REPS, DEFAULT_RECORDING_REPS)
+        .coerceIn(MIN_RECORDING_REPS, MAX_RECORDING_REPS)
+
+    fun saveRecordingReps(reps: Int) {
+        prefs.edit().putInt(KEY_RECORDING_REPS, reps.coerceIn(MIN_RECORDING_REPS, MAX_RECORDING_REPS)).apply()
     }
 
-    fun loadForegroundServiceEnabled(): Boolean = prefs.getBoolean(KEY_FOREGROUND_SERVICE, true)
-    fun saveForegroundServiceEnabled(enabled: Boolean) {
-        prefs.edit().putBoolean(KEY_FOREGROUND_SERVICE, enabled).apply()
+    fun loadMatchThreshold(): Float = prefs.getFloat(KEY_MATCH_THRESHOLD, DEFAULT_MATCH_THRESHOLD)
+        .coerceIn(MIN_MATCH_THRESHOLD, MAX_MATCH_THRESHOLD)
+
+    fun saveMatchThreshold(threshold: Float) {
+        prefs.edit().putFloat(KEY_MATCH_THRESHOLD, threshold.coerceIn(MIN_MATCH_THRESHOLD, MAX_MATCH_THRESHOLD)).apply()
     }
 
-    fun loadArmed(): Boolean = prefs.getBoolean(KEY_ARMED, true)
-    fun saveArmed(armed: Boolean) {
-        prefs.edit().putBoolean(KEY_ARMED, armed).apply()
+    fun loadLastDeviceAddress(): String? = prefs.getString(KEY_LAST_DEVICE_ADDRESS, null)
+    fun loadLastDeviceName(): String? = prefs.getString(KEY_LAST_DEVICE_NAME, null)
+
+    fun saveLastDevice(address: String, name: String) {
+        prefs.edit()
+            .putString(KEY_LAST_DEVICE_ADDRESS, address)
+            .putString(KEY_LAST_DEVICE_NAME, name)
+            .apply()
     }
 
     companion object {
         private const val PREFS_NAME = "novoring_settings"
-        private const val KEY_BLE_CONFIG = "ble_config"
-        private const val KEY_GESTURE_CONFIG = "gesture_config"
-        private const val KEY_MAPPINGS = "gesture_mappings"
-        private const val KEY_TRAINED_GESTURES = "trained_gestures"
-        private const val KEY_TRAINED_ACTION_TRIGGERS = "trained_action_triggers_enabled"
-        private const val KEY_HAPTICS = "haptics_enabled"
-        private const val KEY_FOREGROUND_SERVICE = "foreground_service_enabled"
-        private const val KEY_ARMED = "gestures_armed"
+        private const val KEY_TRAINED_GESTURES_V2 = "trained_gestures_v2"
+        private const val KEY_TRIGGERS_ENABLED = "triggers_enabled"
+        private const val KEY_RECORDING_REPS = "recording_reps"
+        private const val KEY_MATCH_THRESHOLD = "match_threshold"
+        private const val KEY_LAST_DEVICE_ADDRESS = "last_device_address"
+        private const val KEY_LAST_DEVICE_NAME = "last_device_name"
+
+        const val MIN_RECORDING_REPS = 1
+        const val MAX_RECORDING_REPS = 10
+        const val DEFAULT_RECORDING_REPS = 5
+
+        const val MIN_MATCH_THRESHOLD = 0.50f
+        const val MAX_MATCH_THRESHOLD = 0.95f
+        const val DEFAULT_MATCH_THRESHOLD = 0.80f
     }
 }

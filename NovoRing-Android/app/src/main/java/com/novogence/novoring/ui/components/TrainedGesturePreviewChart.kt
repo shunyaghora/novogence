@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -26,14 +27,16 @@ import com.novogence.novoring.ui.theme.NovoTealLight
 import kotlin.math.abs
 
 /**
- * Compact 3-axis accelerometer trajectory preview for a recorded or saved trained gesture.
+ * Clean 3-axis accelerometer waveform chart used both for live signal display during
+ * recording and for consensus gesture previews.
  */
 @Composable
 fun TrainedGesturePreviewChart(
     samples: List<AccelPoint3D>,
     modifier: Modifier = Modifier,
-    height: Dp = 84.dp,
+    height: Dp = 110.dp,
     showLegend: Boolean = true,
+    emptyMessage: String = "Waiting for accelerometer signal…",
 ) {
     val gridColor = MaterialTheme.colorScheme.outlineVariant
 
@@ -53,10 +56,17 @@ fun TrainedGesturePreviewChart(
                 val h = size.height
                 val midY = h / 2f
                 val maxVal = samples.maxOfOrNull { p ->
-                    maxOf(abs(p.x), abs(p.y), abs(p.z))
-                }?.coerceAtLeast(1.5f) ?: 2.0f
+                    maxOf(
+                        abs(p.x).takeIf { it.isFinite() } ?: 0f,
+                        abs(p.y).takeIf { it.isFinite() } ?: 0f,
+                        abs(p.z).takeIf { it.isFinite() } ?: 0f,
+                    )
+                }?.coerceAtLeast(1.8f) ?: 2.0f
 
-                fun yFor(g: Float): Float = midY - (g / maxVal).coerceIn(-1f, 1f) * (h * 0.44f)
+                fun yFor(g: Float): Float {
+                    val safe = if (g.isFinite()) g else 0f
+                    return midY - (safe / maxVal).coerceIn(-1f, 1f) * (h * 0.44f)
+                }
 
                 drawLine(gridColor, Offset(0f, midY), Offset(w, midY), strokeWidth = 1.2f)
                 drawLine(gridColor.copy(alpha = 0.4f), Offset(0f, yFor(1f)), Offset(w, yFor(1f)), strokeWidth = 1f)
@@ -72,7 +82,7 @@ fun TrainedGesturePreviewChart(
                         val y = yFor(selector(p))
                         if (idx == 0) path.moveTo(x, y) else path.lineTo(x, y)
                     }
-                    drawPath(path, color = color, style = Stroke(width = 2.6f))
+                    drawPath(path, color = color, style = Stroke(width = 2.8f))
                 }
 
                 drawSeries(NovoBlueLight) { it.x }
@@ -82,9 +92,10 @@ fun TrainedGesturePreviewChart(
 
             if (samples.size < 2) {
                 Text(
-                    text = "Waiting for samples…",
-                    style = MaterialTheme.typography.labelSmall,
+                    text = emptyMessage,
+                    style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 12.dp),
                 )
             }
         }
@@ -92,7 +103,7 @@ fun TrainedGesturePreviewChart(
         if (showLegend) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(14.dp),
+                horizontalArrangement = Arrangement.spacedBy(16.dp),
             ) {
                 PreviewLegendDot("X", NovoBlueLight)
                 PreviewLegendDot("Y", NovoTealLight)

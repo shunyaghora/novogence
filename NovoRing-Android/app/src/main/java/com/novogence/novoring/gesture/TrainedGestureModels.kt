@@ -1,13 +1,12 @@
 package com.novogence.novoring.gesture
 
 import com.novogence.novoring.actions.ActionBinding
+import com.novogence.novoring.actions.ActionType
 import com.novogence.novoring.ble.SignalSource
 import kotlinx.serialization.Serializable
 
 /**
- * Single 3-axis bias-corrected, axis-remapped accelerometer sample (in g),
- * preserving both gravity orientation (poses like "point up" / "tilt left")
- * and dynamic acceleration (motions like "twist clockwise").
+ * Single 3-axis accelerometer point (in g), retaining both gravity orientation and linear motion.
  */
 @Serializable
 data class AccelPoint3D(
@@ -17,18 +16,16 @@ data class AccelPoint3D(
 )
 
 /**
- * A user-recorded custom gesture template with optional phone action triggers.
+ * A user-trained gesture built from 5 recorded repetitions and assigned a single phone action.
  */
 @Serializable
 data class TrainedGesture(
     val id: String,
     val name: String,
-    val samples: List<AccelPoint3D>,
-    val sampleRateHz: Float = 50f,
-    val durationMs: Long = 0L,
-    val createdAtMs: Long = 0L,
-    val actions: List<ActionBinding> = emptyList(),
+    val repetitions: List<List<AccelPoint3D>>,
+    val action: ActionBinding = ActionBinding(ActionType.NONE),
     val enabled: Boolean = true,
+    val createdAtMs: Long = 0L,
 )
 
 data class TrainedGestureScore(
@@ -44,20 +41,34 @@ data class TrainedGestureDetection(
     val source: SignalSource = SignalSource.BLE_RING,
 )
 
-/**
- * Live UI state for the Gesture Training workflow in the Gestures tab.
- */
-data class GestureTrainingState(
-    val isRecording: Boolean = false,
-    val recordingSamples: List<AccelPoint3D> = emptyList(),
-    val recordingStartMs: Long = 0L,
-    val pendingRecordedSamples: List<AccelPoint3D> = emptyList(),
-    val pendingDurationMs: Long = 0L,
-    val pendingSampleRateHz: Float = 0f,
-    val liveScores: Map<String, Float> = emptyMap(),
-    val topMatch: TrainedGestureScore? = null,
-    val lastTriggered: TrainedGestureDetection? = null,
+enum class RecordingPhase {
+    IDLE,
+    GET_READY,
+    RECORDING_REP,
+    PAUSING,
+    REVIEW,
+}
+
+data class RecordingState(
+    val phase: RecordingPhase = RecordingPhase.IDLE,
+    val currentRep: Int = 0, // 1..5 during recording
+    val totalReps: Int = TARGET_REPETITIONS,
+    val phaseProgress: Float = 0f, // 0f..1f within current phase
+    val countdownSec: Float = 0f,
+    val completedReps: List<List<AccelPoint3D>> = emptyList(),
+    val currentRepSamples: List<AccelPoint3D> = emptyList(),
+    val consistencyScore: Float = 0f,
     val statusMessage: String? = null,
 ) {
-    val hasPendingRecording: Boolean get() = pendingRecordedSamples.isNotEmpty()
+    val isActive: Boolean
+        get() = phase == RecordingPhase.GET_READY ||
+            phase == RecordingPhase.RECORDING_REP ||
+            phase == RecordingPhase.PAUSING
+
+    companion object {
+        const val MIN_REPETITIONS = 1
+        const val MAX_REPETITIONS = 10
+        const val DEFAULT_REPETITIONS = 5
+        const val TARGET_REPETITIONS = DEFAULT_REPETITIONS
+    }
 }

@@ -47,7 +47,7 @@ class PhoneAccelerometerSource(
             xG = event.values[0] / GRAVITY_MS2,
             yG = event.values[1] / GRAVITY_MS2,
             zG = event.values[2] / GRAVITY_MS2,
-            source = SignalSource.PHONE_SIMULATOR,
+            source = SignalSource.PHONE_IMU,
         )
         onSample(sample)
     }

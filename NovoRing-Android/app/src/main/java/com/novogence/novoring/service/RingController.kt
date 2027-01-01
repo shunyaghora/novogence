@@ -4,35 +4,25 @@ import android.content.Context
 import android.content.Intent
 import androidx.core.content.ContextCompat
 import com.novogence.novoring.actions.ActionBinding
-import com.novogence.novoring.actions.ActionLogEntry
 import com.novogence.novoring.actions.ActionType
-import com.novogence.novoring.actions.DefaultMappings
 import com.novogence.novoring.actions.PhoneActionExecutor
 import com.novogence.novoring.ble.AccelSample
 import com.novogence.novoring.ble.PhoneAccelerometerSource
 import com.novogence.novoring.ble.RingBleClient
-import com.novogence.novoring.ble.RingBleConfig
 import com.novogence.novoring.ble.RingConnectionState
-import com.novogence.novoring.ble.RingFamily
-import com.novogence.novoring.ble.RingSignalEvent
-import com.novogence.novoring.ble.SignalSource
 import com.novogence.novoring.data.SettingsRepository
 import com.novogence.novoring.gesture.AccelPoint3D
-import com.novogence.novoring.gesture.GestureConfig
-import com.novogence.novoring.gesture.GestureDetectorEngine
-import com.novogence.novoring.gesture.GestureEvent
-import com.novogence.novoring.gesture.GestureTrainingState
-import com.novogence.novoring.gesture.ProcessedSample
-import com.novogence.novoring.gesture.RingGesture
-import com.novogence.novoring.gesture.SensitivityPreset
-import com.novogence.novoring.gesture.SignalProcessor
+import com.novogence.novoring.gesture.RecordingPhase
+import com.novogence.novoring.gesture.RecordingState
 import com.novogence.novoring.gesture.TrainedGesture
 import com.novogence.novoring.gesture.TrainedGestureDetection
 import com.novogence.novoring.gesture.TrainedGestureRecognizer
+import com.novogence.novoring.gesture.TrainedGestureScore
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -41,761 +31,527 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.util.UUID
-import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.roundToInt
 
 /**
- * Central application-scoped coordinator uniting:
- * - BLE smart ring transport ([RingBleClient])
- * - Optional phone accelerometer simulator ([PhoneAccelerometerSource])
- * - Gravity removal, axis remapping & gesture recognition ([SignalProcessor], [GestureDetectorEngine])
- * - Custom gesture training & 80%+ confidence matching ([TrainedGestureRecognizer])
- * - Phone action execution ([PhoneActionExecutor])
- * - Live UI telemetry & calibration state
+ * Simple application-scoped controller uniting:
+ * - BLE ring or phone accelerometer stream
+ * - Guided 5-repetition gesture recording with pauses and live signal visualization
+ * - Multi-template gesture recognition (80%+ confidence) and phone action execution
  */
 class RingController(private val appContext: Context) {
 
     private val settings = SettingsRepository(appContext)
-    private val scope = CoroutineScope(Dispatchers.Main + SupervisorJob())
+    private val scope = CoroutineScope(Dispatchers.Main.immediate + SupervisorJob())
 
-    data class AppSettingsState(
-        val bleConfig: RingBleConfig,
-        val gestureConfig: GestureConfig,
-        val mappings: Map<RingGesture, ActionBinding>,
-        val trainedGestures: List<TrainedGesture>,
-        val trainedActionTriggersEnabled: Boolean,
-        val hapticsEnabled: Boolean,
-        val foregroundServiceEnabled: Boolean,
-        val armed: Boolean,
-    )
-
-    data class TelemetryState(
-        val waveform: List<ProcessedSample> = emptyList(),
-        val latestSample: ProcessedSample? = null,
+    data class UiState(
+        val gestures: List<TrainedGesture> = emptyList(),
+        val triggersEnabled: Boolean = true,
+        val recordingReps: Int = SettingsRepository.DEFAULT_RECORDING_REPS,
+        val matchThreshold: Float = SettingsRepository.DEFAULT_MATCH_THRESHOLD,
+        val lastDeviceAddress: String? = null,
+        val lastDeviceName: String? = null,
+        val phoneSensorRunning: Boolean = false,
+        val phoneSensorAvailable: Boolean = true,
+        val liveSignal: List<AccelPoint3D> = emptyList(),
+        val latestPoint: AccelPoint3D? = null,
         val sampleRateHz: Float = 0f,
-        val recentPeakG: Float = 0f,
-        val lastGesture: GestureEvent? = null,
-        val lastActionSummary: String? = null,
-        val actionLog: List<ActionLogEntry> = emptyList(),
-        val simulatorRunning: Boolean = false,
-        val simulatorAvailable: Boolean = true,
-        val isCalibrating: Boolean = false,
-        val calibrationSampleCount: Int = 0,
-        val calibrationMessage: String? = null,
+        val liveScores: Map<String, Float> = emptyMap(),
+        val topMatch: TrainedGestureScore? = null,
+        val lastTriggered: TrainedGestureDetection? = null,
+        val lastActionStatus: String? = null,
+        val recording: RecordingState = RecordingState(),
     )
 
-    private val _appSettings = MutableStateFlow(
-        AppSettingsState(
-            bleConfig = settings.loadBleConfig(),
-            gestureConfig = settings.loadGestureConfig(),
-            mappings = settings.loadMappings(),
-            trainedGestures = settings.loadTrainedGestures(),
-            trainedActionTriggersEnabled = settings.loadTrainedActionTriggersEnabled(),
-            hapticsEnabled = settings.loadHapticsEnabled(),
-            foregroundServiceEnabled = settings.loadForegroundServiceEnabled(),
-            armed = settings.loadArmed(),
+    private val _uiState = MutableStateFlow(
+        UiState(
+            gestures = settings.loadTrainedGestures(),
+            triggersEnabled = settings.loadTriggersEnabled(),
+            recordingReps = settings.loadRecordingReps(),
+            matchThreshold = settings.loadMatchThreshold(),
+            lastDeviceAddress = settings.loadLastDeviceAddress(),
+            lastDeviceName = settings.loadLastDeviceName(),
         )
     )
-    val appSettings: StateFlow<AppSettingsState> = _appSettings.asStateFlow()
+    val uiState: StateFlow<UiState> = _uiState.asStateFlow()
 
-    private val _telemetry = MutableStateFlow(TelemetryState())
-    val telemetry: StateFlow<TelemetryState> = _telemetry.asStateFlow()
-
-    private val _trainingState = MutableStateFlow(GestureTrainingState())
-    val trainingState: StateFlow<GestureTrainingState> = _trainingState.asStateFlow()
-
-    val bleClient = RingBleClient(appContext, _appSettings.value.bleConfig)
-    private val signalProcessor = SignalProcessor(_appSettings.value.gestureConfig)
-    private val gestureEngine = GestureDetectorEngine(_appSettings.value.gestureConfig)
-    private val trainedRecognizer = TrainedGestureRecognizer(
-        initialGestures = _appSettings.value.trainedGestures,
-        triggerCooldownMs = maxOf(_appSettings.value.gestureConfig.cooldownMs * 2L, 900L),
-    )
-    private val actionExecutor = PhoneActionExecutor(
+    val bleClient = RingBleClient(
         context = appContext,
-        onTogglePause = { toggleArmed() },
+        lastAddress = _uiState.value.lastDeviceAddress,
+        lastName = _uiState.value.lastDeviceName,
     )
+
+    private val recognizer = TrainedGestureRecognizer(
+        initialGestures = _uiState.value.gestures,
+        initialTriggerThreshold = _uiState.value.matchThreshold,
+    )
+    private val actionExecutor = PhoneActionExecutor(appContext)
     private val phoneSource = PhoneAccelerometerSource(appContext) { sample ->
-        ingestSample(sample)
+        scope.launch { ingestSample(sample) }
     }
 
-    private val waveformBuffer = ArrayDeque<ProcessedSample>()
-    private val calibrationSamples = mutableListOf<AccelSample>()
-    private val recordingBuffer = mutableListOf<AccelPoint3D>()
-    private val logIdGen = AtomicLong(0L)
-    private var tickJob: Job? = null
-    private var eventCollectorJob: Job? = null
-    private var lastWaveformEmitMs = 0L
-    private var lastTrainingEmitMs = 0L
+    private val liveBuffer = ArrayDeque<AccelPoint3D>()
+    private val recentTimestamps = ArrayDeque<Long>()
+    private val activeRepBuffer = mutableListOf<AccelPoint3D>()
+    private var recordingJob: Job? = null
+    private var lastUiEmitMs = 0L
+    private var lastSampleMs = 0L
 
     init {
-        _telemetry.update { it.copy(simulatorAvailable = phoneSource.isAvailable) }
-        eventCollectorJob = scope.launch {
-            bleClient.events.collect { event ->
-                when (event) {
-                    is RingSignalEvent.Accel -> ingestSample(event.sample)
-                    is RingSignalEvent.ShutterTrigger -> handleGestureEvent(
-                        GestureEvent(
-                            gesture = RingGesture.RING_SHUTTER,
-                            timestampMs = event.timestampMs,
-                            peakG = 1f,
-                            confidence = 1f,
-                            source = SignalSource.BLE_RING,
-                        )
-                    )
-                    is RingSignalEvent.RawIgnored -> Unit
-                }
-            }
-        }
-        // Flush pending single/double taps cleanly even when the hand stops moving.
-        tickJob = scope.launch {
-            while (isActive) {
-                delay(40L)
-                if (!_trainingState.value.isRecording) {
-                    val flushed = gestureEngine.tick(System.currentTimeMillis())
-                    if (flushed != null) handleGestureEvent(flushed)
-                }
-            }
-        }
-        // Keep last connected device persisted cleanly when BLE transitions to CONNECTED.
+        _uiState.update { it.copy(phoneSensorAvailable = phoneSource.isAvailable) }
+
         scope.launch {
-            bleClient.state.collect { state ->
-                if (state.connectionState == RingConnectionState.CONNECTED && state.connectedAddress != null) {
-                    val cur = _appSettings.value.bleConfig
-                    if (cur.lastDeviceAddress != state.connectedAddress ||
-                        cur.lastDeviceName != state.connectedName ||
-                        cur.lastDeviceFamily != state.activeFamily
+            bleClient.samples.collect { sample ->
+                ingestSample(sample)
+            }
+        }
+
+        scope.launch {
+            bleClient.state.collect { ble ->
+                if (ble.connectionState == RingConnectionState.CONNECTED && ble.connectedAddress != null) {
+                    val name = ble.connectedName ?: ble.connectedAddress
+                    if (_uiState.value.lastDeviceAddress != ble.connectedAddress ||
+                        _uiState.value.lastDeviceName != name
                     ) {
-                        updateBleConfig(
-                            cur.copy(
-                                lastDeviceAddress = state.connectedAddress,
-                                lastDeviceName = state.connectedName,
-                                lastDeviceFamily = state.activeFamily,
-                            )
-                        )
+                        settings.saveLastDevice(ble.connectedAddress, name)
+                        _uiState.update {
+                            it.copy(lastDeviceAddress = ble.connectedAddress, lastDeviceName = name)
+                        }
                     }
-                    if (_appSettings.value.foregroundServiceEnabled) {
-                        startForegroundService()
-                    }
+                    startForegroundService()
                 }
             }
         }
     }
+
+    val isReceivingSignal: Boolean
+        get() = (bleClient.state.value.connectionState == RingConnectionState.CONNECTED &&
+            bleClient.state.value.accelSamplesReceived > 0L) ||
+            _uiState.value.phoneSensorRunning
 
     private fun ingestSample(sample: AccelSample) {
-        if (_telemetry.value.isCalibrating) {
-            calibrationSamples.add(sample)
-            val count = calibrationSamples.size
-            _telemetry.update { it.copy(calibrationSampleCount = count) }
-            if (count >= CALIBRATION_TARGET_SAMPLES) {
-                finishCalibration()
-            }
-        }
-
-        val processed = signalProcessor.process(sample)
-        waveformBuffer.addLast(processed)
-        while (waveformBuffer.size > MAX_WAVEFORM_POINTS) {
-            waveformBuffer.removeFirst()
-        }
-
-        val peakWindow = maxOf(
-            _telemetry.value.recentPeakG * 0.96f,
-            processed.linearMagnitudeG,
-        )
-
         val now = sample.timestampMs
-        val isRecording = _trainingState.value.isRecording
+        lastSampleMs = now
+        val rateHz = updateSampleRate(now)
+        val point = AccelPoint3D(sample.xG, sample.yG, sample.zG)
 
-        if (isRecording) {
-            val point = AccelPoint3D(processed.mappedXG, processed.mappedYG, processed.mappedZG)
-            if (recordingBuffer.size < MAX_RECORDING_SAMPLES) {
-                recordingBuffer.add(point)
-            }
-            if (now - lastTrainingEmitMs >= TRAINING_UI_THROTTLE_MS) {
-                lastTrainingEmitMs = now
-                _trainingState.update {
-                    it.copy(recordingSamples = recordingBuffer.toList())
-                }
-            }
-            if (now - lastWaveformEmitMs >= WAVEFORM_UI_THROTTLE_MS) {
-                lastWaveformEmitMs = now
-                _telemetry.update {
-                    it.copy(
-                        waveform = waveformBuffer.toList(),
-                        latestSample = processed,
-                        sampleRateHz = processed.sampleRateHz,
-                        recentPeakG = peakWindow,
-                    )
-                }
-            }
-            return
+        liveBuffer.addLast(point)
+        while (liveBuffer.size > MAX_LIVE_SIGNAL_POINTS) {
+            liveBuffer.removeFirst()
         }
 
-        val trainedEval = trainedRecognizer.process(processed)
-        if (trainedEval != null) {
-            val shouldEmitTraining = trainedEval.triggered != null ||
-                (now - lastTrainingEmitMs >= TRAINING_UI_THROTTLE_MS)
-            if (shouldEmitTraining) {
-                lastTrainingEmitMs = now
-                _trainingState.update { current ->
-                    current.copy(
-                        liveScores = trainedEval.scores,
-                        topMatch = trainedEval.topMatch,
-                        lastTriggered = trainedEval.triggered ?: current.lastTriggered,
-                    )
-                }
-            }
-            trainedEval.triggered?.let { detection ->
-                handleTrainedGestureDetection(detection)
+        val recPhase = _uiState.value.recording.phase
+        if (recPhase == RecordingPhase.RECORDING_REP) {
+            if (activeRepBuffer.size < MAX_REP_CAPTURE_POINTS) {
+                activeRepBuffer.add(point)
             }
         }
 
-        val detected = gestureEngine.process(processed)
-        if (now - lastWaveformEmitMs >= WAVEFORM_UI_THROTTLE_MS || detected != null) {
-            lastWaveformEmitMs = now
-            _telemetry.update {
-                it.copy(
-                    waveform = waveformBuffer.toList(),
-                    latestSample = processed,
-                    sampleRateHz = processed.sampleRateHz,
-                    recentPeakG = peakWindow,
+        // Suppress action triggers while any recording/review step is active.
+        val eval = if (recPhase == RecordingPhase.IDLE) {
+            recognizer.process(sample, rateHz)
+        } else {
+            null
+        }
+
+        val shouldEmit = eval?.triggered != null || (now - lastUiEmitMs >= UI_THROTTLE_MS)
+        if (shouldEmit) {
+            lastUiEmitMs = now
+            _uiState.update { cur ->
+                cur.copy(
+                    liveSignal = liveBuffer.toList(),
+                    latestPoint = point,
+                    sampleRateHz = rateHz,
+                    liveScores = eval?.scores ?: cur.liveScores,
+                    topMatch = eval?.topMatch ?: cur.topMatch,
+                    lastTriggered = eval?.triggered ?: cur.lastTriggered,
+                    recording = if (cur.recording.phase == RecordingPhase.RECORDING_REP) {
+                        cur.recording.copy(currentRepSamples = activeRepBuffer.toList())
+                    } else {
+                        cur.recording
+                    },
                 )
             }
         }
 
-        if (detected != null) {
-            handleGestureEvent(detected)
+        eval?.triggered?.let { detection ->
+            handleDetection(detection)
         }
     }
 
-    private fun handleTrainedGestureDetection(detection: TrainedGestureDetection) {
-        val currentSettings = _appSettings.value
+    private fun handleDetection(detection: TrainedGestureDetection) {
+        val cur = _uiState.value
         val pct = (detection.confidence * 100f).roundToInt()
-        val actions = detection.gesture.actions.filter { it.type != ActionType.NONE }
+        val binding = detection.gesture.action
 
-        if (actions.isEmpty()) {
-            appendTrainedActionLog(
-                detection = detection,
-                actionLabel = "No actions",
-                success = true,
-                detail = "Detected at $pct% (no actions configured)",
-            )
-            return
-        }
-
-        if (!currentSettings.trainedActionTriggersEnabled) {
-            appendTrainedActionLog(
-                detection = detection,
-                actionLabel = actions.joinToString(", ") { it.label() },
-                success = false,
-                detail = "Action Triggers off ($pct%)",
-            )
-            return
-        }
-
-        val hasPauseToggle = actions.any { it.type == ActionType.TOGGLE_GESTURE_PAUSE }
-        if (!currentSettings.armed && !hasPauseToggle) {
-            appendTrainedActionLog(
-                detection = detection,
-                actionLabel = actions.joinToString(", ") { it.label() },
-                success = false,
-                detail = "Paused on Dashboard ($pct%)",
-            )
-            return
-        }
-
-        scope.launch {
-            actions.forEachIndexed { index, binding ->
-                if (index > 0) delay(MULTI_ACTION_DELAY_MS)
-                val result = actionExecutor.execute(binding, currentSettings.hapticsEnabled)
-                appendTrainedActionLog(
-                    detection = detection,
-                    actionLabel = binding.label(),
-                    success = result.success,
-                    detail = "${result.message} ($pct%)",
-                )
+        if (!cur.triggersEnabled) {
+            _uiState.update {
+                it.copy(lastActionStatus = "${detection.gesture.name} ($pct%) · Triggers off")
             }
-        }
-    }
-
-    private fun handleGestureEvent(event: GestureEvent) {
-        val currentSettings = _appSettings.value
-        val binding = currentSettings.mappings[event.gesture] ?: ActionBinding(ActionType.NONE)
-        _telemetry.update { it.copy(lastGesture = event) }
-
-        // Always allow TOGGLE_GESTURE_PAUSE even while paused, otherwise respect armed state.
-        val isPauseToggle = binding.type == ActionType.TOGGLE_GESTURE_PAUSE
-        if (!currentSettings.armed && !isPauseToggle) {
-            appendActionLog(event, binding.label(), false, "Paused (ignored)")
             return
         }
         if (binding.type == ActionType.NONE) {
-            appendActionLog(event, "Unassigned", true, "No action mapped")
+            _uiState.update {
+                it.copy(lastActionStatus = "${detection.gesture.name} ($pct%) · No action assigned")
+            }
             return
         }
 
         scope.launch {
-            val result = actionExecutor.execute(binding, currentSettings.hapticsEnabled)
-            appendActionLog(event, binding.label(), result.success, result.message)
+            val result = actionExecutor.execute(binding)
+            _uiState.update {
+                it.copy(lastActionStatus = "${detection.gesture.name} ($pct%) → ${binding.label()} · ${result.message}")
+            }
         }
     }
 
-    private fun appendActionLog(
-        gestureEvent: GestureEvent,
-        actionLabel: String,
-        success: Boolean,
-        detail: String,
-    ) {
-        val entry = ActionLogEntry(
-            id = logIdGen.incrementAndGet(),
-            timestampMs = gestureEvent.timestampMs,
-            gesture = gestureEvent.gesture,
-            gestureName = gestureEvent.gesture.displayName,
-            peakG = gestureEvent.peakG,
-            confidence = gestureEvent.confidence,
-            actionLabel = actionLabel,
-            success = success,
-            detail = detail,
-        )
-        _telemetry.update { current ->
-            current.copy(
-                lastActionSummary = "$actionLabel · $detail",
-                actionLog = (listOf(entry) + current.actionLog).take(MAX_ACTION_LOG),
-            )
+    private fun updateSampleRate(timestampMs: Long): Float {
+        recentTimestamps.addLast(timestampMs)
+        val cutoff = timestampMs - RATE_WINDOW_MS
+        while (recentTimestamps.isNotEmpty() && recentTimestamps.first() < cutoff) {
+            recentTimestamps.removeFirst()
         }
+        if (recentTimestamps.size < 2) return 0f
+        val spanMs = (recentTimestamps.last() - recentTimestamps.first()).coerceAtLeast(1L)
+        return ((recentTimestamps.size - 1) * 1000f) / spanMs.toFloat()
     }
 
-    private fun appendTrainedActionLog(
-        detection: TrainedGestureDetection,
-        actionLabel: String,
-        success: Boolean,
-        detail: String,
-    ) {
-        val entry = ActionLogEntry(
-            id = logIdGen.incrementAndGet(),
-            timestampMs = detection.timestampMs,
-            gesture = null,
-            gestureName = detection.gesture.name,
-            peakG = 0f,
-            confidence = detection.confidence,
-            actionLabel = actionLabel,
-            success = success,
-            detail = detail,
-        )
-        _telemetry.update { current ->
-            current.copy(
-                lastActionSummary = "${detection.gesture.name}: $actionLabel · $detail",
-                actionLog = (listOf(entry) + current.actionLog).take(MAX_ACTION_LOG),
-            )
-        }
-    }
-
-    // ---- Public UI actions ----
+    // ---- Connection & Sensor controls ----
 
     fun startScan() = bleClient.startScanning()
     fun stopScan() = bleClient.stopScanning()
-    fun connect(address: String, familyOverride: RingFamily? = null, displayName: String? = null) =
-        bleClient.connect(address, familyOverride, displayName)
+    fun connect(address: String, displayName: String? = null) = bleClient.connect(address, displayName)
     fun reconnectLast() = bleClient.reconnectLast()
-    fun startStream() = bleClient.startAccelStream()
-    fun stopStream() = bleClient.stopAccelStream()
-    fun toggleJringCameraMode(enable: Boolean) = bleClient.toggleJringCameraMode(enable)
     fun clearPacketLog() = bleClient.clearPacketLog()
-    fun clearActionLog() {
-        _telemetry.update { it.copy(actionLog = emptyList(), lastActionSummary = null) }
-    }
 
     fun disconnect() {
+        cancelRecording()
         bleClient.disconnect()
-        if (!_telemetry.value.simulatorRunning) {
-            stopForegroundService()
+        stopForegroundService()
+        if (!_uiState.value.phoneSensorRunning) {
+            clearLiveBuffers()
         }
     }
 
-    fun setSimulatorRunning(enable: Boolean) {
+    fun setPhoneSensorRunning(enable: Boolean) {
         if (enable) {
-            signalProcessor.reset()
-            gestureEngine.reset()
-            trainedRecognizer.reset()
-            waveformBuffer.clear()
+            clearLiveBuffers()
             val ok = phoneSource.start()
-            _telemetry.update { it.copy(simulatorRunning = ok) }
+            _uiState.update { it.copy(phoneSensorRunning = ok) }
         } else {
-            if (_trainingState.value.isRecording && !bleClient.state.value.isStreaming) {
-                stopGestureRecording()
+            if (_uiState.value.recording.isActive &&
+                bleClient.state.value.connectionState != RingConnectionState.CONNECTED
+            ) {
+                cancelRecording()
             }
             phoneSource.stop()
-            trainedRecognizer.reset()
-            _telemetry.update { it.copy(simulatorRunning = false, sampleRateHz = 0f) }
-            _trainingState.update { it.copy(liveScores = emptyMap(), topMatch = null) }
-        }
-    }
-
-    // ---- Gesture Training & Raw Data Mode ----
-
-    fun startRawDataMode() {
-        val ble = bleClient.state.value
-        if (ble.connectionState == RingConnectionState.CONNECTED) {
-            if (!ble.isStreaming) {
-                bleClient.startAccelStream()
-            }
-            _trainingState.update {
-                it.copy(statusMessage = "Raw Data Mode active via ${ble.connectedName ?: "BLE Ring"}")
-            }
-        } else if (phoneSource.isAvailable) {
-            if (!_telemetry.value.simulatorRunning) {
-                setSimulatorRunning(true)
-            }
-            _trainingState.update {
-                it.copy(statusMessage = "Raw Data Mode active via Phone IMU (no BLE ring connected)")
-            }
-        } else {
-            _trainingState.update {
-                it.copy(statusMessage = "Connect a ring in the Ring tab to start Raw Data Mode")
+            _uiState.update { it.copy(phoneSensorRunning = false) }
+            if (bleClient.state.value.connectionState != RingConnectionState.CONNECTED) {
+                clearLiveBuffers()
             }
         }
     }
 
-    fun stopRawDataMode() {
-        if (_trainingState.value.isRecording) {
-            stopGestureRecording()
-        }
-        val ble = bleClient.state.value
-        if (ble.connectionState == RingConnectionState.CONNECTED && ble.isStreaming) {
-            bleClient.stopAccelStream()
-        }
-        if (_telemetry.value.simulatorRunning) {
-            setSimulatorRunning(false)
-        }
-        trainedRecognizer.reset()
-        _trainingState.update {
+    private fun clearLiveBuffers() {
+        liveBuffer.clear()
+        recentTimestamps.clear()
+        recognizer.reset()
+        _uiState.update {
             it.copy(
+                liveSignal = emptyList(),
+                latestPoint = null,
+                sampleRateHz = 0f,
                 liveScores = emptyMap(),
                 topMatch = null,
-                statusMessage = "Raw Data Mode stopped",
             )
         }
     }
 
-    fun startGestureRecording() {
-        val ble = bleClient.state.value
-        val receiving = (ble.connectionState == RingConnectionState.CONNECTED && ble.isStreaming) ||
-            _telemetry.value.simulatorRunning
-        if (!receiving) {
-            _trainingState.update {
-                it.copy(statusMessage = "Start Raw Data Mode first to receive accelerometer data")
+    // ---- 5-Repetition Guided Recording Flow ----
+
+    fun startFiveRepRecording() {
+        val bleConnected = bleClient.state.value.connectionState == RingConnectionState.CONNECTED
+        if (!bleConnected && !_uiState.value.phoneSensorRunning) {
+            if (phoneSource.isAvailable) {
+                setPhoneSensorRunning(true)
+            } else {
+                _uiState.update {
+                    it.copy(
+                        recording = RecordingState(
+                            statusMessage = "Connect your ring in the Ring tab first."
+                        )
+                    )
+                }
+                return
             }
-            return
         }
-        recordingBuffer.clear()
-        val now = System.currentTimeMillis()
-        lastTrainingEmitMs = 0L
-        _trainingState.update {
-            it.copy(
-                isRecording = true,
-                recordingSamples = emptyList(),
-                recordingStartMs = now,
-                pendingRecordedSamples = emptyList(),
-                pendingDurationMs = 0L,
-                pendingSampleRateHz = 0f,
-                statusMessage = "Recording… perform your gesture (aim for 20–30+ samples)",
+
+        recordingJob?.cancel()
+        activeRepBuffer.clear()
+        val capturedReps = mutableListOf<List<AccelPoint3D>>()
+        val totalReps = _uiState.value.recordingReps
+            .coerceIn(RecordingState.MIN_REPETITIONS, RecordingState.MAX_REPETITIONS)
+
+        recordingJob = scope.launch {
+            // Brief get-ready countdown before Rep 1.
+            val readyMsg = if (totalReps == 1) {
+                "Get ready to perform your gesture…"
+            } else {
+                "Get ready to repeat your gesture $totalReps times with pauses…"
+            }
+            runTimedPhase(
+                phase = RecordingPhase.GET_READY,
+                repNumber = 1,
+                totalReps = totalReps,
+                durationMs = GET_READY_MS,
+                completedReps = emptyList(),
+                statusMessage = readyMsg,
             )
+
+            for (rep in 1..totalReps) {
+                activeRepBuffer.clear()
+                actionExecutor.vibrate(PhoneActionExecutor.HapticCue.TICK)
+
+                runTimedPhase(
+                    phase = RecordingPhase.RECORDING_REP,
+                    repNumber = rep,
+                    totalReps = totalReps,
+                    durationMs = REP_RECORD_MS,
+                    maxExtendMs = MAX_REP_RECORD_MS,
+                    minSamplesForExtend = TrainedGestureRecognizer.MIN_REP_SAMPLES,
+                    completedReps = capturedReps.toList(),
+                    statusMessage = "Rep $rep of $totalReps: Perform your gesture now",
+                )
+
+                val captured = activeRepBuffer.toList()
+                activeRepBuffer.clear()
+
+                val rawRep = when {
+                    captured.size >= TrainedGestureRecognizer.MIN_REP_SAMPLES -> captured
+                    captured.size == 1 -> listOf(captured[0], captured[0])
+                    else -> emptyList()
+                }
+
+                if (rawRep.size < TrainedGestureRecognizer.MIN_REP_SAMPLES) {
+                    actionExecutor.vibrate(PhoneActionExecutor.HapticCue.ERROR)
+                    _uiState.update {
+                        it.copy(
+                            recording = RecordingState(
+                                phase = RecordingPhase.IDLE,
+                                statusMessage = "No sensor samples arrived during Rep $rep. Check your ring connection or enable Phone Sensor.",
+                            )
+                        )
+                    }
+                    return@launch
+                }
+
+                capturedReps.add(TrainedGestureRecognizer.trimAndCompactRepetition(rawRep))
+
+                if (rep < totalReps) {
+                    actionExecutor.vibrate(PhoneActionExecutor.HapticCue.DOUBLE)
+                    runTimedPhase(
+                        phase = RecordingPhase.PAUSING,
+                        repNumber = rep,
+                        totalReps = totalReps,
+                        durationMs = PAUSE_BETWEEN_REPS_MS,
+                        completedReps = capturedReps.toList(),
+                        statusMessage = "Pause — return hand to rest before Rep ${rep + 1}",
+                    )
+                }
+            }
+
+            actionExecutor.vibrate(PhoneActionExecutor.HapticCue.DOUBLE)
+            val consistency = TrainedGestureRecognizer.computeConsistency(capturedReps)
+            val repLabel = if (totalReps == 1) "1 sample" else "$totalReps repetitions"
+            val consistencyText = if (totalReps > 1) " (${(consistency * 100).roundToInt()}% consistency)" else ""
+            _uiState.update {
+                it.copy(
+                    recording = RecordingState(
+                        phase = RecordingPhase.REVIEW,
+                        currentRep = totalReps,
+                        totalReps = totalReps,
+                        phaseProgress = 1f,
+                        countdownSec = 0f,
+                        completedReps = capturedReps.toList(),
+                        currentRepSamples = emptyList(),
+                        consistencyScore = consistency,
+                        statusMessage = "Captured $repLabel$consistencyText. Name it and assign an action.",
+                    )
+                )
+            }
         }
     }
 
-    fun stopGestureRecording() {
-        if (!_trainingState.value.isRecording) return
-        val captured = recordingBuffer.toList()
-        recordingBuffer.clear()
-        val durationMs = (System.currentTimeMillis() - _trainingState.value.recordingStartMs).coerceAtLeast(1L)
-        val estimatedHz = if (captured.size >= 2) {
-            (captured.size * 1000f) / durationMs.toFloat()
-        } else {
-            _telemetry.value.sampleRateHz
-        }
-        val message = when {
-            captured.size < TrainedGestureRecognizer.MIN_SAVE_SAMPLES ->
-                "Only ${captured.size} samples captured. Try recording again (aim for 20–30+ samples)."
-            captured.size < TrainedGestureRecognizer.RECOMMENDED_MIN_SAMPLES ->
-                "Captured ${captured.size} samples (20–30+ recommended). Name and save, or record again."
-            else ->
-                "Captured ${captured.size} samples. Name and save your gesture."
-        }
-        _trainingState.update {
-            it.copy(
-                isRecording = false,
-                recordingSamples = emptyList(),
-                pendingRecordedSamples = captured,
-                pendingDurationMs = durationMs,
-                pendingSampleRateHz = estimatedHz,
-                statusMessage = message,
-            )
+    private suspend fun runTimedPhase(
+        phase: RecordingPhase,
+        repNumber: Int,
+        totalReps: Int,
+        durationMs: Long,
+        completedReps: List<List<AccelPoint3D>>,
+        statusMessage: String,
+        maxExtendMs: Long = durationMs,
+        minSamplesForExtend: Int = 0,
+    ) {
+        val startMs = System.currentTimeMillis()
+        while (currentCoroutineContext().isActive) {
+            val now = System.currentTimeMillis()
+            val elapsed = now - startMs
+            val effectiveTarget = if (
+                phase == RecordingPhase.RECORDING_REP &&
+                elapsed >= durationMs &&
+                activeRepBuffer.size < minSamplesForExtend &&
+                now - lastSampleMs <= LOW_RATE_ALIVE_WINDOW_MS
+            ) {
+                maxExtendMs
+            } else {
+                durationMs
+            }
+            val remaining = (effectiveTarget - elapsed).coerceAtLeast(0L)
+            val progress = (elapsed.toFloat() / effectiveTarget.toFloat()).coerceIn(0f, 1f)
+            _uiState.update { cur ->
+                cur.copy(
+                    recording = RecordingState(
+                        phase = phase,
+                        currentRep = repNumber,
+                        totalReps = totalReps,
+                        phaseProgress = progress,
+                        countdownSec = remaining / 1000f,
+                        completedReps = completedReps,
+                        currentRepSamples = if (phase == RecordingPhase.RECORDING_REP) activeRepBuffer.toList() else emptyList(),
+                        statusMessage = statusMessage,
+                    )
+                )
+            }
+            val doneBase = elapsed >= durationMs &&
+                (phase != RecordingPhase.RECORDING_REP || activeRepBuffer.size >= minSamplesForExtend || now - lastSampleMs > LOW_RATE_ALIVE_WINDOW_MS)
+            if (doneBase || elapsed >= maxExtendMs) break
+            delay(PHASE_TICK_MS)
         }
     }
 
-    fun discardPendingRecording() {
-        _trainingState.update {
-            it.copy(
-                pendingRecordedSamples = emptyList(),
-                pendingDurationMs = 0L,
-                pendingSampleRateHz = 0f,
-                statusMessage = null,
-            )
-        }
+    fun cancelRecording() {
+        recordingJob?.cancel()
+        recordingJob = null
+        activeRepBuffer.clear()
+        _uiState.update { it.copy(recording = RecordingState()) }
     }
 
-    fun saveTrainedGesture(name: String): Boolean {
+    fun saveRecordedGesture(name: String, action: ActionBinding): Boolean {
         val trimmed = name.trim()
-        val pending = _trainingState.value.pendingRecordedSamples
-        if (trimmed.isEmpty() || pending.size < TrainedGestureRecognizer.MIN_SAVE_SAMPLES) {
+        val rec = _uiState.value.recording
+        val reps = rec.completedReps
+        val expected = rec.totalReps.coerceAtLeast(RecordingState.MIN_REPETITIONS)
+        if (trimmed.isEmpty() || reps.size < expected) {
             return false
         }
-        val storedSamples = TrainedGestureRecognizer.compactSamplesForStorage(pending)
         val gesture = TrainedGesture(
             id = UUID.randomUUID().toString(),
             name = trimmed,
-            samples = storedSamples,
-            sampleRateHz = _trainingState.value.pendingSampleRateHz.takeIf { it > 0f } ?: 50f,
-            durationMs = _trainingState.value.pendingDurationMs,
-            createdAtMs = System.currentTimeMillis(),
-            actions = emptyList(),
+            repetitions = reps,
+            action = action,
             enabled = true,
+            createdAtMs = System.currentTimeMillis(),
         )
-        val next = listOf(gesture) + _appSettings.value.trainedGestures
-        persistTrainedGestures(next)
-        _trainingState.update {
+        val next = listOf(gesture) + _uiState.value.gestures
+        persistGestures(next)
+        val repWord = if (reps.size == 1) "1 sample" else "${reps.size} reps"
+        _uiState.update {
             it.copy(
-                pendingRecordedSamples = emptyList(),
-                pendingDurationMs = 0L,
-                pendingSampleRateHz = 0f,
-                statusMessage = "Saved \"$trimmed\" (${storedSamples.size} samples)",
+                recording = RecordingState(
+                    statusMessage = "Saved \"$trimmed\" ($repWord → ${action.label()})"
+                )
             )
         }
         return true
     }
 
-    fun renameTrainedGesture(gestureId: String, newName: String) {
-        val trimmed = newName.trim()
-        if (trimmed.isEmpty()) return
-        val next = _appSettings.value.trainedGestures.map { gesture ->
-            if (gesture.id == gestureId) gesture.copy(name = trimmed) else gesture
+    // ---- Saved Gesture Management ----
+
+    fun updateGestureAction(gestureId: String, action: ActionBinding) {
+        val next = _uiState.value.gestures.map { g ->
+            if (g.id == gestureId) g.copy(action = action) else g
         }
-        persistTrainedGestures(next)
+        persistGestures(next)
     }
 
-    fun deleteTrainedGesture(gestureId: String) {
-        val next = _appSettings.value.trainedGestures.filterNot { it.id == gestureId }
-        persistTrainedGestures(next)
-        _trainingState.update { current ->
-            current.copy(
-                liveScores = current.liveScores - gestureId,
-                topMatch = current.topMatch?.takeUnless { it.gestureId == gestureId },
-                lastTriggered = current.lastTriggered?.takeUnless { it.gesture.id == gestureId },
+    fun setGestureEnabled(gestureId: String, enabled: Boolean) {
+        val next = _uiState.value.gestures.map { g ->
+            if (g.id == gestureId) g.copy(enabled = enabled) else g
+        }
+        persistGestures(next)
+    }
+
+    fun deleteGesture(gestureId: String) {
+        val next = _uiState.value.gestures.filterNot { it.id == gestureId }
+        persistGestures(next)
+        _uiState.update { cur ->
+            cur.copy(
+                liveScores = cur.liveScores - gestureId,
+                topMatch = cur.topMatch?.takeUnless { it.gestureId == gestureId },
+                lastTriggered = cur.lastTriggered?.takeUnless { it.gesture.id == gestureId },
             )
         }
     }
 
-    fun setTrainedGestureEnabled(gestureId: String, enabled: Boolean) {
-        val next = _appSettings.value.trainedGestures.map { gesture ->
-            if (gesture.id == gestureId) gesture.copy(enabled = enabled) else gesture
-        }
-        persistTrainedGestures(next)
+    fun setTriggersEnabled(enabled: Boolean) {
+        settings.saveTriggersEnabled(enabled)
+        _uiState.update { it.copy(triggersEnabled = enabled) }
     }
 
-    fun addActionToTrainedGesture(gestureId: String, binding: ActionBinding) {
-        if (binding.type == ActionType.NONE) return
-        val next = _appSettings.value.trainedGestures.map { gesture ->
-            if (gesture.id == gestureId) {
-                gesture.copy(actions = gesture.actions + binding)
-            } else {
-                gesture
-            }
-        }
-        persistTrainedGestures(next)
+    fun setRecordingReps(reps: Int) {
+        val clamped = reps.coerceIn(RecordingState.MIN_REPETITIONS, RecordingState.MAX_REPETITIONS)
+        settings.saveRecordingReps(clamped)
+        _uiState.update { it.copy(recordingReps = clamped) }
     }
 
-    fun removeActionFromTrainedGesture(gestureId: String, actionIndex: Int) {
-        val next = _appSettings.value.trainedGestures.map { gesture ->
-            if (gesture.id == gestureId && actionIndex in gesture.actions.indices) {
-                val updated = gesture.actions.toMutableList().apply { removeAt(actionIndex) }
-                gesture.copy(actions = updated)
-            } else {
-                gesture
-            }
-        }
-        persistTrainedGestures(next)
-    }
-
-    fun setTrainedActionTriggersEnabled(enabled: Boolean) {
-        settings.saveTrainedActionTriggersEnabled(enabled)
-        _appSettings.update { it.copy(trainedActionTriggersEnabled = enabled) }
-    }
-
-    private fun persistTrainedGestures(gestures: List<TrainedGesture>) {
-        settings.saveTrainedGestures(gestures)
-        _appSettings.update { it.copy(trainedGestures = gestures) }
-        trainedRecognizer.setGestures(gestures)
-    }
-
-    fun triggerManualGesture(gesture: RingGesture) {
-        handleGestureEvent(
-            GestureEvent(
-                gesture = gesture,
-                timestampMs = System.currentTimeMillis(),
-                peakG = if (gesture == RingGesture.TWIST_CW || gesture == RingGesture.TWIST_CCW) {
-                    _appSettings.value.gestureConfig.twistAngleDeg
-                } else {
-                    _appSettings.value.gestureConfig.tapThresholdG * 1.25f
-                },
-                confidence = 1f,
-                source = SignalSource.MANUAL_TEST,
-            )
+    fun setMatchThreshold(threshold: Float) {
+        val clamped = threshold.coerceIn(
+            TrainedGestureRecognizer.MIN_TRIGGER_THRESHOLD,
+            TrainedGestureRecognizer.MAX_TRIGGER_THRESHOLD,
         )
+        settings.saveMatchThreshold(clamped)
+        recognizer.setTriggerThreshold(clamped)
+        _uiState.update { it.copy(matchThreshold = clamped) }
     }
 
     fun testAction(binding: ActionBinding) {
         scope.launch {
-            val result = actionExecutor.execute(binding, _appSettings.value.hapticsEnabled)
-            _telemetry.update { it.copy(lastActionSummary = "${binding.label()} · ${result.message}") }
+            val result = actionExecutor.execute(binding)
+            _uiState.update { it.copy(lastActionStatus = "Test: ${binding.label()} · ${result.message}") }
         }
     }
 
-    fun startRestCalibration() {
-        calibrationSamples.clear()
-        _telemetry.update {
-            it.copy(
-                isCalibrating = true,
-                calibrationSampleCount = 0,
-                calibrationMessage = "Hold your hand still while sampling...",
+    private fun persistGestures(gestures: List<TrainedGesture>) {
+        settings.saveTrainedGestures(gestures)
+        _uiState.update { it.copy(gestures = gestures) }
+        recognizer.setGestures(gestures)
+    }
+
+    private fun startForegroundService() {
+        runCatching {
+            ContextCompat.startForegroundService(
+                appContext,
+                Intent(appContext, RingForegroundService::class.java),
             )
         }
     }
 
-    fun cancelCalibration() {
-        calibrationSamples.clear()
-        _telemetry.update {
-            it.copy(isCalibrating = false, calibrationSampleCount = 0, calibrationMessage = null)
-        }
-    }
-
-    private fun finishCalibration() {
-        val (bx, by, bz) = SignalProcessor.estimateRestBias(calibrationSamples)
-        calibrationSamples.clear()
-        val updated = _appSettings.value.gestureConfig.copy(
-            biasXG = bx,
-            biasYG = by,
-            biasZG = bz,
-        )
-        updateGestureConfig(updated)
-        signalProcessor.reset()
-        _telemetry.update {
-            it.copy(
-                isCalibrating = false,
-                calibrationSampleCount = 0,
-                calibrationMessage = "Bias calibrated (%.2f, %.2f, %.2f g)".format(bx, by, bz),
-            )
-        }
-    }
-
-    fun resetCalibrationBias() {
-        updateGestureConfig(
-            _appSettings.value.gestureConfig.copy(biasXG = 0f, biasYG = 0f, biasZG = 0f)
-        )
-        signalProcessor.reset()
-        _telemetry.update { it.copy(calibrationMessage = "Bias reset to zero") }
-    }
-
-    fun setArmed(armed: Boolean) {
-        settings.saveArmed(armed)
-        _appSettings.update { it.copy(armed = armed) }
-        if (_appSettings.value.foregroundServiceEnabled &&
-            bleClient.state.value.connectionState == RingConnectionState.CONNECTED
-        ) {
-            startForegroundService()
-        }
-    }
-
-    fun toggleArmed(): Boolean {
-        val next = !_appSettings.value.armed
-        setArmed(next)
-        return next
-    }
-
-    fun updateBleConfig(config: RingBleConfig) {
-        settings.saveBleConfig(config)
-        _appSettings.update { it.copy(bleConfig = config) }
-        bleClient.updateConfig(config)
-    }
-
-    fun updateGestureConfig(config: GestureConfig) {
-        settings.saveGestureConfig(config)
-        _appSettings.update { it.copy(gestureConfig = config) }
-        signalProcessor.updateConfig(config)
-        gestureEngine.updateConfig(config)
-        trainedRecognizer.setCooldownMs(maxOf(config.cooldownMs * 2L, 900L))
-    }
-
-    fun applySensitivityPreset(preset: SensitivityPreset) {
-        val cur = _appSettings.value.gestureConfig
-        updateGestureConfig(
-            cur.copy(
-                sensitivity = preset,
-                tapThresholdG = preset.tapThresholdG,
-                flickThresholdG = preset.flickThresholdG,
-                twistAngleDeg = preset.twistAngleDeg,
-                shakeThresholdG = preset.shakeThresholdG,
-            )
-        )
-    }
-
-    fun updateMapping(gesture: RingGesture, binding: ActionBinding) {
-        val next = _appSettings.value.mappings.toMutableMap().apply {
-            put(gesture, binding)
-        }
-        settings.saveMappings(next)
-        _appSettings.update { it.copy(mappings = next) }
-    }
-
-    fun resetMappings() {
-        val defaults = DefaultMappings.defaults()
-        settings.saveMappings(defaults)
-        _appSettings.update { it.copy(mappings = defaults) }
-    }
-
-    fun setHapticsEnabled(enabled: Boolean) {
-        settings.saveHapticsEnabled(enabled)
-        _appSettings.update { it.copy(hapticsEnabled = enabled) }
-    }
-
-    fun setForegroundServiceEnabled(enabled: Boolean) {
-        settings.saveForegroundServiceEnabled(enabled)
-        _appSettings.update { it.copy(foregroundServiceEnabled = enabled) }
-        if (!enabled) stopForegroundService()
-        else if (bleClient.state.value.connectionState == RingConnectionState.CONNECTED) startForegroundService()
-    }
-
-    fun startForegroundService() {
-        try {
-            val intent = Intent(appContext, RingForegroundService::class.java)
-            ContextCompat.startForegroundService(appContext, intent)
-        } catch (_: Exception) {
-        }
-    }
-
-    fun stopForegroundService() {
-        try {
+    private fun stopForegroundService() {
+        runCatching {
             appContext.stopService(Intent(appContext, RingForegroundService::class.java))
-        } catch (_: Exception) {
         }
     }
 
     companion object {
-        private const val MAX_WAVEFORM_POINTS = 100
-        private const val MAX_RECORDING_SAMPLES = 300
-        private const val MAX_ACTION_LOG = 50
-        private const val WAVEFORM_UI_THROTTLE_MS = 33L
-        private const val TRAINING_UI_THROTTLE_MS = 50L
-        private const val MULTI_ACTION_DELAY_MS = 160L
-        private const val CALIBRATION_TARGET_SAMPLES = 40
+        private const val MAX_LIVE_SIGNAL_POINTS = 100
+        private const val MAX_REP_CAPTURE_POINTS = 160
+        private const val UI_THROTTLE_MS = 33L
+        private const val RATE_WINDOW_MS = 4_000L
+        private const val GET_READY_MS = 1_500L
+        private const val REP_RECORD_MS = 2_000L
+        private const val MAX_REP_RECORD_MS = 3_500L
+        private const val LOW_RATE_ALIVE_WINDOW_MS = 3_000L
+        private const val PAUSE_BETWEEN_REPS_MS = 2_000L
+        private const val PHASE_TICK_MS = 50L
     }
 }

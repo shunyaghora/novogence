@@ -10,8 +10,6 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
@@ -30,38 +28,35 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
-import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.FiberManualRecord
 import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material.icons.filled.Restore
+import androidx.compose.material.icons.filled.Remove
 import androidx.compose.material.icons.filled.Save
-import androidx.compose.material.icons.filled.Sensors
-import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.filled.TouchApp
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilledTonalIconButton
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -81,78 +76,72 @@ import com.novogence.novoring.actions.ActionCategory
 import com.novogence.novoring.actions.ActionType
 import com.novogence.novoring.ble.RingBleClient
 import com.novogence.novoring.ble.RingConnectionState
-import com.novogence.novoring.gesture.GestureTrainingState
-import com.novogence.novoring.gesture.RingGesture
+import com.novogence.novoring.gesture.RecordingPhase
+import com.novogence.novoring.gesture.RecordingState
 import com.novogence.novoring.gesture.TrainedGesture
 import com.novogence.novoring.gesture.TrainedGestureRecognizer
 import com.novogence.novoring.service.RingController
-import com.novogence.novoring.ui.components.AccelWaveformChart
 import com.novogence.novoring.ui.components.TrainedGesturePreviewChart
 import com.novogence.novoring.ui.theme.NovoAmber
 import com.novogence.novoring.ui.theme.NovoBlueLight
 import com.novogence.novoring.ui.theme.NovoGreen
 import com.novogence.novoring.ui.theme.NovoRed
 import com.novogence.novoring.ui.theme.NovoTeal
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
 import kotlin.math.roundToInt
 
-private enum class GesturesSubTab(val label: String) {
-    TRAINING("Gesture Training"),
-    BUILT_IN("Built-in Mappings"),
+private sealed class ActionPickTarget {
+    data object ReviewDraft : ActionPickTarget()
+    data class ExistingGesture(val gesture: TrainedGesture) : ActionPickTarget()
 }
 
-private sealed class ActionPickerTarget {
-    data class BuiltIn(val gesture: RingGesture) : ActionPickerTarget()
-    data class Trained(val gesture: TrainedGesture) : ActionPickerTarget()
-}
-
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun GesturesScreen(
     bleState: RingBleClient.BleUiState,
-    appSettings: RingController.AppSettingsState,
-    telemetry: RingController.TelemetryState,
-    trainingState: GestureTrainingState,
+    uiState: RingController.UiState,
     accessibilityEnabled: Boolean,
     onOpenRingTab: () -> Unit,
-    onStartRawDataMode: () -> Unit,
-    onStopRawDataMode: () -> Unit,
+    onOpenAccessibilitySettings: () -> Unit,
     onStartRecording: () -> Unit,
-    onStopRecording: () -> Unit,
-    onDiscardRecording: () -> Unit,
-    onSaveTrainedGesture: (String) -> Boolean,
-    onRenameTrainedGesture: (String, String) -> Unit,
-    onDeleteTrainedGesture: (String) -> Unit,
-    onSetTrainedGestureEnabled: (String, Boolean) -> Unit,
-    onAddActionToTrainedGesture: (String, ActionBinding) -> Unit,
-    onRemoveActionFromTrainedGesture: (String, Int) -> Unit,
-    onToggleActionTriggers: (Boolean) -> Unit,
-    onArmGlobal: () -> Unit,
-    onUpdateMapping: (RingGesture, ActionBinding) -> Unit,
-    onResetDefaults: () -> Unit,
+    onCancelRecording: () -> Unit,
+    onSaveGesture: (name: String, action: ActionBinding) -> Boolean,
+    onUpdateGestureAction: (gestureId: String, action: ActionBinding) -> Unit,
+    onSetGestureEnabled: (gestureId: String, enabled: Boolean) -> Unit,
+    onDeleteGesture: (gestureId: String) -> Unit,
+    onToggleTriggers: (Boolean) -> Unit,
+    onSetRecordingReps: (Int) -> Unit,
+    onSetMatchThreshold: (Float) -> Unit,
     onTestAction: (ActionBinding) -> Unit,
 ) {
     val scroll = rememberScrollState()
-    var activeSubTab by rememberSaveable { mutableStateOf(GesturesSubTab.TRAINING) }
-
-    var actionPickerTarget by remember { mutableStateOf<ActionPickerTarget?>(null) }
-    var appPickerTarget by remember { mutableStateOf<ActionPickerTarget?>(null) }
-    var pointPickerTarget by remember { mutableStateOf<ActionPickerTarget?>(null) }
-
-    var expandedGestureId by rememberSaveable { mutableStateOf<String?>(null) }
-    var gestureNameInput by rememberSaveable { mutableStateOf("") }
-    var renamingGesture by remember { mutableStateOf<TrainedGesture?>(null) }
+    var gestureName by rememberSaveable { mutableStateOf("") }
+    var draftAction by remember { mutableStateOf(ActionBinding(ActionType.NONE)) }
+    var expandedId by rememberSaveable { mutableStateOf<String?>(null) }
     var deletingGesture by remember { mutableStateOf<TrainedGesture?>(null) }
 
-    val bleConnected = bleState.connectionState == RingConnectionState.CONNECTED
-    val rawDataActive = (bleConnected && bleState.isStreaming) || telemetry.simulatorRunning
-    val activeSourceLabel = when {
-        bleConnected && bleState.isStreaming -> bleState.connectedName ?: "BLE Ring"
-        telemetry.simulatorRunning -> "Phone IMU"
-        else -> null
+    var actionPickerFor by remember { mutableStateOf<ActionPickTarget?>(null) }
+    var appPickerFor by remember { mutableStateOf<ActionPickTarget?>(null) }
+    var pointPickerFor by remember { mutableStateOf<ActionPickTarget?>(null) }
+
+    LaunchedEffect(uiState.recording.phase) {
+        if (uiState.recording.phase == RecordingPhase.REVIEW && gestureName.isBlank()) {
+            gestureName = "Gesture ${uiState.gestures.size + 1}"
+        }
     }
+
+    val bleConnected = bleState.connectionState == RingConnectionState.CONNECTED
+    val sensorActive = bleConnected || uiState.phoneSensorRunning
+    val hzLabel = if (uiState.sampleRateHz in 0.05f..9.95f) {
+        "${"%.1f".format(uiState.sampleRateHz)} Hz"
+    } else {
+        "${"%.0f".format(uiState.sampleRateHz)} Hz"
+    }
+    val statusText = when {
+        bleConnected -> "${bleState.connectedName ?: "Ring"} · $hzLabel"
+        uiState.phoneSensorRunning -> "Phone Sensor · $hzLabel"
+        else -> "Not Connected"
+    }
+    val anyNeedsAccessibility = !accessibilityEnabled &&
+        uiState.gestures.any { it.enabled && it.action.type.requiresAccessibility }
 
     Column(
         modifier = Modifier
@@ -161,358 +150,236 @@ fun GesturesScreen(
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        Text(
-            text = "Gestures",
-            style = MaterialTheme.typography.headlineSmall,
-            fontWeight = FontWeight.Bold,
-        )
-
+        // Header + compact connection pill + triggers toggle
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            GesturesSubTab.entries.forEach { tab ->
-                FilterChip(
-                    selected = activeSubTab == tab,
-                    onClick = { activeSubTab = tab },
-                    label = {
-                        val suffix = if (tab == GesturesSubTab.TRAINING && appSettings.trainedGestures.isNotEmpty()) {
-                            " (${appSettings.trainedGestures.size})"
-                        } else {
-                            ""
-                        }
-                        Text("${tab.label}$suffix")
-                    },
-                    leadingIcon = if (activeSubTab == tab) {
-                        { Icon(Icons.Default.Check, contentDescription = null, modifier = Modifier.size(16.dp)) }
-                    } else null,
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(
+                    text = "NovoRing",
+                    style = MaterialTheme.typography.headlineSmall,
+                    fontWeight = FontWeight.Bold,
+                )
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = if (sensorActive) NovoGreen.copy(alpha = 0.16f) else MaterialTheme.colorScheme.surfaceVariant,
+                    modifier = Modifier.clickable(onClick = onOpenRingTab),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(8.dp)
+                                .clip(CircleShape)
+                                .background(if (sensorActive) NovoGreen else NovoAmber),
+                        )
+                        Text(
+                            text = statusText,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = if (sensorActive) NovoGreen else MaterialTheme.colorScheme.onSurfaceVariant,
+                            fontWeight = FontWeight.Medium,
+                        )
+                    }
+                }
+            }
+
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Text(
+                    text = "Triggers",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Switch(
+                    checked = uiState.triggersEnabled,
+                    onCheckedChange = onToggleTriggers,
                 )
             }
         }
 
-        if (activeSubTab == GesturesSubTab.TRAINING) {
-            // 1. Raw Data Mode card
-            RawDataModeCard(
-                bleConnected = bleConnected,
-                rawDataActive = rawDataActive,
-                activeSourceLabel = activeSourceLabel,
-                telemetry = telemetry,
-                thresholdG = minOf(
-                    appSettings.gestureConfig.tapThresholdG,
-                    appSettings.gestureConfig.flickThresholdG,
-                ),
-                onStartRawDataMode = onStartRawDataMode,
-                onStopRawDataMode = onStopRawDataMode,
-                onOpenRingTab = onOpenRingTab,
-            )
-
-            // 2. Action Triggers switch card
-            Card(modifier = Modifier.fillMaxWidth()) {
-                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                    ) {
-                        Row(
-                            modifier = Modifier.weight(1f),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.Bolt,
-                                contentDescription = null,
-                                tint = if (appSettings.trainedActionTriggersEnabled) NovoGreen else MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                            Column {
-                                Text(
-                                    text = "Action Triggers",
-                                    style = MaterialTheme.typography.titleSmall,
-                                    fontWeight = FontWeight.SemiBold,
-                                )
-                                Text(
-                                    text = if (appSettings.trainedActionTriggersEnabled) {
-                                        "Actions trigger when gesture is detected with 80%+ confidence"
-                                    } else {
-                                        "Gestures still detect live, but configured actions are paused"
-                                    },
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            }
-                        }
-                        Switch(
-                            checked = appSettings.trainedActionTriggersEnabled,
-                            onCheckedChange = onToggleActionTriggers,
-                        )
-                    }
-
-                    if (appSettings.trainedActionTriggersEnabled && !appSettings.armed) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                        ) {
-                            Text(
-                                text = "Global Gesture Actions are paused on Dashboard",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = NovoAmber,
-                                modifier = Modifier.weight(1f),
-                            )
-                            TextButton(onClick = onArmGlobal) {
-                                Text("Arm")
-                            }
-                        }
-                    }
-                }
-            }
-
-            // 3. Record a Gesture card
-            RecordGestureCard(
-                rawDataActive = rawDataActive,
-                trainingState = trainingState,
-                gestureNameInput = gestureNameInput,
-                onGestureNameChange = { gestureNameInput = it },
-                onStartRecording = onStartRecording,
-                onStopRecording = onStopRecording,
-                onDiscardRecording = {
-                    gestureNameInput = ""
-                    onDiscardRecording()
-                },
-                onSaveGesture = {
-                    if (onSaveTrainedGesture(gestureNameInput)) {
-                        gestureNameInput = ""
-                    }
-                },
-            )
-
-            // 4. Live Detection card (when Raw Data Mode active and gestures exist)
-            if (rawDataActive && appSettings.trainedGestures.isNotEmpty() && !trainingState.isRecording) {
-                LiveRecognitionCard(
-                    trainingState = trainingState,
-                    actionTriggersEnabled = appSettings.trainedActionTriggersEnabled,
-                )
-            }
-
-            // 5. Saved Gestures section
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(
-                    text = "Saved Gestures (${appSettings.trainedGestures.size})",
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.SemiBold,
-                )
-                Text(
-                    text = "Click on a saved gesture to expand details and select \"Add Action\" to configure triggers.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-
-                if (appSettings.trainedGestures.isEmpty()) {
-                    Card(
-                        modifier = Modifier.fillMaxWidth(),
-                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
-                    ) {
-                        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            Text(
-                                text = "No trained gestures yet",
-                                style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.Medium,
-                            )
-                            Text(
-                                text = "Start Raw Data Mode above, click \"Start Recording\", perform your gesture (20–30+ samples), then click \"Stop Recording\" to name and save it.",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                    }
-                } else {
-                    appSettings.trainedGestures.forEach { gesture ->
-                        val isExpanded = expandedGestureId == gesture.id
-                        val liveConfidence = if (rawDataActive && gesture.enabled) {
-                            trainingState.liveScores[gesture.id]
-                        } else null
-
-                        SavedGestureCard(
-                            gesture = gesture,
-                            expanded = isExpanded,
-                            liveConfidence = liveConfidence,
-                            accessibilityEnabled = accessibilityEnabled,
-                            onToggleExpand = {
-                                expandedGestureId = if (isExpanded) null else gesture.id
-                            },
-                            onToggleEnabled = { enabled ->
-                                onSetTrainedGestureEnabled(gesture.id, enabled)
-                            },
-                            onAddAction = {
-                                actionPickerTarget = ActionPickerTarget.Trained(gesture)
-                            },
-                            onTestAction = onTestAction,
-                            onRemoveAction = { idx ->
-                                onRemoveActionFromTrainedGesture(gesture.id, idx)
-                            },
-                            onRename = { renamingGesture = gesture },
-                            onDelete = { deletingGesture = gesture },
-                        )
-                    }
-                }
-            }
-        } else {
-            // Built-in Mappings sub-tab (preserves existing 11 built-in gestures)
-            Row(
+        if (anyNeedsAccessibility) {
+            Card(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer),
             ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = "Built-in Gesture Mappings",
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                    Text(
-                        text = "Tap a gesture row to assign scrolling, taps, apps, or media actions",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-            }
-
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                OutlinedButton(onClick = onResetDefaults) {
-                    Icon(Icons.Default.Restore, contentDescription = null)
-                    Text(" Reset Defaults")
-                }
-            }
-
-            RingGesture.entries.forEach { gesture ->
-                val binding = appSettings.mappings[gesture] ?: ActionBinding(ActionType.NONE)
-                val needsAccess = binding.type.requiresAccessibility && !accessibilityEnabled
-                Card(
+                Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clickable { actionPickerTarget = ActionPickerTarget.BuiltIn(gesture) },
+                        .padding(12.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(14.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                    ) {
-                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                            Text(gesture.displayName, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
-                            Text(
-                                text = gesture.description,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                            Text(
-                                text = "→ ${binding.label()}",
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.primary,
-                                fontWeight = FontWeight.Medium,
-                            )
-                            if (needsAccess) {
-                                Text(
-                                    text = "Requires Accessibility Service",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = NovoAmber,
-                                )
-                            }
-                        }
-                        FilledTonalIconButton(onClick = { onTestAction(binding) }) {
-                            Icon(Icons.Default.PlayArrow, contentDescription = "Test action")
-                        }
+                    Text(
+                        text = "Enable Accessibility Service for scroll/tap/navigation actions.",
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.weight(1f),
+                    )
+                    FilledTonalButton(onClick = onOpenAccessibilitySettings) {
+                        Text("Enable")
                     }
                 }
+            }
+        }
+
+        // Main Gesture Recording Card with Live Signal & configurable sample count
+        FiveRepRecorderCard(
+            sensorActive = sensorActive,
+            uiState = uiState,
+            gestureName = gestureName,
+            draftAction = draftAction,
+            onGestureNameChange = { gestureName = it },
+            onPickDraftAction = { actionPickerFor = ActionPickTarget.ReviewDraft },
+            onSetRecordingReps = onSetRecordingReps,
+            onStartRecording = {
+                gestureName = ""
+                draftAction = ActionBinding(ActionType.NONE)
+                onStartRecording()
+            },
+            onCancelRecording = {
+                gestureName = ""
+                draftAction = ActionBinding(ActionType.NONE)
+                onCancelRecording()
+            },
+            onSaveGesture = {
+                if (onSaveGesture(gestureName, draftAction)) {
+                    gestureName = ""
+                    draftAction = ActionBinding(ActionType.NONE)
+                }
+            },
+            onOpenRingTab = onOpenRingTab,
+        )
+
+        // Configurable match probability & live recognition bar when idle
+        if (uiState.recording.phase == RecordingPhase.IDLE) {
+            MatchThresholdCard(
+                matchThreshold = uiState.matchThreshold,
+                onSetMatchThreshold = onSetMatchThreshold,
+            )
+            if (sensorActive && uiState.gestures.isNotEmpty()) {
+                LiveMatchBar(uiState = uiState)
+            }
+        }
+
+        // Saved Gestures
+        Text(
+            text = "Saved Gestures (${uiState.gestures.size})",
+            style = MaterialTheme.typography.titleMedium,
+            fontWeight = FontWeight.SemiBold,
+        )
+
+        if (uiState.gestures.isEmpty()) {
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+            ) {
+                Text(
+                    text = "No gestures yet. Tap \"Record Gesture (${uiState.recordingReps}×)\" above to train your first gesture.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(16.dp),
+                )
+            }
+        } else {
+            uiState.gestures.forEach { gesture ->
+                val isExpanded = expandedId == gesture.id
+                val confidence = if (sensorActive && gesture.enabled) uiState.liveScores[gesture.id] else null
+
+                SavedGestureItemCard(
+                    gesture = gesture,
+                    expanded = isExpanded,
+                    liveConfidence = confidence,
+                    matchThreshold = uiState.matchThreshold,
+                    accessibilityEnabled = accessibilityEnabled,
+                    onToggleExpand = { expandedId = if (isExpanded) null else gesture.id },
+                    onToggleEnabled = { onSetGestureEnabled(gesture.id, it) },
+                    onChangeAction = { actionPickerFor = ActionPickTarget.ExistingGesture(gesture) },
+                    onTestAction = { onTestAction(gesture.action) },
+                    onDelete = { deletingGesture = gesture },
+                )
             }
         }
 
         Spacer(modifier = Modifier.height(8.dp))
     }
 
-    // ---- Shared dialogs ----
+    // ---- Dialogs ----
 
-    actionPickerTarget?.let { target ->
+    actionPickerFor?.let { target ->
+        val current = when (target) {
+            is ActionPickTarget.ReviewDraft -> draftAction
+            is ActionPickTarget.ExistingGesture -> target.gesture.action
+        }
         val title = when (target) {
-            is ActionPickerTarget.BuiltIn -> "Action for ${target.gesture.displayName}"
-            is ActionPickerTarget.Trained -> "Add Action for ${target.gesture.name}"
+            is ActionPickTarget.ReviewDraft -> "Assign Action"
+            is ActionPickTarget.ExistingGesture -> "Action for ${target.gesture.name}"
         }
-        val currentBinding = when (target) {
-            is ActionPickerTarget.BuiltIn -> appSettings.mappings[target.gesture] ?: ActionBinding(ActionType.NONE)
-            is ActionPickerTarget.Trained -> null
-        }
-        val includeNone = target is ActionPickerTarget.BuiltIn
-
         ActionPickerDialog(
             title = title,
-            current = currentBinding,
-            includeNone = includeNone,
-            onDismiss = { actionPickerTarget = null },
+            current = current,
+            onDismiss = { actionPickerFor = null },
             onSelect = { type ->
-                actionPickerTarget = null
+                actionPickerFor = null
                 when (type) {
-                    ActionType.OPEN_APP -> appPickerTarget = target
-                    ActionType.TAP_CUSTOM_POINT -> pointPickerTarget = target
-                    else -> applyActionToTarget(
+                    ActionType.OPEN_APP -> appPickerFor = target
+                    ActionType.TAP_CUSTOM_POINT -> pointPickerFor = target
+                    else -> applyPickedAction(
                         target = target,
                         binding = ActionBinding(type),
-                        onUpdateMapping = onUpdateMapping,
-                        onAddActionToTrainedGesture = onAddActionToTrainedGesture,
+                        onDraft = { draftAction = it },
+                        onExisting = onUpdateGestureAction,
                     )
                 }
             },
         )
     }
 
-    appPickerTarget?.let { target ->
+    appPickerFor?.let { target ->
         AppPickerDialog(
-            onDismiss = { appPickerTarget = null },
+            onDismiss = { appPickerFor = null },
             onPick = { pkg, label ->
-                appPickerTarget = null
-                applyActionToTarget(
+                appPickerFor = null
+                applyPickedAction(
                     target = target,
                     binding = ActionBinding(
                         type = ActionType.OPEN_APP,
                         targetPackage = pkg,
                         targetAppLabel = label,
                     ),
-                    onUpdateMapping = onUpdateMapping,
-                    onAddActionToTrainedGesture = onAddActionToTrainedGesture,
+                    onDraft = { draftAction = it },
+                    onExisting = onUpdateGestureAction,
                 )
             },
         )
     }
 
-    pointPickerTarget?.let { target ->
-        val existing = (target as? ActionPickerTarget.BuiltIn)?.let { appSettings.mappings[it.gesture] }
+    pointPickerFor?.let { target ->
+        val existing = when (target) {
+            is ActionPickTarget.ReviewDraft -> draftAction
+            is ActionPickTarget.ExistingGesture -> target.gesture.action
+        }
         CustomPointPickerDialog(
-            initialX = existing?.customXPercent ?: 0.5f,
-            initialY = existing?.customYPercent ?: 0.5f,
-            onDismiss = { pointPickerTarget = null },
+            initialX = existing.customXPercent,
+            initialY = existing.customYPercent,
+            onDismiss = { pointPickerFor = null },
             onSave = { x, y ->
-                pointPickerTarget = null
-                applyActionToTarget(
+                pointPickerFor = null
+                applyPickedAction(
                     target = target,
                     binding = ActionBinding(
                         type = ActionType.TAP_CUSTOM_POINT,
                         customXPercent = x,
                         customYPercent = y,
                     ),
-                    onUpdateMapping = onUpdateMapping,
-                    onAddActionToTrainedGesture = onAddActionToTrainedGesture,
+                    onDraft = { draftAction = it },
+                    onExisting = onUpdateGestureAction,
                 )
-            },
-        )
-    }
-
-    renamingGesture?.let { gesture ->
-        RenameGestureDialog(
-            initialName = gesture.name,
-            onDismiss = { renamingGesture = null },
-            onConfirm = { newName ->
-                onRenameTrainedGesture(gesture.id, newName)
-                renamingGesture = null
             },
         )
     }
@@ -521,15 +388,15 @@ fun GesturesScreen(
         AlertDialog(
             onDismissRequest = { deletingGesture = null },
             title = { Text("Delete Gesture") },
-            text = { Text("Delete \"${gesture.name}\" and its ${gesture.actions.size} configured action(s)?") },
+            text = { Text("Delete \"${gesture.name}\"?") },
             dismissButton = {
                 TextButton(onClick = { deletingGesture = null }) { Text("Cancel") }
             },
             confirmButton = {
                 TextButton(
                     onClick = {
-                        onDeleteTrainedGesture(gesture.id)
-                        if (expandedGestureId == gesture.id) expandedGestureId = null
+                        onDeleteGesture(gesture.id)
+                        if (expandedId == gesture.id) expandedId = null
                         deletingGesture = null
                     },
                 ) {
@@ -540,324 +407,395 @@ fun GesturesScreen(
     }
 }
 
-private fun applyActionToTarget(
-    target: ActionPickerTarget,
+private fun applyPickedAction(
+    target: ActionPickTarget,
     binding: ActionBinding,
-    onUpdateMapping: (RingGesture, ActionBinding) -> Unit,
-    onAddActionToTrainedGesture: (String, ActionBinding) -> Unit,
+    onDraft: (ActionBinding) -> Unit,
+    onExisting: (String, ActionBinding) -> Unit,
 ) {
     when (target) {
-        is ActionPickerTarget.BuiltIn -> onUpdateMapping(target.gesture, binding)
-        is ActionPickerTarget.Trained -> onAddActionToTrainedGesture(target.gesture.id, binding)
+        is ActionPickTarget.ReviewDraft -> onDraft(binding)
+        is ActionPickTarget.ExistingGesture -> onExisting(target.gesture.id, binding)
     }
 }
 
 @Composable
-private fun RawDataModeCard(
-    bleConnected: Boolean,
-    rawDataActive: Boolean,
-    activeSourceLabel: String?,
-    telemetry: RingController.TelemetryState,
-    thresholdG: Float,
-    onStartRawDataMode: () -> Unit,
-    onStopRawDataMode: () -> Unit,
+private fun FiveRepRecorderCard(
+    sensorActive: Boolean,
+    uiState: RingController.UiState,
+    gestureName: String,
+    draftAction: ActionBinding,
+    onGestureNameChange: (String) -> Unit,
+    onPickDraftAction: () -> Unit,
+    onSetRecordingReps: (Int) -> Unit,
+    onStartRecording: () -> Unit,
+    onCancelRecording: () -> Unit,
+    onSaveGesture: () -> Unit,
     onOpenRingTab: () -> Unit,
 ) {
-    Card(
-        modifier = Modifier.fillMaxWidth(),
-        colors = CardDefaults.cardColors(
-            containerColor = if (rawDataActive) {
-                MaterialTheme.colorScheme.primaryContainer
-            } else {
-                MaterialTheme.colorScheme.surfaceVariant
-            },
-        ),
-    ) {
-        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+    val rec = uiState.recording
+    val targetReps = uiState.recordingReps
+
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier.weight(1f),
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Sensors,
-                        contentDescription = null,
-                        tint = if (rawDataActive) NovoGreen else MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    Column {
-                        Text(
-                            text = "Raw Data Mode",
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.SemiBold,
-                        )
-                        Text(
-                            text = when {
-                                rawDataActive -> "Receiving accelerometer data · $activeSourceLabel · %.1f Hz".format(telemetry.sampleRateHz)
-                                bleConnected -> "Ring connected — start Raw Data Mode to stream accelerometer data"
-                                else -> "Start Raw Data Mode to receive accelerometer data (Phone IMU if no ring paired)"
-                            },
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
+                Text(
+                    text = "Record Gesture",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                if (rec.isActive || rec.phase == RecordingPhase.REVIEW) {
+                    TextButton(onClick = onCancelRecording) {
+                        Icon(Icons.Default.Close, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("Cancel")
                     }
                 }
             }
 
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (rawDataActive) {
-                    FilledTonalButton(onClick = onStopRawDataMode) {
-                        Icon(Icons.Default.Stop, contentDescription = null)
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text("Stop Raw Data Mode")
-                    }
-                } else {
-                    Button(onClick = onStartRawDataMode) {
-                        Icon(Icons.Default.PlayArrow, contentDescription = null)
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text("Start Raw Data Mode")
-                    }
-                }
-                if (!bleConnected) {
-                    OutlinedButton(onClick = onOpenRingTab) {
-                        Text("Pair Ring")
-                    }
-                }
-            }
-
-            if (rawDataActive) {
-                val s = telemetry.latestSample
+            // Live 3-axis signal during recording or whenever streaming
+            if (sensorActive && rec.phase != RecordingPhase.REVIEW) {
+                val p = uiState.latestPoint
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
-                    Text("X: %+.2fg".format(s?.mappedXG ?: 0f), style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Medium)
-                    Text("Y: %+.2fg".format(s?.mappedYG ?: 0f), style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Medium)
-                    Text("Z: %+.2fg".format(s?.mappedZG ?: 0f), style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Medium)
-                    Text("%.1f Hz".format(telemetry.sampleRateHz), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text("X: ${"%+.2f".format(p?.x ?: 0f)}g", style = MaterialTheme.typography.labelMedium)
+                    Text("Y: ${"%+.2f".format(p?.y ?: 0f)}g", style = MaterialTheme.typography.labelMedium)
+                    Text("Z: ${"%+.2f".format(p?.z ?: 0f)}g", style = MaterialTheme.typography.labelMedium)
+                    Text(
+                        text = if (uiState.sampleRateHz in 0.05f..9.95f) {
+                            "${"%.1f".format(uiState.sampleRateHz)} Hz"
+                        } else {
+                            "${"%.0f".format(uiState.sampleRateHz)} Hz"
+                        },
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                 }
-                AccelWaveformChart(
-                    samples = telemetry.waveform,
-                    thresholdG = thresholdG,
+                TrainedGesturePreviewChart(
+                    samples = uiState.liveSignal,
+                    height = 115.dp,
+                    emptyMessage = "Waiting for live accelerometer signal…",
                 )
             }
-        }
-    }
-}
 
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
-private fun RecordGestureCard(
-    rawDataActive: Boolean,
-    trainingState: GestureTrainingState,
-    gestureNameInput: String,
-    onGestureNameChange: (String) -> Unit,
-    onStartRecording: () -> Unit,
-    onStopRecording: () -> Unit,
-    onDiscardRecording: () -> Unit,
-    onSaveGesture: () -> Unit,
-) {
-    Card(modifier = Modifier.fillMaxWidth()) {
-        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            Text(
-                text = "Record a Gesture",
-                style = MaterialTheme.typography.titleSmall,
-                fontWeight = FontWeight.SemiBold,
-            )
-            Text(
-                text = "Perform your gesture (e.g., point up, tilt left, twist clockwise) and aim for 20–30+ samples.",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-
-            when {
-                trainingState.isRecording -> {
-                    val sampleCount = trainingState.recordingSamples.size
-                    val countColor = when {
-                        sampleCount >= TrainedGestureRecognizer.RECOMMENDED_TARGET_SAMPLES -> NovoGreen
-                        sampleCount >= TrainedGestureRecognizer.RECOMMENDED_MIN_SAMPLES -> NovoTeal
-                        else -> NovoAmber
-                    }
-                    val countHint = when {
-                        sampleCount >= TrainedGestureRecognizer.RECOMMENDED_TARGET_SAMPLES -> "Great! 30+ samples captured"
-                        sampleCount >= TrainedGestureRecognizer.RECOMMENDED_MIN_SAMPLES -> "Good! 20+ samples captured"
-                        else -> "Aim for 20–30+ samples"
-                    }
+            when (rec.phase) {
+                RecordingPhase.IDLE -> {
+                    Text(
+                        text = if (targetReps == 1) {
+                            "Record 1 gesture sample, then assign an action."
+                        } else {
+                            "Repeat your gesture $targetReps times with a short pause between each repetition, then assign an action."
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
 
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Samples to Record",
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.Medium,
+                            )
+                            Text(
+                                text = "${RecordingState.MIN_REPETITIONS}–${RecordingState.MAX_REPETITIONS} repetitions per gesture",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(10.dp)
-                                    .clip(CircleShape)
-                                    .background(NovoRed),
-                            )
+                            FilledTonalIconButton(
+                                onClick = { onSetRecordingReps(targetReps - 1) },
+                                enabled = targetReps > RecordingState.MIN_REPETITIONS,
+                                modifier = Modifier.size(34.dp),
+                            ) {
+                                Icon(Icons.Default.Remove, contentDescription = "Fewer samples", modifier = Modifier.size(18.dp))
+                            }
                             Text(
-                                text = "Recording · $sampleCount samples",
-                                style = MaterialTheme.typography.titleSmall,
+                                text = "$targetReps",
+                                style = MaterialTheme.typography.titleMedium,
                                 fontWeight = FontWeight.Bold,
-                                color = countColor,
                             )
+                            FilledTonalIconButton(
+                                onClick = { onSetRecordingReps(targetReps + 1) },
+                                enabled = targetReps < RecordingState.MAX_REPETITIONS,
+                                modifier = Modifier.size(34.dp),
+                            ) {
+                                Icon(Icons.Default.Add, contentDescription = "More samples", modifier = Modifier.size(18.dp))
+                            }
                         }
-                        Text(
-                            text = countHint,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = countColor,
-                        )
                     }
 
-                    TrainedGesturePreviewChart(
-                        samples = trainingState.recordingSamples,
-                        height = 80.dp,
-                    )
-
-                    Button(
-                        onClick = onStopRecording,
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = NovoRed,
-                            contentColor = MaterialTheme.colorScheme.onError,
-                        ),
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Icon(Icons.Default.Stop, contentDescription = null)
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text("Stop Recording")
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
+                            onClick = onStartRecording,
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Icon(Icons.Default.FiberManualRecord, contentDescription = null)
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Record Gesture (${targetReps}×)")
+                        }
+                        if (!sensorActive) {
+                            OutlinedButton(onClick = onOpenRingTab) {
+                                Text("Connect Ring")
+                            }
+                        }
                     }
                 }
 
-                trainingState.hasPendingRecording -> {
-                    val count = trainingState.pendingRecordedSamples.size
-                    val durationSec = trainingState.pendingDurationMs / 1000f
-                    val canSave = count >= TrainedGestureRecognizer.MIN_SAVE_SAMPLES
+                RecordingPhase.GET_READY,
+                RecordingPhase.RECORDING_REP,
+                RecordingPhase.PAUSING -> {
+                    val phaseColor = when (rec.phase) {
+                        RecordingPhase.GET_READY -> NovoAmber
+                        RecordingPhase.RECORDING_REP -> NovoRed
+                        RecordingPhase.PAUSING -> NovoTeal
+                        else -> MaterialTheme.colorScheme.primary
+                    }
+                    val phaseHeadline = when (rec.phase) {
+                        RecordingPhase.GET_READY -> "Get Ready… (${"%.1f".format(rec.countdownSec)}s)"
+                        RecordingPhase.RECORDING_REP -> "Rep ${rec.currentRep} of ${rec.totalReps}: Perform gesture! (${"%.1f".format(rec.countdownSec)}s)"
+                        RecordingPhase.PAUSING -> "Pause — rest hand (${"%.1f".format(rec.countdownSec)}s)"
+                        else -> ""
+                    }
+
+                    // Repetition progress dots
+                    RepetitionStepRow(rec = rec)
+
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = phaseColor.copy(alpha = 0.16f),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = phaseHeadline,
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = phaseColor,
+                                )
+                                if (rec.phase == RecordingPhase.RECORDING_REP) {
+                                    Text(
+                                        text = "${rec.currentRepSamples.size} pts",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = phaseColor,
+                                    )
+                                }
+                            }
+                            LinearProgressIndicator(
+                                progress = { rec.phaseProgress },
+                                color = phaseColor,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
+                    }
+                }
+
+                RecordingPhase.REVIEW -> {
+                    val consistencyPct = (rec.consistencyScore * 100f).roundToInt()
+                    val consensus = remember(rec.completedReps) {
+                        TrainedGestureRecognizer.consensusPreview(rec.completedReps)
+                    }
+                    val summaryLabel = if (rec.totalReps == 1) {
+                        "1 sample recorded"
+                    } else {
+                        "${rec.totalReps} repetitions recorded · $consistencyPct% consistency"
+                    }
+
+                    RepetitionStepRow(rec = rec)
 
                     Text(
-                        text = "Captured $count samples (%.2fs)".format(durationSec),
+                        text = summaryLabel,
                         style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.Medium,
-                        color = if (count >= TrainedGestureRecognizer.RECOMMENDED_MIN_SAMPLES) NovoGreen else NovoAmber,
+                        fontWeight = FontWeight.SemiBold,
+                        color = if (rec.totalReps == 1 || consistencyPct >= 75) NovoGreen else NovoAmber,
                     )
-
-                    if (count < TrainedGestureRecognizer.RECOMMENDED_MIN_SAMPLES) {
-                        Text(
-                            text = if (canSave) {
-                                "Fewer than 20 samples captured — 20–30+ samples is recommended for best accuracy."
-                            } else {
-                                "Too few samples ($count). At least ${TrainedGestureRecognizer.MIN_SAVE_SAMPLES} samples are required (20–30+ recommended)."
-                            },
-                            style = MaterialTheme.typography.labelSmall,
-                            color = NovoAmber,
-                        )
-                    }
 
                     TrainedGesturePreviewChart(
-                        samples = trainingState.pendingRecordedSamples,
-                        height = 76.dp,
+                        samples = consensus,
+                        height = 84.dp,
                     )
 
-                    if (canSave) {
-                        OutlinedTextField(
-                            value = gestureNameInput,
-                            onValueChange = onGestureNameChange,
-                            label = { Text("Gesture Name") },
-                            placeholder = { Text("e.g., Point Up, Tilt Left, Twist Clockwise") },
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-
-                        FlowRow(
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalArrangement = Arrangement.spacedBy(4.dp),
-                        ) {
-                            listOf("Point Up", "Tilt Left", "Twist Clockwise").forEach { suggestion ->
-                                AssistChip(
-                                    onClick = { onGestureNameChange(suggestion) },
-                                    label = { Text(suggestion) },
-                                )
-                            }
-                        }
-
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Button(
-                                onClick = onSaveGesture,
-                                enabled = gestureNameInput.isNotBlank(),
-                            ) {
-                                Icon(Icons.Default.Save, contentDescription = null)
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Text("Save Gesture")
-                            }
-                            OutlinedButton(onClick = onDiscardRecording) {
-                                Text("Discard")
-                            }
-                        }
-                    } else {
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Button(onClick = onStartRecording, enabled = rawDataActive) {
-                                Icon(Icons.Default.FiberManualRecord, contentDescription = null)
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Text("Start Recording")
-                            }
-                            OutlinedButton(onClick = onDiscardRecording) {
-                                Text("Discard")
-                            }
-                        }
-                    }
-                }
-
-                else -> {
-                    Button(
-                        onClick = onStartRecording,
-                        enabled = rawDataActive,
+                    OutlinedTextField(
+                        value = gestureName,
+                        onValueChange = onGestureNameChange,
+                        label = { Text("Gesture Name") },
+                        placeholder = { Text("e.g., Tilt Left, Twist, Point Up") },
+                        singleLine = true,
                         modifier = Modifier.fillMaxWidth(),
+                    )
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Icon(Icons.Default.FiberManualRecord, contentDescription = null)
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text("Start Recording")
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Assigned Action", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Text(
+                                text = draftAction.label(),
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.Medium,
+                                color = MaterialTheme.colorScheme.primary,
+                            )
+                        }
+                        FilledTonalButton(onClick = onPickDraftAction) {
+                            Icon(Icons.Default.TouchApp, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("Choose Action")
+                        }
                     }
-                    if (!rawDataActive) {
-                        Text(
-                            text = "Start Raw Data Mode above to enable recording.",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
+
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
+                            onClick = onSaveGesture,
+                            enabled = gestureName.isNotBlank(),
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Icon(Icons.Default.Save, contentDescription = null)
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Save Gesture")
+                        }
+                        OutlinedButton(onClick = onCancelRecording) {
+                            Text("Discard")
+                        }
                     }
                 }
             }
 
-            trainingState.statusMessage?.let { msg ->
-                Text(
-                    text = msg,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.primary,
-                )
+            rec.statusMessage?.let { msg ->
+                if (rec.phase == RecordingPhase.IDLE) {
+                    Text(
+                        text = msg,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                }
             }
         }
     }
 }
 
 @Composable
-private fun LiveRecognitionCard(
-    trainingState: GestureTrainingState,
-    actionTriggersEnabled: Boolean,
+private fun MatchThresholdCard(
+    matchThreshold: Float,
+    onSetMatchThreshold: (Float) -> Unit,
 ) {
-    val top = trainingState.topMatch
-    val pct = ((top?.confidence ?: 0f) * 100f).roundToInt()
-    val matched = (top?.confidence ?: 0f) >= TrainedGestureRecognizer.CONFIDENCE_TRIGGER_THRESHOLD
+    val pct = (matchThreshold * 100f).roundToInt()
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "Match Probability",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Text(
+                    text = "$pct%+",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+            }
+            Slider(
+                value = matchThreshold,
+                onValueChange = { raw ->
+                    // Snap cleanly to 5% increments (50%..95%)
+                    val snapped = ((raw * 20f).roundToInt() / 20f)
+                        .coerceIn(
+                            TrainedGestureRecognizer.MIN_TRIGGER_THRESHOLD,
+                            TrainedGestureRecognizer.MAX_TRIGGER_THRESHOLD,
+                        )
+                    onSetMatchThreshold(snapped)
+                },
+                valueRange = TrainedGestureRecognizer.MIN_TRIGGER_THRESHOLD..TrainedGestureRecognizer.MAX_TRIGGER_THRESHOLD,
+                steps = 8,
+            )
+            Text(
+                text = "Actions trigger when a live gesture reaches $pct% confidence or higher.",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+    }
+}
+
+@Composable
+private fun RepetitionStepRow(rec: RecordingState) {
+    val completedCount = rec.completedReps.size
+    val dotSize = when {
+        rec.totalReps <= 6 -> 32.dp
+        rec.totalReps <= 8 -> 27.dp
+        else -> 24.dp
+    }
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceEvenly,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        for (rep in 1..rec.totalReps) {
+            val done = rep <= completedCount
+            val active = rec.phase == RecordingPhase.RECORDING_REP && rep == rec.currentRep
+            val bg = when {
+                done -> NovoGreen
+                active -> NovoRed
+                else -> MaterialTheme.colorScheme.surfaceVariant
+            }
+            val fg = if (done || active) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant
+            Box(
+                modifier = Modifier
+                    .size(dotSize)
+                    .clip(CircleShape)
+                    .background(bg),
+                contentAlignment = Alignment.Center,
+            ) {
+                if (done) {
+                    Icon(Icons.Default.Check, contentDescription = "Rep $rep done", tint = fg, modifier = Modifier.size(16.dp))
+                } else {
+                    Text(text = "$rep", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold, color = fg)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun LiveMatchBar(uiState: RingController.UiState) {
+    val top = uiState.topMatch
+    val confidence = top?.confidence ?: 0f
+    val pct = (confidence * 100f).roundToInt()
+    val threshold = uiState.matchThreshold
+    val hit = confidence >= threshold
 
     Card(
         modifier = Modifier.fillMaxWidth(),
         colors = CardDefaults.cardColors(
-            containerColor = if (matched) NovoGreen.copy(alpha = 0.14f) else MaterialTheme.colorScheme.surfaceVariant,
+            containerColor = if (hit) NovoGreen.copy(alpha = 0.14f) else MaterialTheme.colorScheme.surfaceVariant,
         ),
     ) {
         Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -866,110 +804,71 @@ private fun LiveRecognitionCard(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text(
-                    text = "Live Recognition",
-                    style = MaterialTheme.typography.labelLarge,
-                    fontWeight = FontWeight.SemiBold,
-                )
+                Text("Live Match", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
                 Text(
                     text = if (top != null) "${top.gestureName} · $pct%" else "Listening…",
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.Bold,
-                    color = if (matched) NovoGreen else MaterialTheme.colorScheme.onSurface,
+                    color = if (hit) NovoGreen else MaterialTheme.colorScheme.onSurface,
                 )
             }
-
-            ConfidenceBarWithThreshold(
-                confidence = top?.confidence ?: 0f,
-                threshold = TrainedGestureRecognizer.CONFIDENCE_TRIGGER_THRESHOLD,
-            )
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
+            ConfidenceBarWithMarker(confidence = confidence, threshold = threshold)
+            uiState.lastActionStatus?.let { status ->
                 Text(
-                    text = when {
-                        matched && actionTriggersEnabled -> "80%+ match — actions triggered"
-                        matched -> "80%+ match (Action Triggers off)"
-                        else -> "Trigger threshold: 80%"
-                    },
+                    text = status,
                     style = MaterialTheme.typography.labelSmall,
-                    color = if (matched) NovoGreen else MaterialTheme.colorScheme.onSurfaceVariant,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
-                trainingState.lastTriggered?.let { last ->
-                    val timeStr = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date(last.timestampMs))
-                    Text(
-                        text = "Last: ${last.gesture.name} (${(last.confidence * 100).roundToInt()}%) · $timeStr",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
             }
         }
     }
 }
 
 @Composable
-private fun ConfidenceBarWithThreshold(
-    confidence: Float,
-    threshold: Float,
-    modifier: Modifier = Modifier,
-) {
+private fun ConfidenceBarWithMarker(confidence: Float, threshold: Float) {
     val clamped = confidence.coerceIn(0f, 1f)
-    val fillColor = when {
-        clamped >= threshold -> NovoGreen
-        clamped >= 0.55f -> NovoAmber
+    val clampedThreshold = threshold.coerceIn(0.1f, 0.99f)
+    val fill = when {
+        clamped >= clampedThreshold -> NovoGreen
+        clamped >= (clampedThreshold - 0.20f).coerceAtLeast(0.35f) -> NovoAmber
         else -> MaterialTheme.colorScheme.primary
     }
-    val trackColor = MaterialTheme.colorScheme.outlineVariant
-    val markerColor = MaterialTheme.colorScheme.onSurface
+    val track = MaterialTheme.colorScheme.outlineVariant
+    val marker = MaterialTheme.colorScheme.onSurface
 
     Canvas(
-        modifier = modifier
+        modifier = Modifier
             .fillMaxWidth()
-            .height(10.dp)
-            .clip(RoundedCornerShape(5.dp)),
+            .height(8.dp)
+            .clip(RoundedCornerShape(4.dp)),
     ) {
-        val w = size.width
-        val h = size.height
-        drawRect(color = trackColor, size = size)
+        drawRect(color = track, size = size)
         if (clamped > 0f) {
-            drawRect(color = fillColor, size = size.copy(width = w * clamped))
+            drawRect(color = fill, size = size.copy(width = size.width * clamped))
         }
-        val markerX = w * threshold.coerceIn(0f, 1f)
-        drawLine(
-            color = markerColor,
-            start = Offset(markerX, 0f),
-            end = Offset(markerX, h),
-            strokeWidth = 3f,
-        )
+        val markerX = size.width * clampedThreshold
+        drawLine(color = marker, start = Offset(markerX, 0f), end = Offset(markerX, size.height), strokeWidth = 3f)
     }
 }
 
 @Composable
-private fun SavedGestureCard(
+private fun SavedGestureItemCard(
     gesture: TrainedGesture,
     expanded: Boolean,
     liveConfidence: Float?,
+    matchThreshold: Float,
     accessibilityEnabled: Boolean,
     onToggleExpand: () -> Unit,
     onToggleEnabled: (Boolean) -> Unit,
-    onAddAction: () -> Unit,
-    onTestAction: (ActionBinding) -> Unit,
-    onRemoveAction: (Int) -> Unit,
-    onRename: () -> Unit,
+    onChangeAction: () -> Unit,
+    onTestAction: () -> Unit,
     onDelete: () -> Unit,
 ) {
-    val actionSummary = when (gesture.actions.size) {
-        0 -> "No actions"
-        1 -> gesture.actions.first().label()
-        else -> "${gesture.actions.size} actions"
+    val consensus = remember(gesture.id, gesture.repetitions.size) {
+        TrainedGestureRecognizer.consensusPreview(gesture.repetitions)
     }
-    val durationSec = gesture.durationMs / 1000f
-    val patternType = remember(gesture.id, gesture.samples.size) {
-        if (TrainedGestureRecognizer.isDynamicGesture(gesture.samples)) "Motion" else "Pose"
-    }
+    val needsAccess = gesture.action.type.requiresAccessibility && !accessibilityEnabled
+    val thresholdPct = (matchThreshold * 100f).roundToInt()
 
     Card(
         modifier = Modifier
@@ -979,44 +878,28 @@ private fun SavedGestureCard(
         Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
             ) {
                 Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        Text(
-                            text = gesture.name,
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.SemiBold,
-                        )
-                        if (!gesture.enabled) {
-                            Surface(
-                                shape = RoundedCornerShape(6.dp),
-                                color = MaterialTheme.colorScheme.surfaceVariant,
-                            ) {
-                                Text(
-                                    text = "Disabled",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
-                                )
-                            }
-                        }
-                    }
                     Text(
-                        text = "${gesture.samples.size} samples · %.1fs · $patternType".format(durationSec),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        text = gesture.name,
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
                     )
                     Text(
-                        text = "→ $actionSummary",
+                        text = "→ ${gesture.action.label()}",
                         style = MaterialTheme.typography.bodySmall,
-                        color = if (gesture.actions.isNotEmpty()) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                        fontWeight = if (gesture.actions.isNotEmpty()) FontWeight.Medium else FontWeight.Normal,
+                        color = if (gesture.action.type != ActionType.NONE) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                        fontWeight = FontWeight.Medium,
                     )
+                    if (needsAccess) {
+                        Text(
+                            text = "Requires Accessibility Service",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = NovoAmber,
+                        )
+                    }
                 }
 
                 Row(
@@ -1025,7 +908,7 @@ private fun SavedGestureCard(
                 ) {
                     if (liveConfidence != null) {
                         val pct = (liveConfidence * 100f).roundToInt()
-                        val hit = liveConfidence >= TrainedGestureRecognizer.CONFIDENCE_TRIGGER_THRESHOLD
+                        val hit = liveConfidence >= matchThreshold
                         Surface(
                             shape = RoundedCornerShape(8.dp),
                             color = if (hit) NovoGreen.copy(alpha = 0.2f) else MaterialTheme.colorScheme.surfaceVariant,
@@ -1041,7 +924,7 @@ private fun SavedGestureCard(
                     }
                     Icon(
                         imageVector = if (expanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
-                        contentDescription = if (expanded) "Collapse details" else "Expand details",
+                        contentDescription = null,
                     )
                 }
             }
@@ -1049,106 +932,35 @@ private fun SavedGestureCard(
             AnimatedVisibility(visible = expanded) {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     HorizontalDivider()
-
-                    TrainedGesturePreviewChart(
-                        samples = gesture.samples,
-                        height = 76.dp,
-                    )
+                    TrainedGesturePreviewChart(samples = consensus, height = 74.dp)
 
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text("Gesture Detection", style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Medium)
-                            Text(
-                                text = "Recorded at %.0f Hz · triggers at 80%+ confidence".format(gesture.sampleRateHz),
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                        Switch(checked = gesture.enabled, onCheckedChange = onToggleEnabled)
-                    }
-
-                    HorizontalDivider()
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
+                        val repText = if (gesture.repetitions.size == 1) "1 sample" else "${gesture.repetitions.size} repetitions"
                         Text(
-                            text = "Actions (${gesture.actions.size})",
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.SemiBold,
-                        )
-                        FilledTonalButton(onClick = onAddAction) {
-                            Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(modifier = Modifier.width(4.dp))
-                            Text("Add Action")
-                        }
-                    }
-
-                    if (gesture.actions.isEmpty()) {
-                        Text(
-                            text = "No actions added yet. Select \"Add Action\" to trigger phone actions when this gesture is detected with 80%+ confidence.",
-                            style = MaterialTheme.typography.bodySmall,
+                            text = "$repText · triggers at $thresholdPct%+",
+                            style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
-                    } else {
-                        gesture.actions.forEachIndexed { index, binding ->
-                            val needsAccess = binding.type.requiresAccessibility && !accessibilityEnabled
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .background(
-                                        MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
-                                        RoundedCornerShape(10.dp),
-                                    )
-                                    .padding(horizontal = 10.dp, vertical = 6.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                            ) {
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = binding.label(),
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        fontWeight = FontWeight.Medium,
-                                    )
-                                    Text(
-                                        text = binding.type.description,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    )
-                                    if (needsAccess) {
-                                        Text(
-                                            text = "Requires Accessibility Service",
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = NovoAmber,
-                                        )
-                                    }
-                                }
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    IconButton(onClick = { onTestAction(binding) }) {
-                                        Icon(Icons.Default.PlayArrow, contentDescription = "Test action")
-                                    }
-                                    IconButton(onClick = { onRemoveAction(index) }) {
-                                        Icon(Icons.Default.Delete, contentDescription = "Remove action", tint = NovoRed)
-                                    }
-                                }
-                            }
-                        }
+                        Switch(checked = gesture.enabled, onCheckedChange = onToggleEnabled)
                     }
 
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        OutlinedButton(onClick = onRename) {
-                            Icon(Icons.Default.Edit, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(modifier = Modifier.width(4.dp))
-                            Text("Rename")
+                        FilledTonalButton(onClick = onChangeAction) {
+                            Text("Action")
+                        }
+                        if (gesture.action.type != ActionType.NONE) {
+                            OutlinedButton(onClick = onTestAction) {
+                                Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text("Test")
+                            }
                         }
                         OutlinedButton(onClick = onDelete) {
                             Icon(Icons.Default.Delete, contentDescription = null, modifier = Modifier.size(16.dp), tint = NovoRed)
@@ -1163,43 +975,9 @@ private fun SavedGestureCard(
 }
 
 @Composable
-private fun RenameGestureDialog(
-    initialName: String,
-    onDismiss: () -> Unit,
-    onConfirm: (String) -> Unit,
-) {
-    var name by remember(initialName) { mutableStateOf(initialName) }
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("Rename Gesture") },
-        text = {
-            OutlinedTextField(
-                value = name,
-                onValueChange = { name = it },
-                label = { Text("Gesture Name") },
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth(),
-            )
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) { Text("Cancel") }
-        },
-        confirmButton = {
-            TextButton(
-                onClick = { onConfirm(name) },
-                enabled = name.isNotBlank(),
-            ) {
-                Text("Save")
-            }
-        },
-    )
-}
-
-@Composable
 private fun ActionPickerDialog(
     title: String,
-    current: ActionBinding?,
-    includeNone: Boolean,
+    current: ActionBinding,
     onDismiss: () -> Unit,
     onSelect: (ActionType) -> Unit,
 ) {
@@ -1207,11 +985,9 @@ private fun ActionPickerDialog(
         onDismissRequest = onDismiss,
         title = { Text(title) },
         text = {
-            LazyColumn(modifier = Modifier.heightIn(max = 420.dp)) {
+            LazyColumn(modifier = Modifier.fillMaxWidth().heightIn(max = 420.dp)) {
                 ActionCategory.entries.forEach { category ->
-                    val actions = ActionType.entries.filter {
-                        it.category == category && (includeNone || it != ActionType.NONE)
-                    }
+                    val actions = ActionType.entries.filter { it.category == category }
                     if (actions.isNotEmpty()) {
                         item(key = "cat_${category.name}") {
                             Text(
@@ -1223,7 +999,7 @@ private fun ActionPickerDialog(
                             )
                         }
                         items(actions, key = { it.name }) { action ->
-                            val selected = current?.type == action
+                            val selected = current.type == action
                             Column(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -1267,8 +1043,7 @@ private fun AppPickerDialog(
         pm.queryIntentActivities(intent, 0)
             .mapNotNull { info ->
                 val pkg = info.activityInfo?.packageName ?: return@mapNotNull null
-                val label = info.loadLabel(pm).toString()
-                pkg to label
+                pkg to info.loadLabel(pm).toString()
             }
             .distinctBy { it.first }
             .sortedBy { it.second.lowercase() }
@@ -1292,7 +1067,7 @@ private fun AppPickerDialog(
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
-                LazyColumn(modifier = Modifier.heightIn(max = 320.dp)) {
+                LazyColumn(modifier = Modifier.fillMaxWidth().heightIn(max = 320.dp)) {
                     items(filtered, key = { it.first }) { (pkg, label) ->
                         Column(
                             modifier = Modifier
@@ -1326,14 +1101,14 @@ private fun CustomPointPickerDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Pick Custom Tap Point") },
+        title = { Text("Pick Tap Point") },
         text = {
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 Text(
-                    text = "Tap inside the phone preview to choose the normalized screen location (${(xPct * 100).toInt()}%, ${(yPct * 100).toInt()}%)",
+                    text = "Tap preview to set point (${(xPct * 100).toInt()}%, ${(yPct * 100).toInt()}%)",
                     style = MaterialTheme.typography.bodySmall,
                 )
                 Box(
@@ -1352,23 +1127,9 @@ private fun CustomPointPickerDialog(
                     Canvas(modifier = Modifier.fillMaxSize()) {
                         val px = size.width * xPct
                         val py = size.height * yPct
-                        drawLine(
-                            color = NovoBlueLight.copy(alpha = 0.5f),
-                            start = Offset(px, 0f),
-                            end = Offset(px, size.height),
-                            strokeWidth = 2f,
-                        )
-                        drawLine(
-                            color = NovoBlueLight.copy(alpha = 0.5f),
-                            start = Offset(0f, py),
-                            end = Offset(size.width, py),
-                            strokeWidth = 2f,
-                        )
-                        drawCircle(
-                            color = NovoBlueLight,
-                            radius = 10.dp.toPx(),
-                            center = Offset(px, py),
-                        )
+                        drawLine(NovoBlueLight.copy(alpha = 0.5f), Offset(px, 0f), Offset(px, size.height), strokeWidth = 2f)
+                        drawLine(NovoBlueLight.copy(alpha = 0.5f), Offset(0f, py), Offset(size.width, py), strokeWidth = 2f)
+                        drawCircle(NovoBlueLight, radius = 10.dp.toPx(), center = Offset(px, py))
                     }
                 }
             }
@@ -1377,7 +1138,7 @@ private fun CustomPointPickerDialog(
             TextButton(onClick = onDismiss) { Text("Cancel") }
         },
         confirmButton = {
-            TextButton(onClick = { onSave(xPct, yPct) }) { Text("Save Point") }
+            TextButton(onClick = { onSave(xPct, yPct) }) { Text("Save") }
         },
     )
 }
